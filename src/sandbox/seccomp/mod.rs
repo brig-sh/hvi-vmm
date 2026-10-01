@@ -128,12 +128,17 @@
 //!
 //! # Argument conditions
 //!
-//! A rule may match an argument as well as the syscall. Only the `ioctl` rules
-//! do, on the request number. `block`, `net` and `vsock` allow `ioctl` only for
-//! the requests their threads make, so a worker cannot reach the rest of KVM's
-//! ioctls, or another descriptor's. The `ioctl` rule of `vmm` and `vcpu`
-//! refuses `TIOCSTI` and `TIOCLINUX` on any descriptor and allows every other
-//! request. A refused request traps like an off-list syscall.
+//! A rule may match an argument as well as the syscall. The `ioctl` rules do,
+//! on the request number, and so does the `getsockopt` rule of `vsock`.
+//! `block`, `net` and `vsock` allow `ioctl` only for the requests their threads
+//! make, so a worker cannot reach the rest of KVM's ioctls, or another
+//! descriptor's. The `ioctl` rule of `vmm` and `vcpu` refuses `TIOCSTI` and
+//! `TIOCLINUX` on any descriptor and allows every other request. A refused
+//! request traps like an off-list syscall.
+//!
+//! The `getsockopt` rule of `vsock` admits only `SOL_SOCKET` with
+//! `SO_PEERCRED`, which the worker reads to check the uid of a peer of the
+//! agent socket. A refused call traps like an off-list syscall.
 //!
 //! The process shares the operator's terminal. Each request can push bytes
 //! into a terminal's input, and the operator's shell reads them as typed input
@@ -234,6 +239,13 @@ fn allowlist(thread: Thread, log: bool) -> io::Result<BpfProgram> {
             Request::IsNot(requests) => requests
                 .iter()
                 .map(|&request| condition(SeccompCmpOp::Ne, request))
+                .collect::<io::Result<_>>()?,
+            Request::Args(args) => args
+                .iter()
+                .map(|&(index, value)| {
+                    let (len, op) = (SeccompCmpArgLen::Dword, SeccompCmpOp::Eq);
+                    SeccompCondition::new(index, len, op, u64::from(value)).map_err(failed)
+                })
                 .collect::<io::Result<_>>()?,
         };
         allowed.push(SeccompRule::new(conditions).map_err(failed)?);
@@ -681,6 +693,44 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // Runs the compiled filters on both sides of the pin: the vsock worker
+    // reads a peer's uid and no other option, and no other thread reads one.
+    #[test]
+    fn getsockopt_admits_only_peer_credentials() {
+        let sol = libc::SOL_SOCKET as u64;
+        let peercred = libc::SO_PEERCRED as u64;
+        let getsockopt = |thread: Thread, level: u64, name: u64| {
+            verdict_with(
+                &installed(thread),
+                libc::SYS_getsockopt,
+                [3, level, name, 0, 0, 0],
+            )
+        };
+        assert_eq!(
+            getsockopt(Thread::Vsock, sol, peercred),
+            libc::SECCOMP_RET_ALLOW
+        );
+        for (level, name) in [
+            (sol, libc::SO_TYPE as u64),
+            (sol, libc::SO_PEERSEC as u64),
+            (libc::IPPROTO_TCP as u64, peercred),
+        ] {
+            assert_eq!(
+                getsockopt(Thread::Vsock, level, name),
+                libc::SECCOMP_RET_TRAP,
+                "vsock passes getsockopt({level}, {name})"
+            );
+        }
+        for thread in [Thread::Vmm, Thread::Vcpu, Thread::Block, Thread::Net] {
+            assert_eq!(
+                getsockopt(thread, sol, peercred),
+                libc::SECCOMP_RET_TRAP,
+                "{}",
+                thread.name()
+            );
         }
     }
 
