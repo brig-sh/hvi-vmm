@@ -126,14 +126,25 @@
 //! killed (`dmesg`, or `auditctl`) while the VMM keeps running. The open
 //! refusal stays in under it, unrecorded.
 //!
+//! # What a debug build adds
+//!
+//! std's debug build calls `fcntl(fd, F_GETFD)` before it closes an `OwnedFd`,
+//! to assert the descriptor is open. A vCPU thread closes its vCPU and kick
+//! descriptors when it stops, and each worker closes what it serves as it
+//! exits. So a debug build adds `fcntl` to `vcpu`, `block`, `net` and `vsock`
+//! with one condition: the command in argument 1 must be `F_GETFD`. Any other
+//! command traps. `vmm` already allows `fcntl` whatever the command. A release
+//! build installs none of it.
+//!
 //! # Argument conditions
 //!
-//! A rule may match an argument as well as the syscall. Only the `ioctl` rules
-//! do, on the request number. `block`, `net` and `vsock` allow `ioctl` only for
-//! the requests their threads make, so a worker cannot reach the rest of KVM's
-//! ioctls, or another descriptor's. The `ioctl` rule of `vmm` and `vcpu`
-//! refuses `TIOCSTI` and `TIOCLINUX` on any descriptor and allows every other
-//! request. A refused request traps like an off-list syscall.
+//! A rule may match an argument as well as the syscall. In a release build only
+//! the `ioctl` rules do, on the request number. `block`, `net` and `vsock`
+//! allow `ioctl` only for the requests their threads make, so a worker cannot
+//! reach the rest of KVM's ioctls, or another descriptor's. The `ioctl` rule of
+//! `vmm` and `vcpu` refuses `TIOCSTI` and `TIOCLINUX` on any descriptor and
+//! allows every other request. A refused request traps like an off-list
+//! syscall.
 //!
 //! The process shares the operator's terminal. Each request can push bytes
 //! into a terminal's input, and the operator's shell reads them as typed input
@@ -234,6 +245,13 @@ fn allowlist(thread: Thread, log: bool) -> io::Result<BpfProgram> {
             Request::IsNot(requests) => requests
                 .iter()
                 .map(|&request| condition(SeccompCmpOp::Ne, request))
+                .collect::<io::Result<_>>()?,
+            Request::Args(args) => args
+                .iter()
+                .map(|&(index, value)| {
+                    let (len, op) = (SeccompCmpArgLen::Dword, SeccompCmpOp::Eq);
+                    SeccompCondition::new(index, len, op, u64::from(value)).map_err(failed)
+                })
                 .collect::<io::Result<_>>()?,
         };
         allowed.push(SeccompRule::new(conditions).map_err(failed)?);
@@ -681,6 +699,50 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // std's debug build checks a descriptor with `fcntl(fd, F_GETFD)` before
+    // it closes it, on whichever thread drops it. A debug build lets every
+    // thread but `vmm` make that check and no other `fcntl`; a release build
+    // lets none of them make any. `vmm` allows every command in both.
+    #[test]
+    fn fcntl_allows_only_the_descriptor_check_of_a_debug_build() {
+        let get_fd = if cfg!(debug_assertions) {
+            libc::SECCOMP_RET_ALLOW
+        } else {
+            libc::SECCOMP_RET_TRAP
+        };
+        let others = [
+            libc::F_SETFD,
+            libc::F_GETFL,
+            libc::F_SETFL,
+            libc::F_DUPFD,
+            libc::F_DUPFD_CLOEXEC,
+        ];
+        for thread in [Thread::Vcpu, Thread::Block, Thread::Net, Thread::Vsock] {
+            let filters = installed(thread);
+            let fcntl = |command: libc::c_int| {
+                verdict_with(&filters, libc::SYS_fcntl, [3, command as u64, 0, 0, 0, 0])
+            };
+            assert_eq!(fcntl(libc::F_GETFD), get_fd, "{}, F_GETFD", thread.name());
+            for command in others {
+                assert_eq!(
+                    fcntl(command),
+                    libc::SECCOMP_RET_TRAP,
+                    "{} passes fcntl command {command}",
+                    thread.name()
+                );
+            }
+        }
+        let filters = installed(Thread::Vmm);
+        for command in [libc::F_GETFD].into_iter().chain(others) {
+            let args = [3, command as u64, 0, 0, 0, 0];
+            assert_eq!(
+                verdict_with(&filters, libc::SYS_fcntl, args),
+                libc::SECCOMP_RET_ALLOW,
+                "vmm refuses fcntl command {command}"
+            );
         }
     }
 

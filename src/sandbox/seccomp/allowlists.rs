@@ -30,13 +30,13 @@ use super::Thread;
 pub(super) struct Rule {
     /// The syscall's number on the architecture hvi is built for.
     pub(super) number: i64,
-    /// What the rule requires of the call's request, when the call is an
-    /// `ioctl`.
+    /// What the rule requires of the call's arguments: of the request, when
+    /// the call is an `ioctl`.
     pub(super) request: Request,
 }
 
-/// What a rule requires of the request of an `ioctl`, the call's second
-/// argument.
+/// What a rule requires of a call's arguments: of the request of an `ioctl`,
+/// the call's second argument, or of the arguments of another call.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Request {
     /// Nothing, so the rule allows the syscall whatever its arguments.
@@ -45,6 +45,10 @@ pub(super) enum Request {
     Is(libc::Ioctl),
     /// The request is none of these.
     IsNot(&'static [libc::Ioctl]),
+    /// Each argument, by its index, is the value beside it, compared in its
+    /// low 32 bits as a request is.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    Args(&'static [(u8, u32)]),
 }
 
 impl Rule {
@@ -54,6 +58,16 @@ impl Rule {
         Self {
             number,
             request: Request::Any,
+        }
+    }
+
+    /// Returns the rule that allows the syscall `number` when each argument in
+    /// `args`, by its index, is the value beside it.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    const fn syscall_with(number: libc::c_long, args: &'static [(u8, u32)]) -> Self {
+        Self {
+            number,
+            request: Request::Args(args),
         }
     }
 
@@ -90,6 +104,19 @@ const TERMINAL_INPUT: &[libc::Ioctl] = &[libc::TIOCSTI, libc::TIOCLINUX];
 #[cfg(target_arch = "x86_64")]
 pub(super) const KVM_IRQ_LINE: libc::Ioctl =
     libc::_IOW::<kvm_bindings::kvm_irq_level>(kvm_bindings::KVMIO, 0x61);
+
+/// std's check, in a debug build, that a descriptor it closes is open: `fcntl`
+/// with `F_GETFD` and no other command.
+///
+/// std's debug build calls `fcntl(fd, F_GETFD)` before it closes an `OwnedFd`.
+/// A vCPU thread closes its vCPU and kick descriptors when it stops, and each
+/// worker closes what it serves as it exits, so without the rule a debug build
+/// died with `SIGSYS` at the end of every sandboxed run. A debug build adds it
+/// to every list but `vmm`, which allows `fcntl` whatever the command. A
+/// release build installs none of it.
+#[cfg(debug_assertions)]
+pub(super) const DESCRIPTOR_CHECK: Rule =
+    Rule::syscall_with(libc::SYS_fcntl, &[(1, libc::F_GETFD as u32)]);
 
 impl Thread {
     /// Every kind of thread that has an allowlist.
@@ -281,6 +308,9 @@ const VCPU: &[Rule] = &[
     Rule::syscall(libc::SYS_read),
     // Safety net: a device dropping a descriptor.
     Rule::syscall(libc::SYS_close),
+    // std's check before it closes a descriptor, in a debug build.
+    #[cfg(debug_assertions)]
+    DESCRIPTOR_CHECK,
     // vhost-user: the virtio-fs daemon connection a failed handover or reset
     // breaks.
     Rule::syscall(libc::SYS_shutdown),
@@ -345,6 +375,9 @@ const VSOCK: &[Rule] = &[
     Rule::ioctl(libc::TCFLSH),
     // A connection that ended.
     Rule::syscall(libc::SYS_close),
+    // std's check before it closes a descriptor, in a debug build.
+    #[cfg(debug_assertions)]
+    DESCRIPTOR_CHECK,
 ];
 
 /// The calls of a disk's worker thread, beside [`BASE`].
@@ -399,6 +432,9 @@ const BLOCK: &[Rule] = &[
     Rule::ioctl(libc::TCFLSH),
     // The worker dropping the backing file and its wake as it exits.
     Rule::syscall(libc::SYS_close),
+    // std's check before it closes a descriptor, in a debug build.
+    #[cfg(debug_assertions)]
+    DESCRIPTOR_CHECK,
 ];
 
 /// The calls of the NIC's worker thread, beside [`BASE`].
@@ -445,6 +481,9 @@ const NET: &[Rule] = &[
     Rule::ioctl(libc::TCFLSH),
     // The worker dropping its backend, once lost or as the worker exits.
     Rule::syscall(libc::SYS_close),
+    // std's check before it closes a descriptor, in a debug build.
+    #[cfg(debug_assertions)]
+    DESCRIPTOR_CHECK,
 ];
 
 #[cfg(test)]
@@ -461,9 +500,32 @@ mod tests {
         };
     }
 
-    /// Returns the numbers of the syscalls the filter of `thread` allows.
+    /// Returns the numbers of the syscalls the filter of `thread` allows,
+    /// leaving out the descriptor check a debug build adds.
+    ///
+    /// The tests here state what a release build allows. The check is one
+    /// `fcntl` command, which a test in the module above runs through the
+    /// compiled filters.
     fn numbers(thread: Thread) -> BTreeSet<i64> {
-        thread.rules().map(|rule| rule.number).collect()
+        thread
+            .rules()
+            .filter(|rule| !is_descriptor_check(rule))
+            .map(|rule| rule.number)
+            .collect()
+    }
+
+    /// Returns whether `rule` is [`DESCRIPTOR_CHECK`], which a debug build
+    /// adds.
+    fn is_descriptor_check(rule: &Rule) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            rule.number == DESCRIPTOR_CHECK.number && rule.request == DESCRIPTOR_CHECK.request
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = rule;
+            false
+        }
     }
 
     // A filter allows a syscall when one of its rules matches, and a rule with

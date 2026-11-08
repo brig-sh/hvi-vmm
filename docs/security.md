@@ -157,6 +157,14 @@ aarch64 has `ppoll` alone. `vsock` has `epoll_wait` on x86-64 only, beside
 `epoll_pwait`. The `KVM_IRQ_LINE` rules of `block`, `net` and `vsock` are on
 x86-64 only.
 
+A debug build adds one rule to `vcpu`, `block`, `net` and `vsock`: `fcntl` with
+`F_GETFD` as its command, and no other command. std's debug build calls
+`fcntl(fd, F_GETFD)` before it closes an `OwnedFd`, to assert the descriptor is
+open. A vCPU thread closes descriptors when it stops, and each worker closes
+what it serves as it exits. Without the rule a debug build died with `SIGSYS` at
+the end of every sandboxed run. `vmm` already allows `fcntl`. The filters a
+release build installs are unchanged.
+
 Failure behaviour differs by install site, and all three fail closed:
 
 - A list that will not compile refuses the boot, before any thread is spawned.
@@ -221,7 +229,8 @@ sandbox is secure.
   and `vcpu` filters refuse `TIOCSTI` and `TIOCLINUX` and allow every other
   `ioctl` request. `sendmsg` is unconstrained under `vmm` and `vcpu`. Every
   `ioctl` request that is allowed, in any filter, reaches every descriptor the
-  process already holds.
+  process already holds. A debug build adds one condition, on `fcntl` in
+  `vcpu`, `block`, `net` and `vsock`.
 - **It does not remove the risk of an escape.** It reduces what an escape
   reaches first.
 

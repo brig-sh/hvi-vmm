@@ -15,8 +15,8 @@ constant, under a comment that says why the call is there:
 Rule::syscall(libc::SYS_pwrite64),
 ```
 
-A rule can also match the request of an `ioctl`. No other rule matches an
-argument. Each `ioctl` rule of `block`, `net` and `vsock` allows one request,
+A rule can also match the request of an `ioctl`. In a release build no other
+rule matches an argument. Each `ioctl` rule of `block`, `net` and `vsock` allows one request,
 which comes from libc's constant, or is built as the header builds it where libc
 has none:
 
@@ -122,6 +122,16 @@ strictest answer of a thread's filters, so an open is refused rather than
 trapped, and the process still opens nothing. musl's malloc opens no file, so a
 musl build installs the allowlist alone.
 
+## What a debug build adds
+
+std's debug build calls `fcntl(fd, F_GETFD)` before it closes an `OwnedFd`, to
+assert the descriptor is open. A vCPU thread closes descriptors when it stops,
+and each worker closes what it serves as it exits, so a debug build adds one
+rule, `DESCRIPTOR_CHECK`, to `vcpu`, `block`, `net` and `vsock`, under
+`cfg(debug_assertions)`: `fcntl` with `F_GETFD` as argument 1. Any other command
+traps, and `vmm` already allows `fcntl` whatever the command. A release build
+installs none of it, and the list tests leave it out of what they count.
+
 ## Changing a list
 
 Adding a syscall is granting a right to a process that parses guest-controlled
@@ -147,6 +157,8 @@ data, so the bar is a demonstrated need, not a suspicion:
    file sync, and which `ioctl` requests `block`, `net` and `vsock` allow. The
    opens a glibc build adds are compiled in by the code, behind the filter that
    refuses them. One more runs the `vmm` and `vcpu` `ioctl` rules of the test's
-   own architecture over the refused requests and a few allowed ones.
+   own architecture over the refused requests and a few allowed ones, and
+   another runs every list's `fcntl` over `F_GETFD` and other commands, which
+   tells a debug build from a release one.
 4. `hvi seccomp-selftest` -- installs the real filters in child processes and
    checks what survives.
