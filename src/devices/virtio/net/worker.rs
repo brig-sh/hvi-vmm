@@ -25,6 +25,7 @@ use serde::Serialize;
 
 use super::backend::{Backend, Incoming, Written};
 use super::device::{MAX_FRAME_LEN, NET_HDR_LEN, RX_QUEUE, TX_QUEUE};
+use super::dhcp::Lease;
 use super::flow;
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{worker, Queue};
@@ -58,6 +59,10 @@ pub(super) struct Active {
     /// Whether the worker holds a frame of this activation that the backend
     /// has not taken whole.
     pub(super) frame_held: bool,
+    /// The guest's DHCP lease on a gateway or a tap, which the flow records
+    /// are checked against. It starts empty with each activation, so a reset
+    /// clears it.
+    pub(super) lease: Lease,
 }
 
 impl Active {
@@ -228,6 +233,8 @@ struct NetLostRecord {
 pub(crate) struct Worker {
     /// What carries the frames.
     backend: Backend,
+    /// The guest's MAC, the client whose DHCP lease the worker follows.
+    mac: [u8; 6],
     /// The guest RAM the queues and the buffers are in.
     ram: Arc<GuestRam>,
     /// The ledger the flows are recorded in.
@@ -259,11 +266,13 @@ pub(crate) struct Worker {
 
 impl Worker {
     /// Returns the worker that serves the queues of `shared` in `ram` over
-    /// `backend` and records each flow in `ledger`.
+    /// `backend` and records each flow in `ledger`, for the guest whose MAC is
+    /// `mac`.
     ///
     /// It takes the link behind `link_up` down when it loses the backend.
     pub(super) fn new(
         backend: Backend,
+        mac: [u8; 6],
         ram: &Arc<GuestRam>,
         ledger: &Arc<Ledger>,
         shared: &Arc<Shared>,
@@ -271,6 +280,7 @@ impl Worker {
     ) -> Self {
         Self {
             backend,
+            mac,
             ram: Arc::clone(ram),
             ledger: Arc::clone(ledger),
             shared: Arc::clone(shared),
@@ -608,11 +618,21 @@ impl Worker {
             if let Some(queue) = active.queues[usize::from(TX_QUEUE)].as_mut() {
                 used |= queue.add_used(&self.ram, head, 0);
             }
-            drop(state);
-
             // A chain that is incomplete, longer than the buffer or no longer
             // than its header holds no frame.
-            let Some(len) = len.filter(|len| *len > NET_HDR_LEN) else {
+            let len = len.filter(|len| *len > NET_HDR_LEN);
+            // The frame's record is checked against the lease the guest held
+            // when it sent the frame, so a RELEASE, which is sent from the
+            // leased address, is recorded before the lease goes.
+            let leased = active.lease.addr;
+            if let Some(len) = len {
+                active
+                    .lease
+                    .follow_client(&self.transmit_buffer[NET_HDR_LEN..len], self.mac);
+            }
+            drop(state);
+
+            let Some(len) = len else {
                 continue;
             };
             let frame = &self.transmit_buffer[NET_HDR_LEN..len];
@@ -621,7 +641,7 @@ impl Worker {
                 fed.get_or_insert(sink);
             }
             if !self.backend.answer(frame, &mut events, activation) {
-                events.extend(flow::observe(frame));
+                events.extend(flow::observe(frame, leased));
             }
             let bytes = self.backend.prepend_header(&mut self.transmit_buffer, len);
             self.write(bytes, false, activation);
@@ -691,6 +711,11 @@ impl Worker {
             if returned {
                 used = Some(active.activation);
             }
+            // Only a reply a buffer took answers the guest. A buffer that went
+            // back empty as malformed carried none.
+            if matches!(delivery, Delivery::Delivered) {
+                active.lease.follow_delivered(frame, self.mac);
+            }
             drop(state);
             if malformed && !std::mem::replace(&mut self.malformed_reported, true) {
                 stderrln!(
@@ -758,6 +783,9 @@ mod tests {
     use virtio_bindings::virtio_mmio::VIRTIO_MMIO_INT_CONFIG;
 
     use super::super::device::{VirtioNet, S_LINK_UP};
+    use super::super::dhcp::{
+        DHCP_ACK, DHCP_DISCOVER, DHCP_NAK, DHCP_OFFER, DHCP_RELEASE, DHCP_REQUEST,
+    };
     use super::super::gateway::testing::framed;
     use super::super::packet::{eth_frame, ipv4_packet, udp_datagram, ETH_IPV4, IP_UDP};
     use super::super::stub::testing::bootp_discover;
@@ -1671,6 +1699,300 @@ mod tests {
 
         assert!(fixture.take_received().is_empty());
         assert!(!fixture.worker.backend.has_incoming());
+    }
+
+    /// The DHCP server behind the gateway, and the address it leases.
+    const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 87, 0, 1);
+    const LEASED: Ipv4Addr = Ipv4Addr::new(10, 87, 0, 2);
+    /// A client behind the guest, in a nested VM or a container.
+    const OTHER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x99];
+
+    /// Returns a DHCP message of type `msg_type` for transaction `xid` from the
+    /// client `mac`, sent from `src` to the server.
+    fn client_dhcp(mac: [u8; 6], msg_type: u8, xid: [u8; 4], src: Ipv4Addr) -> Vec<u8> {
+        let mut bootp = bootp_discover(mac);
+        bootp[4..8].copy_from_slice(&xid);
+        bootp[242] = msg_type;
+        let udp = udp_datagram(68, 67, &bootp);
+        let dst = if src.is_unspecified() {
+            Ipv4Addr::BROADCAST
+        } else {
+            SERVER_IP
+        };
+        let ip = ipv4_packet(src, dst, IP_UDP, &udp);
+        eth_frame(OUR_MAC, mac, ETH_IPV4, &ip)
+    }
+
+    /// Returns a DHCP reply of type `msg_type` for transaction `xid` to the
+    /// client `mac`, leasing `yiaddr`.
+    fn server_dhcp(mac: [u8; 6], msg_type: u8, xid: [u8; 4], yiaddr: Ipv4Addr) -> Vec<u8> {
+        let mut bootp = bootp_discover(mac);
+        bootp[0] = 2; // op = reply
+        bootp[4..8].copy_from_slice(&xid);
+        bootp[16..20].copy_from_slice(&yiaddr.octets());
+        bootp[242] = msg_type;
+        let udp = udp_datagram(67, 68, &bootp);
+        let ip = ipv4_packet(SERVER_IP, Ipv4Addr::BROADCAST, IP_UDP, &udp);
+        eth_frame(mac, OUR_MAC, ETH_IPV4, &ip)
+    }
+
+    /// Returns the source and the lease flag of each flow record the worker
+    /// took since the last call.
+    fn take_flows(fixture: &Fixture) -> Vec<(Ipv4Addr, Option<bool>)> {
+        let mut state = fixture.worker.shared.lock();
+        state
+            .events
+            .drain(..)
+            .filter_map(|event| match event {
+                CapturedEvent::NetFlow {
+                    src, src_leased, ..
+                } => Some((src, src_leased)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Transmits `frame` and returns the records of the pass.
+    fn transmit_one(fixture: &mut Fixture, frame: &[u8]) -> Vec<(Ipv4Addr, Option<bool>)> {
+        fixture.send(frame);
+        assert!(!fixture.worker.transmit(&mut None));
+        take_flows(fixture)
+    }
+
+    /// Returns the ledger's lease flag for one UDP frame the guest sends from
+    /// `src`.
+    fn lease_flag(fixture: &mut Fixture, src: Ipv4Addr) -> Option<bool> {
+        let udp = udp_datagram(1234, 9999, b"x");
+        let ip = ipv4_packet(src, Ipv4Addr::new(1, 2, 3, 4), IP_UDP, &udp);
+        match transmit_one(fixture, &eth_frame(OUR_MAC, GUEST_MAC, ETH_IPV4, &ip)).as_slice() {
+            [(got, flag)] => {
+                assert_eq!(*got, src, "the record keeps the source on the wire");
+                *flag
+            }
+            flows => panic!("expected one flow record, got {flows:?}"),
+        }
+    }
+
+    /// Has the gateway send `frame` to the guest, behind a receive buffer
+    /// posted for it, and returns what the guest received.
+    fn from_gateway(fixture: &mut Fixture, theirs: &mut UnixStream, frame: &[u8]) -> Vec<Vec<u8>> {
+        fixture.post(2048);
+        theirs.write_all(&framed(&[frame])).unwrap();
+        fixture.worker.receive(&mut None);
+        fixture.take_received()
+    }
+
+    /// Returns the transaction the worker holds open for the guest.
+    fn open_xid(fixture: &Fixture) -> Option<[u8; 4]> {
+        let state = fixture.worker.shared.lock();
+        state.active.as_ref().unwrap().lease.xid
+    }
+
+    /// Runs the guest's REQUEST for `xid` and the server's ACK of it through
+    /// the gateway.
+    fn lease_through(fixture: &mut Fixture, theirs: &mut UnixStream, xid: [u8; 4]) {
+        let unspecified = Ipv4Addr::UNSPECIFIED;
+        transmit_one(
+            fixture,
+            &client_dhcp(GUEST_MAC, DHCP_REQUEST, xid, unspecified),
+        );
+        let ack = server_dhcp(GUEST_MAC, DHCP_ACK, xid, LEASED);
+        assert_eq!(from_gateway(fixture, theirs, &ack), [ack]);
+    }
+
+    // On a gateway the lease is the one the ACK the guest received carried.
+    // An ACK for another MAC or another transaction, and an OFFER, lease
+    // nothing.
+    #[test]
+    fn relayed_flow_is_checked_against_the_lease_delivered_to_the_guest() {
+        let (mut fixture, mut theirs) = on_gateway();
+        let xid = [0xaa, 0xbb, 0xcc, 0xdd];
+        assert_eq!(lease_flag(&mut fixture, LEASED), None, "no lease seen");
+
+        // An ACK before the guest asked for a lease is not a lease.
+        let ack = server_dhcp(GUEST_MAC, DHCP_ACK, xid, LEASED);
+        from_gateway(&mut fixture, &mut theirs, &ack);
+        assert_eq!(lease_flag(&mut fixture, LEASED), None, "unsolicited ACK");
+
+        let unspecified = Ipv4Addr::UNSPECIFIED;
+        let request = client_dhcp(GUEST_MAC, DHCP_REQUEST, xid, unspecified);
+        assert_eq!(
+            transmit_one(&mut fixture, &request),
+            [(unspecified, None)],
+            "the REQUEST from 0.0.0.0 has no lease flag"
+        );
+
+        for reply in [
+            server_dhcp(GUEST_MAC, DHCP_ACK, [1, 2, 3, 4], LEASED),
+            server_dhcp(OTHER_MAC, DHCP_ACK, xid, LEASED),
+            server_dhcp(GUEST_MAC, DHCP_OFFER, xid, LEASED),
+        ] {
+            assert_eq!(from_gateway(&mut fixture, &mut theirs, &reply), [reply]);
+            assert_eq!(lease_flag(&mut fixture, LEASED), None, "still no lease");
+        }
+
+        from_gateway(&mut fixture, &mut theirs, &ack);
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true));
+        assert_eq!(
+            lease_flag(&mut fixture, Ipv4Addr::new(10, 87, 0, 3)),
+            Some(false)
+        );
+
+        // The transaction is answered: a second ACK for the same xid, from a
+        // host that saw it broadcast, does not move the lease.
+        let late = server_dhcp(GUEST_MAC, DHCP_ACK, xid, Ipv4Addr::new(10, 87, 0, 66));
+        from_gateway(&mut fixture, &mut theirs, &late);
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true), "late ACK");
+    }
+
+    // The guest's only buffer is too small for the ACK, so the ACK is dropped
+    // and never reaches the guest. The transaction stays open for the ACK that
+    // answers the retransmission.
+    #[test]
+    fn dropped_ack_leases_nothing() {
+        let (mut fixture, mut theirs) = on_gateway();
+        let xid = [1, 1, 1, 1];
+        let request = client_dhcp(GUEST_MAC, DHCP_REQUEST, xid, Ipv4Addr::UNSPECIFIED);
+        transmit_one(&mut fixture, &request);
+        fixture.post(64);
+        let ack = server_dhcp(GUEST_MAC, DHCP_ACK, xid, LEASED);
+        theirs.write_all(&framed(&[&ack])).unwrap();
+        fixture.worker.receive(&mut None);
+        assert!(fixture.take_received().is_empty(), "the ACK did not fit");
+        assert_eq!(lease_flag(&mut fixture, LEASED), None, "dropped ACK");
+        assert_eq!(open_xid(&fixture), Some(xid), "the xid is kept");
+
+        // The buffer stays at the front of the ring. The guest makes it large
+        // enough for the ACK that answers its retransmission.
+        let slot = 0;
+        let buffer = fixture.buffer(slot);
+        fixture.describe(fixture.base, slot, buffer, 2048, VIRTQ_DESC_F_WRITE, 0);
+        theirs.write_all(&framed(&[&ack])).unwrap();
+        fixture.worker.receive(&mut None);
+        assert_eq!(fixture.take_received(), [ack]);
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true));
+    }
+
+    // The only buffer posted is too small for the virtio-net header, so it goes
+    // back to the guest empty and carries no ACK. The ACK waits with the
+    // gateway for the next buffer, and leases once that buffer takes it.
+    #[test]
+    fn malformed_buffer_that_went_back_empty_leases_nothing() {
+        let (mut fixture, mut theirs) = on_gateway();
+        let xid = [8, 8, 8, 8];
+        let request = client_dhcp(GUEST_MAC, DHCP_REQUEST, xid, Ipv4Addr::UNSPECIFIED);
+        transmit_one(&mut fixture, &request);
+        fixture.post(NET_HDR_LEN as u32 - 1);
+        let ack = server_dhcp(GUEST_MAC, DHCP_ACK, xid, LEASED);
+        theirs.write_all(&framed(&[&ack])).unwrap();
+        fixture.worker.receive(&mut None);
+        assert_eq!(
+            fixture.take_received(),
+            [Vec::<u8>::new()],
+            "went back empty"
+        );
+        assert_eq!(lease_flag(&mut fixture, LEASED), None, "no ACK reached it");
+        assert_eq!(open_xid(&fixture), Some(xid), "the xid is kept");
+
+        fixture.post(2048);
+        fixture.worker.receive(&mut None);
+        assert_eq!(fixture.take_received(), [ack]);
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true));
+    }
+
+    #[test]
+    fn nak_that_answers_the_guests_request_clears_the_lease() {
+        let (mut fixture, mut theirs) = on_gateway();
+        let xid = [2, 2, 2, 2];
+        lease_through(&mut fixture, &mut theirs, xid);
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true));
+
+        // A NAK for the answered transaction, or for another, changes nothing.
+        let unspecified = Ipv4Addr::UNSPECIFIED;
+        let nak = server_dhcp(GUEST_MAC, DHCP_NAK, xid, unspecified);
+        from_gateway(&mut fixture, &mut theirs, &nak);
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true), "late NAK");
+
+        // The guest renews from its address and the server refuses.
+        let renew = [3, 3, 3, 3];
+        transmit_one(
+            &mut fixture,
+            &client_dhcp(GUEST_MAC, DHCP_REQUEST, renew, LEASED),
+        );
+        let stray = server_dhcp(GUEST_MAC, DHCP_NAK, [9, 9, 9, 9], unspecified);
+        from_gateway(&mut fixture, &mut theirs, &stray);
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true), "wrong xid");
+        let nak = server_dhcp(GUEST_MAC, DHCP_NAK, renew, unspecified);
+        from_gateway(&mut fixture, &mut theirs, &nak);
+        assert_eq!(lease_flag(&mut fixture, LEASED), None, "NAKed");
+    }
+
+    #[test]
+    fn release_the_guest_sends_clears_the_lease() {
+        let (mut fixture, mut theirs) = on_gateway();
+        let xid = [4, 4, 4, 4];
+        lease_through(&mut fixture, &mut theirs, xid);
+
+        // A RELEASE from another client behind the guest is not the guest's.
+        transmit_one(
+            &mut fixture,
+            &client_dhcp(OTHER_MAC, DHCP_RELEASE, xid, LEASED),
+        );
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true));
+
+        // The RELEASE itself is sent from the leased address.
+        assert_eq!(
+            transmit_one(
+                &mut fixture,
+                &client_dhcp(GUEST_MAC, DHCP_RELEASE, xid, LEASED)
+            ),
+            [(LEASED, Some(true))],
+            "the RELEASE's record"
+        );
+        assert_eq!(lease_flag(&mut fixture, LEASED), None, "released");
+    }
+
+    // The driver resets the device, and its next activation starts with no
+    // lease and no open transaction.
+    #[test]
+    fn device_reset_clears_the_lease() {
+        let (mut fixture, mut theirs) = on_gateway();
+        lease_through(&mut fixture, &mut theirs, [5, 5, 5, 5]);
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true));
+        let renew = [6, 6, 6, 6];
+        transmit_one(
+            &mut fixture,
+            &client_dhcp(GUEST_MAC, DHCP_REQUEST, renew, LEASED),
+        );
+
+        fixture.net.reset();
+        fixture.activate(BASE + ACTIVATION_STRIDE);
+        assert_eq!(
+            open_xid(&fixture),
+            None,
+            "the open transaction is forgotten"
+        );
+        assert_eq!(lease_flag(&mut fixture, LEASED), None, "after a reset");
+    }
+
+    // A client behind the guest shares the NIC. Its DISCOVER carries its own
+    // chaddr and must not take the slot of the guest's open transaction.
+    #[test]
+    fn request_from_another_client_leaves_the_guests_transaction_open() {
+        let (mut fixture, mut theirs) = on_gateway();
+        let xid = [6, 6, 6, 6];
+        let unspecified = Ipv4Addr::UNSPECIFIED;
+        transmit_one(
+            &mut fixture,
+            &client_dhcp(GUEST_MAC, DHCP_REQUEST, xid, unspecified),
+        );
+        transmit_one(
+            &mut fixture,
+            &client_dhcp(OTHER_MAC, DHCP_DISCOVER, [7, 7, 7, 7], unspecified),
+        );
+        let ack = server_dhcp(GUEST_MAC, DHCP_ACK, xid, LEASED);
+        from_gateway(&mut fixture, &mut theirs, &ack);
+        assert_eq!(lease_flag(&mut fixture, LEASED), Some(true));
     }
 
     // The worker waits for no backend after the loss.

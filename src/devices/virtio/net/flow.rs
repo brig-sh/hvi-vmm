@@ -16,10 +16,15 @@
 
 use std::net::Ipv4Addr;
 
+use super::dhcp;
 use super::packet::{ETH_IPV4, IP_ICMP, IP_TCP, IP_UDP};
 use crate::events::CapturedEvent;
 
 /// Returns the record of one IPv4 flow, with no TLS server name.
+///
+/// `leased` is the address leased to the guest, or `None` while the device has
+/// seen no lease. The record says whether `src` is that address.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn net_flow(
     proto: u8,
     src: Ipv4Addr,
@@ -28,6 +33,7 @@ pub(super) fn net_flow(
     dst_port: u16,
     bytes: u64,
     dns: Option<String>,
+    leased: Option<Ipv4Addr>,
 ) -> CapturedEvent {
     CapturedEvent::NetFlow {
         proto,
@@ -38,6 +44,7 @@ pub(super) fn net_flow(
         bytes,
         dns,
         sni: None,
+        src_leased: dhcp::src_leased(src, leased),
     }
 }
 
@@ -45,7 +52,8 @@ pub(super) fn net_flow(
 /// frame is not an IPv4 TCP, UDP or ICMP packet, or is cut short.
 ///
 /// The record holds the five-tuple, and for a TLS ClientHello the server name.
-pub(super) fn observe(frame: &[u8]) -> Option<CapturedEvent> {
+/// It says whether the source is `leased`, the address leased to the guest.
+pub(super) fn observe(frame: &[u8], leased: Option<Ipv4Addr>) -> Option<CapturedEvent> {
     if frame.len() < 14 || u16::from_be_bytes([frame[12], frame[13]]) != ETH_IPV4 {
         return None;
     }
@@ -73,6 +81,7 @@ pub(super) fn observe(frame: &[u8]) -> Option<CapturedEvent> {
                 bytes: l4.len() as u64,
                 dns: None,
                 sni,
+                src_leased: dhcp::src_leased(src, leased),
             })
         }
         IP_UDP if l4.len() >= 8 => {
@@ -86,9 +95,19 @@ pub(super) fn observe(frame: &[u8]) -> Option<CapturedEvent> {
                 dport,
                 l4.len() as u64,
                 None,
+                leased,
             ))
         }
-        IP_ICMP => Some(net_flow(IP_ICMP, src, 0, dst, 0, l4.len() as u64, None)),
+        IP_ICMP => Some(net_flow(
+            IP_ICMP,
+            src,
+            0,
+            dst,
+            0,
+            l4.len() as u64,
+            None,
+            leased,
+        )),
         _ => None,
     }
 }
