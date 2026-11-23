@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File, Permissions};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -1271,6 +1272,9 @@ struct ParkedCache {
     /// They are host descriptors like any other, so they count against the same
     /// budget as the guest's own handles rather than adding to it.
     limit: usize,
+    /// How many descriptors were evicted to make room since the device was
+    /// made, for the stop report.
+    evictions: u64,
 }
 
 impl ParkedCache {
@@ -1280,6 +1284,7 @@ impl ParkedCache {
             order: VecDeque::new(),
             ticks: 0,
             limit,
+            evictions: 0,
         }
     }
 
@@ -1342,11 +1347,12 @@ impl ParkedCache {
     #[must_use]
     fn evict_one(&mut self) -> Option<File> {
         while let Some((node, tick)) = self.order.pop_front() {
-            // An appearance the node has since been parked past is not its
-            // place in the order, so it says nothing about what to evict.
+            // The node was taken out or parked again after this appearance was
+            // pushed, so the appearance is stale.
             if self.map.get(&node).map(|p| p.tick) != Some(tick) {
                 continue;
             }
+            self.evictions += 1;
             return self.remove(node);
         }
         None
@@ -1386,11 +1392,14 @@ impl ParkedCache {
     }
 }
 
-/// An export's parked cache, locked. It stores the cache's length in the export
-/// when it unlocks, so that length can be read without the lock.
+/// An export's parked cache, locked.
+///
+/// It stores the cache's length and its count of evictions in the export when
+/// it unlocks, so both can be read without the lock.
 struct ParkedGuard<'a> {
     cache: MutexGuard<'a, ParkedCache>,
     len: &'a AtomicUsize,
+    evictions: &'a AtomicU64,
 }
 
 impl std::ops::Deref for ParkedGuard<'_> {
@@ -1410,6 +1419,8 @@ impl std::ops::DerefMut for ParkedGuard<'_> {
 impl Drop for ParkedGuard<'_> {
     fn drop(&mut self) {
         self.len.store(self.cache.len(), Ordering::Relaxed);
+        self.evictions
+            .store(self.cache.evictions, Ordering::Relaxed);
     }
 }
 
@@ -1431,6 +1442,12 @@ struct ExportDescriptors {
     /// The budget is summed from it, so an open that the budget gates takes no
     /// export's parked lock to count.
     parked_len: AtomicUsize,
+    /// The number of descriptors `parked` has evicted, stored each time its
+    /// lock is released.
+    ///
+    /// The stop report reads it, and must not wait for a lock that another
+    /// export's worker can hold.
+    parked_evictions: AtomicU64,
 }
 
 impl ExportDescriptors {
@@ -1439,6 +1456,7 @@ impl ExportDescriptors {
             exclusive: AtomicUsize::new(0),
             parked: Mutex::new(ParkedCache::new(parked_limit)),
             parked_len: AtomicUsize::new(0),
+            parked_evictions: AtomicU64::new(0),
         }
     }
 
@@ -1454,6 +1472,7 @@ impl ExportDescriptors {
         ParkedGuard {
             cache: self.parked.lock().unwrap_or_else(PoisonError::into_inner),
             len: &self.parked_len,
+            evictions: &self.parked_evictions,
         }
     }
 
@@ -1608,6 +1627,38 @@ impl DescriptorBudget {
         // on the lock meanwhile.
         drop(evicted);
         closed
+    }
+}
+
+/// What an export's parked cache did since its device was made.
+///
+/// The cache is sized as a part of the descriptor budget, so `evicted` shows
+/// what that bound costs a workload. `held` is a count at one moment and the
+/// others are totals, so after a device reset `held` can be small while the
+/// totals are large.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParkedStats {
+    /// Opens served from a parked descriptor.
+    pub(crate) hits: u64,
+    /// Opens that reached the host, which are a file's first open, an open that
+    /// may not reuse a descriptor, and an open whose descriptor was closed.
+    pub(crate) misses: u64,
+    /// Parked descriptors closed to make room, for the cache's own bound, for
+    /// the VM's budget or after the host refused a descriptor, whichever export
+    /// needed the room.
+    pub(crate) evicted: u64,
+    /// Descriptors parked now.
+    pub(crate) held: usize,
+}
+
+/// The counts as `name=value` pairs, in field order.
+impl fmt::Display for ParkedStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "hits={} misses={} evicted={} held={}",
+            self.hits, self.misses, self.evicted, self.held
+        )
     }
 }
 
@@ -3925,14 +3976,20 @@ impl VirtioFs {
         drop(self.own.with_parked(ParkedCache::clear));
     }
 
-    /// Opens served from a parked descriptor, and opens that reached the host.
+    /// Returns what the parked cache did since the device was made, or `None`
+    /// under `cache=none`, where nothing is parked and every open would count
+    /// as a miss.
+    ///
+    /// It takes no lock, so the stop report can call it while another export's
+    /// worker holds this export's parked cache.
     #[must_use]
-    pub fn descriptor_cache_stats(&self) -> (u64, u64, usize) {
-        (
-            self.parked_hits,
-            self.parked_misses,
-            self.own.parked_len.load(Ordering::Relaxed),
-        )
+    pub(crate) fn parked_stats(&self) -> Option<ParkedStats> {
+        (self.cache_policy != CachePolicy::None).then(|| ParkedStats {
+            hits: self.parked_hits,
+            misses: self.parked_misses,
+            evicted: self.own.parked_evictions.load(Ordering::Relaxed),
+            held: self.own.parked_len.load(Ordering::Relaxed),
+        })
     }
 
     fn insert_handle(&mut self, handle: FileHandle) -> u64 {
@@ -13285,14 +13342,14 @@ mod tests {
         let fh = try_open(&mut dev, node, 0).unwrap();
         release_handle(&mut dev, node, fh);
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             1,
             "the descriptor is parked"
         );
 
-        let (hits_before, _, _) = dev.descriptor_cache_stats();
+        let hits_before = dev.parked_stats().unwrap().hits;
         let fh = try_open(&mut dev, node, 0).unwrap();
-        let (hits_after, _, _) = dev.descriptor_cache_stats();
+        let hits_after = dev.parked_stats().unwrap().hits;
         assert_eq!(hits_after, hits_before + 1, "the reopen was served from it");
         assert_eq!(read_handle(&mut dev, node, fh, 5), b"first");
         let _ = fs::remove_dir_all(dir);
@@ -13332,13 +13389,13 @@ mod tests {
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
         let fh = try_open(&mut dev, node, 0).unwrap();
         release_handle(&mut dev, node, fh);
-        assert_eq!(dev.descriptor_cache_stats().2, 1);
+        assert_eq!(dev.parked_stats().unwrap().held, 1);
 
         fs::set_permissions(dir.join("f"), fs::Permissions::from_mode(0o000)).unwrap();
 
-        let (hits_before, _, _) = dev.descriptor_cache_stats();
+        let hits_before = dev.parked_stats().unwrap().hits;
         let result = try_open(&mut dev, node, 0);
-        let (hits_after, _, _) = dev.descriptor_cache_stats();
+        let hits_after = dev.parked_stats().unwrap().hits;
         assert_eq!(
             hits_after, hits_before,
             "the parked descriptor was not reused"
@@ -13361,12 +13418,12 @@ mod tests {
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
         let fh = try_open(&mut dev, node, 0).unwrap();
         release_handle(&mut dev, node, fh);
-        assert_eq!(dev.descriptor_cache_stats().2, 1);
+        assert_eq!(dev.parked_stats().unwrap().held, 1);
 
         let out = dev.handle_fuse(&request(UNLINK, FUSE_ROOT_ID, b"f\0"), 4096);
         assert_eq!(get_u32(&out, 4), Some(0), "UNLINK failed");
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             0,
             "the descriptor went with the name"
         );
@@ -13402,9 +13459,9 @@ mod tests {
         let fh = try_open(&mut dev, node, 0).unwrap();
         release_handle(&mut dev, node, fh);
 
-        let (hits_before, _, _) = dev.descriptor_cache_stats();
+        let hits_before = dev.parked_stats().unwrap().hits;
         let fh = try_open(&mut dev, node, LINUX_O_RDWR).unwrap();
-        let (hits_after, _, _) = dev.descriptor_cache_stats();
+        let hits_after = dev.parked_stats().unwrap().hits;
         assert_eq!(
             hits_after, hits_before,
             "a read-only descriptor did not serve a read-write open"
@@ -13423,7 +13480,7 @@ mod tests {
         let fh = try_open(&mut dev, node, 0).unwrap();
         release_handle(&mut dev, node, fh);
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.own.lock_parked().len(),
             0,
             "no descriptor was kept behind the guest's back"
         );
@@ -13450,7 +13507,7 @@ mod tests {
 
         release_handle(&mut dev, node, fh);
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             0,
             "the descriptor that held the lock was closed"
         );
@@ -13475,7 +13532,7 @@ mod tests {
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
         let fh = try_open(&mut dev, node, 0).unwrap();
         release_handle(&mut dev, node, fh);
-        assert_eq!(dev.descriptor_cache_stats().2, 1);
+        assert_eq!(dev.parked_stats().unwrap().held, 1);
 
         let lookups = dev.nodes.get(&node).map_or(0, |n| n.lookups);
         let mut forget = Vec::new();
@@ -13484,7 +13541,7 @@ mod tests {
 
         assert!(!dev.nodes.contains_key(&node), "the node is forgotten");
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             0,
             "its descriptor went with it"
         );
@@ -13500,10 +13557,10 @@ mod tests {
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
         let fh = try_open(&mut dev, node, 0).unwrap();
         release_handle(&mut dev, node, fh);
-        assert_eq!(dev.descriptor_cache_stats().2, 1);
+        assert_eq!(dev.parked_stats().unwrap().held, 1);
 
         dev.reset();
-        assert_eq!(dev.descriptor_cache_stats().2, 0, "the reset closed it");
+        assert_eq!(dev.parked_stats().unwrap().held, 0, "the reset closed it");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -13517,12 +13574,12 @@ mod tests {
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
         let fh = try_open(&mut dev, node, 0).unwrap();
         release_handle(&mut dev, node, fh);
-        assert_eq!(dev.descriptor_cache_stats().2, 1);
+        assert_eq!(dev.parked_stats().unwrap().held, 1);
 
         fs::remove_file(dir.join("f")).unwrap();
         assert_eq!(try_open(&mut dev, node, 0), Err(ENOENT));
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             0,
             "the descriptor did not stay parked under a name that is gone"
         );
@@ -13543,7 +13600,7 @@ mod tests {
         }
 
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             1,
             "one file, one descriptor"
         );
@@ -13583,15 +13640,15 @@ mod tests {
             park(&mut dev, *node);
         }
         release_handle(&mut dev, nodes[0], held);
-        assert_eq!(dev.descriptor_cache_stats().2, 4, "the bound is reached");
+        assert_eq!(dev.parked_stats().unwrap().held, 4, "the bound is reached");
 
         // The fifth park has to evict one, and `f0` is the newest of the four.
         park(&mut dev, nodes[4]);
-        assert_eq!(dev.descriptor_cache_stats().2, 4, "the bound held");
+        assert_eq!(dev.parked_stats().unwrap().held, 4, "the bound held");
 
-        let (hits_before, _, _) = dev.descriptor_cache_stats();
+        let hits_before = dev.parked_stats().unwrap().hits;
         let fh = try_open(&mut dev, nodes[0], 0).unwrap();
-        let (hits_after, _, _) = dev.descriptor_cache_stats();
+        let hits_after = dev.parked_stats().unwrap().hits;
         assert_eq!(
             hits_after,
             hits_before + 1,
@@ -13619,14 +13676,14 @@ mod tests {
         assert_eq!(get_u32(&out, 4), Some(0), "WRITE failed");
         release_handle(&mut dev, node, fh);
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             1,
             "the descriptor is parked"
         );
 
-        let (hits_before, _, _) = dev.descriptor_cache_stats();
+        let hits_before = dev.parked_stats().unwrap().hits;
         let fh = try_open(&mut dev, node, LINUX_O_RDWR).unwrap();
-        let (hits_after, _, _) = dev.descriptor_cache_stats();
+        let hits_after = dev.parked_stats().unwrap().hits;
         assert_eq!(
             hits_after,
             hits_before + 1,
@@ -13646,7 +13703,7 @@ mod tests {
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
         let fh = try_open(&mut dev, node, 0).unwrap();
         release_handle(&mut dev, node, fh);
-        assert_eq!(dev.descriptor_cache_stats().2, 1);
+        assert_eq!(dev.parked_stats().unwrap().held, 1);
 
         // Any metadata write moves ctime while the mode, uid and gid stay put.
         let stamp = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
@@ -13657,9 +13714,9 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(stamp))
             .unwrap();
 
-        let (hits_before, _, _) = dev.descriptor_cache_stats();
+        let hits_before = dev.parked_stats().unwrap().hits;
         let fh = try_open(&mut dev, node, 0).unwrap();
-        let (hits_after, _, _) = dev.descriptor_cache_stats();
+        let hits_after = dev.parked_stats().unwrap().hits;
         assert_eq!(
             hits_after, hits_before,
             "the descriptor was reused across a metadata change"
@@ -13704,20 +13761,24 @@ mod tests {
             let fh = try_open(&mut dev, *node, 0).unwrap();
             release_handle(&mut dev, *node, fh);
         }
-        assert_eq!(dev.descriptor_cache_stats().2, FILES, "all four are parked");
+        assert_eq!(
+            dev.parked_stats().unwrap().held,
+            FILES,
+            "all four are parked"
+        );
         assert!(
             budget.held_count() >= dev.descriptor_budget(),
             "the budget is spent, so the gate runs"
         );
 
-        let (hits_before, _, _) = dev.descriptor_cache_stats();
+        let hits_before = dev.parked_stats().unwrap().hits;
         for _ in 0..2 {
             for node in &nodes {
                 let fh = try_open(&mut dev, *node, 0).unwrap();
                 release_handle(&mut dev, *node, fh);
             }
         }
-        let (hits_after, _, _) = dev.descriptor_cache_stats();
+        let hits_after = dev.parked_stats().unwrap().hits;
         assert_eq!(
             hits_after - hits_before,
             (2 * FILES) as u64,
@@ -13747,7 +13808,7 @@ mod tests {
             let fh = try_open(&mut dev, node, 0).unwrap();
             release_handle(&mut dev, node, fh);
         }
-        assert_eq!(dev.descriptor_cache_stats().2, 4, "four are parked");
+        assert_eq!(dev.parked_stats().unwrap().held, 4, "four are parked");
 
         // The guest is still entitled to its whole budget.
         let mut opened = 0;
@@ -13782,7 +13843,7 @@ mod tests {
             let fh = try_open(&mut a, node, 0).unwrap();
             release_handle(&mut a, node, fh);
         }
-        assert_eq!(a.descriptor_cache_stats().2, LIMIT);
+        assert_eq!(a.parked_stats().unwrap().held, LIMIT);
         assert_eq!(budget.held_count(), LIMIT);
 
         // B is still entitled to the whole budget, and gets it from A's cache,
@@ -13791,7 +13852,7 @@ mod tests {
         let node = lookup_node(&mut b, FUSE_ROOT_ID, b"f0");
         held.push((node, try_open(&mut b, node, 0).unwrap()));
         assert_eq!(
-            a.descriptor_cache_stats().2,
+            a.parked_stats().unwrap().held,
             LIMIT - 1,
             "exactly one of A's was closed"
         );
@@ -13806,7 +13867,11 @@ mod tests {
                 budget.held_count()
             );
         }
-        assert_eq!(a.descriptor_cache_stats().2, 0, "A kept parked descriptors");
+        assert_eq!(
+            a.parked_stats().unwrap().held,
+            0,
+            "A kept parked descriptors"
+        );
 
         // One more is refused by the budget, not by the host.
         let node = lookup_node(&mut b, FUSE_ROOT_ID, format!("f{LIMIT}").as_bytes());
@@ -13921,7 +13986,7 @@ mod tests {
                 dev.dirs.limit,
                 "the walk filled the cache"
             );
-            assert_eq!(dev.descriptor_cache_stats().2, 0, "nothing is parked");
+            assert_eq!(dev.parked_stats().unwrap().held, 0, "nothing is parked");
         }
 
         let (dir, dev) = &mut exports[EXPORTS - 1];
@@ -13976,11 +14041,11 @@ mod tests {
         // closes that descriptor and caches the directory in its place.
         let (node, fh) = held.pop().unwrap();
         release_handle(&mut dev, node, fh);
-        assert_eq!(dev.descriptor_cache_stats().2, 1);
+        assert_eq!(dev.parked_stats().unwrap().held, 1);
         let sub = lookup_node(&mut dev, FUSE_ROOT_ID, b"d0");
         lookup_node(&mut dev, sub, b"f");
         assert_eq!(dev.dirs.held_count(), 1, "the walk was not cached");
-        assert_eq!(dev.descriptor_cache_stats().2, 0);
+        assert_eq!(dev.parked_stats().unwrap().held, 0);
         assert_eq!(budget.held_count(), LIMIT);
 
         for (node, fh) in held {
@@ -14035,9 +14100,9 @@ mod tests {
         let node = lookup_node(dev, FUSE_ROOT_ID, b"a");
         let fh = try_open(dev, node, 0).unwrap();
         assert_eq!(dev.dirs.held_count(), 2, "a cached directory was closed");
-        assert_eq!(exports[1].1.descriptor_cache_stats().2, 1);
+        assert_eq!(exports[1].1.parked_stats().unwrap().held, 1);
         assert_eq!(
-            exports[2].1.descriptor_cache_stats().2,
+            exports[2].1.parked_stats().unwrap().held,
             2,
             "the export with the most parked did not give one up"
         );
@@ -14045,6 +14110,69 @@ mod tests {
 
         release_handle(&mut exports[0].1, node, fh);
         for (dir, _) in exports {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Opens the file `name` in `dev`'s root and releases it, `times` times
+    /// over.
+    fn open_and_release(dev: &mut VirtioFs, name: &[u8], times: usize) {
+        let node = lookup_node(dev, FUSE_ROOT_ID, name);
+        for _ in 0..times {
+            let fh = try_open(dev, node, 0).unwrap();
+            release_handle(dev, node, fh);
+        }
+    }
+
+    // The stop report's eviction count is how a workload shows what the bounds
+    // cost it, so it counts a descriptor closed for the cache's own bound and
+    // one that another export closed for the VM's budget. A descriptor the
+    // guest reopens is not an eviction.
+    #[test]
+    fn parked_stats_count_evictions_for_either_bound() {
+        const LIMIT: usize = 4;
+        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let (dir_a, mut a) = fixture_with_budget(&budget, 2);
+        let (dir_b, mut b) = fixture_with_budget(&budget, 2);
+        a.own.lock_parked().limit = 2;
+        for name in ["f0", "f1", "f2"] {
+            fs::write(dir_a.join(name), b"x").unwrap();
+            fs::write(dir_b.join(name), b"x").unwrap();
+        }
+
+        // A parks three files in a cache of two, then reopens one of them.
+        open_and_release(&mut a, b"f0", 1);
+        open_and_release(&mut a, b"f1", 1);
+        open_and_release(&mut a, b"f2", 2);
+        let stats = a.parked_stats().unwrap();
+        assert_eq!(
+            stats,
+            ParkedStats {
+                hits: 1,
+                misses: 3,
+                evicted: 1,
+                held: 2
+            }
+        );
+
+        // B holds the rest of the budget and one more, which closes one of A's.
+        b.own.lock_parked().limit = 0;
+        let held: Vec<(u64, u64)> = ["f0", "f1", "f2"]
+            .iter()
+            .map(|name| {
+                let node = lookup_node(&mut b, FUSE_ROOT_ID, name.as_bytes());
+                (node, try_open(&mut b, node, 0).unwrap())
+            })
+            .collect();
+        let stats = a.parked_stats().unwrap();
+        assert_eq!((stats.evicted, stats.held), (2, 1));
+
+        for (node, fh) in held {
+            release_handle(&mut b, node, fh);
+        }
+        let (dir_c, c) = fixture_with_cache(true, CachePolicy::None);
+        assert_eq!(c.parked_stats(), None, "cache=none parks nothing");
+        for dir in [dir_a, dir_b, dir_c] {
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -14085,7 +14213,7 @@ mod tests {
         let (dir, mut dev, inner) = refused_open_fixture(LIMIT, LIMIT);
         assert_eq!(try_open(&mut dev, inner, 0), Err(EISDIR));
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             LIMIT,
             "the refused open closed a parked descriptor"
         );
@@ -14093,7 +14221,7 @@ mod tests {
         // An open that is served does make room.
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, format!("f{LIMIT}").as_bytes());
         let fh = try_open(&mut dev, node, 0).unwrap();
-        assert_eq!(dev.descriptor_cache_stats().2, LIMIT - 1);
+        assert_eq!(dev.parked_stats().unwrap().held, LIMIT - 1);
         release_handle(&mut dev, node, fh);
         let _ = fs::remove_dir_all(dir);
     }
@@ -14107,7 +14235,7 @@ mod tests {
         let (dir, mut dev, inner) = refused_open_fixture(LIMIT, LIMIT - 1);
         assert_eq!(try_open(&mut dev, inner, 0), Err(EISDIR));
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             LIMIT - 1,
             "the refused open closed a parked descriptor"
         );
@@ -14147,7 +14275,7 @@ mod tests {
 
         assert_eq!(try_open(&mut dev, f, 0), Err(EISDIR));
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             LIMIT - 1,
             "the refused open closed another parked descriptor"
         );
@@ -14270,7 +14398,7 @@ mod tests {
 
         for parked in [1, 0] {
             dev.shrink_caches();
-            assert_eq!(dev.descriptor_cache_stats().2, parked);
+            assert_eq!(dev.parked_stats().unwrap().held, parked);
             assert_eq!(
                 dev.dirs.held_count(),
                 2,
@@ -14351,10 +14479,10 @@ mod tests {
         assert_eq!(dev.dirs.held_count(), 0);
         assert_eq!(budget.held_count(), LIMIT);
 
-        let hits = dev.descriptor_cache_stats().0;
+        let hits = dev.parked_stats().unwrap().hits;
         let fh = try_open(&mut dev, oldest, 0).unwrap();
         assert_eq!(
-            dev.descriptor_cache_stats().0,
+            dev.parked_stats().unwrap().hits,
             hits + 1,
             "the parked descriptor was closed rather than reused"
         );
@@ -14378,7 +14506,7 @@ mod tests {
         input[0..8].copy_from_slice(&fh.to_le_bytes());
         dev.release(&input).unwrap();
         assert_eq!(
-            dev.descriptor_cache_stats().2,
+            dev.parked_stats().unwrap().held,
             1,
             "the descriptor was not parked"
         );
@@ -14387,6 +14515,24 @@ mod tests {
             1,
             "the parked descriptor is counted twice"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Three opens of one file are a miss and two hits, so counts that swapped
+    // the two would not match.
+    #[test]
+    fn parked_stats_count_hits_and_misses() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"x").unwrap();
+        open_and_release(&mut dev, b"f", 3);
+        let expected = ParkedStats {
+            hits: 2,
+            misses: 1,
+            evicted: 0,
+            held: 1,
+        };
+        assert_eq!(dev.parked_stats(), Some(expected));
+        assert_eq!(expected.to_string(), "hits=2 misses=1 evicted=0 held=1");
         let _ = fs::remove_dir_all(dir);
     }
 

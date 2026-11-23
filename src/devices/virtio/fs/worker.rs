@@ -153,8 +153,8 @@ impl Export {
         host.on_io_stop(move || stop.stop());
     }
 
-    /// Prints the peak handle count, the operation counts and times, and the
-    /// readahead counts of the device, as export `index`.
+    /// Prints the device's peak handle count, operation counts and times, and
+    /// parked-descriptor and readahead counts, as export `index`.
     ///
     /// A worker left running at the stop deadline can still hold the device,
     /// stuck in a host call, so the lock is only tried. When the device is
@@ -194,6 +194,11 @@ impl Export {
             })
             .collect();
         stderrln!("{LOG_PREFIX} virtio-fs[{index}] ops: {}", hist.join(" "));
+        match dev.parked_stats() {
+            Some(parked) => stderrln!("{LOG_PREFIX} virtio-fs[{index}] parked: {parked}"),
+            // Nothing is parked, and every open would read as a miss.
+            None => stderrln!("{LOG_PREFIX} virtio-fs[{index}] parked: off (cache=none)"),
+        }
         let (hits, waits, misses) = dev.readahead_stats();
         stderrln!(
             "{LOG_PREFIX} virtio-fs[{index}] readahead: hits={hits} waits={waits} misses={misses}"
