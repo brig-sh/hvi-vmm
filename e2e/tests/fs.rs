@@ -250,6 +250,70 @@ mod path {
         assert_eq!(names.len(), 2, "the host directory changed");
     }
 
+    // A soft limit inherited from a shell can be far above the kernel's
+    // per-process cap, and macOS accepts it. hvi budgets its exports from what
+    // the process can hold, so its startup line names the cap.
+    #[test]
+    fn open_file_limit_above_the_kernel_cap_is_reported_as_the_cap() {
+        let cap = per_process_cap();
+        let hard = hard_open_file_limit();
+        if hard <= cap {
+            // The soft limit cannot go above the hard one, so this host cannot
+            // start hvi in the state the test is about.
+            eprintln!("skipped: the hard open-file limit {hard} is not above {cap}");
+            return;
+        }
+        let dir = export_dir("export");
+        let export = FsExport::new(&dir, "export");
+        // Above the cap, and no higher than the hard limit allows.
+        let soft = (cap + 1024).min(hard);
+        let vm = Vm::builder().fs(&export).open_file_limit(soft).boot();
+        let shown = vm.stderr_shows(&format!("open-file limit: {cap}"), Duration::from_secs(10));
+        vm.power_off();
+        assert!(shown, "hvi did not report kern.maxfilesperproc ({cap})");
+    }
+
+    /// Returns the hard open-file limit of this process, which hvi inherits.
+    fn hard_open_file_limit() -> libc::rlim_t {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes into a struct this function owns.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert_eq!(
+            rc,
+            0,
+            "reading the open-file limit: {}",
+            std::io::Error::last_os_error()
+        );
+        limit.rlim_max
+    }
+
+    /// Returns `kern.maxfilesperproc`.
+    fn per_process_cap() -> libc::rlim_t {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        // SAFETY: the name is NUL-terminated and the output is a c_int this
+        // function owns, with its size passed alongside.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&raw mut value).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "reading kern.maxfilesperproc: {}",
+            std::io::Error::last_os_error()
+        );
+        libc::rlim_t::try_from(value).expect("kern.maxfilesperproc should be positive")
+    }
+
     #[test]
     fn setuid_bit_can_be_set_under_seatbelt() {
         let dir = export_dir("export");
