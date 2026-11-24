@@ -100,8 +100,15 @@ const CEILING: u64 = 65_536;
 /// the process's: see `server::DescriptorBudget`.
 #[must_use]
 pub fn guest_handle_budget(reserve: u64) -> usize {
+    process_budget(usable_limit(), reserve)
+}
+
+/// How many descriptors the process can hold right now: the soft limit or
+/// the kernel's per-process cap, whichever is lower.
+#[must_use]
+pub fn usable_limit() -> u64 {
     let soft = current_open_file_limit().unwrap_or(256);
-    process_budget(clamp_soft_limit(soft, per_process_cap()), reserve)
+    clamp_soft_limit(soft, per_process_cap())
 }
 
 /// What a process that can hold `usable` descriptors gives the guest when the
