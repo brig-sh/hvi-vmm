@@ -2063,6 +2063,9 @@ impl VirtioFs {
             SETUPMAPPING | REMOVEMAPPING => Err(EOPNOTSUPP),
             _ => Err(ENOSYS),
         };
+        if self.host_refused(opcode, &result) {
+            self.shrink_caches();
+        }
         self.note_op_time(opcode, op_start);
         if self.lock_to_park.is_some() {
             // A SETLKW on a held lock: answered from `retry_lock_waiters`
@@ -2072,6 +2075,49 @@ impl VirtioFs {
         match result {
             Ok(payload) => success_response(unique, &payload),
             Err(errno) => error_response(unique, errno),
+        }
+    }
+
+    /// Returns whether `result` is the host refusing request `opcode` a
+    /// descriptor.
+    ///
+    /// The device's own ENFILE is not: OPEN checks the guest's handle limit
+    /// before it asks the host. What is spent then is the guest's handles, not
+    /// the caches, so closing those would cost the next opens their hits and
+    /// make no room.
+    fn host_refused(&self, opcode: u32, result: &Result<Vec<u8>, i32>) -> bool {
+        let at_handle_limit = opcode == OPEN
+            && *result == Err(ENFILE)
+            && self.open_handle_count() >= self.handle_limit;
+        matches!(result, Err(EMFILE | ENFILE)) && !at_handle_limit
+    }
+
+    /// Closes half the parked descriptors and half the cached directories,
+    /// oldest first, and at least one of each where there is one. The device
+    /// calls it after the host refused a descriptor, and the guest gets that
+    /// refusal either way.
+    ///
+    /// The host refuses below the budget only when something the budget does
+    /// not count has taken the room: another export, the rest of the VMM,
+    /// another process filling the system-wide table, or the descriptors of a
+    /// program that embeds hvi. The parked descriptors and cached directories
+    /// are kept only for speed, so closing them takes nothing the guest holds,
+    /// and the requests after the refusal find room.
+    ///
+    /// Only half is closed, because the refusal says the table is full now, not
+    /// how much room the next requests need. Closing all of both caches would
+    /// send every later open back to the host.
+    ///
+    /// The readahead queue also holds descriptors the guest does not hold, a
+    /// parent for each queued directory. They stay open: there are at most
+    /// [`READAHEAD_MAX_QUEUED`], few next to what the caches hold, and closing
+    /// them would drop directories queued for the guest's walk.
+    fn shrink_caches(&mut self) {
+        for _ in 0..self.parked.len().div_ceil(2) {
+            self.evict_one_parked();
+        }
+        for _ in 0..self.dirs.held().div_ceil(2) {
+            self.dirs.evict_one();
         }
     }
 
@@ -7432,9 +7478,11 @@ mod tests {
     // but the tests still assert against the host filesystem directly, which
     // is exactly where std's accessors belong.
     use std::os::unix::fs::MetadataExt as _;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::Wake;
+    use std::time::{Duration, Instant};
 
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{Device as _, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
@@ -13193,6 +13241,137 @@ mod tests {
         }
         assert_eq!(opened, 4, "the guest got its four handles");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The environment variable that marks the child process
+    /// [`host_refusal_child`] runs in.
+    const HOST_REFUSAL_CHILD: &str = "HVI_VIRTIO_FS_HOST_REFUSAL_CHILD";
+
+    // The budget leaves the rest of the process a reserve, but something it
+    // does not count can still take the room: another export, the rest of the
+    // VMM or another process. Then the host refuses first, and the device
+    // closes half of what it keeps only for speed, so the guest's next request
+    // is served.
+    //
+    // Run in a process of its own, because it lowers the open-file limit.
+    #[test]
+    fn host_refusal_closes_parked_descriptors() {
+        // The child writes to this test's own stdout and stderr, so what it
+        // reports on a failure is in the log, and no pipe can fill.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "devices::virtio::fs::server::tests::host_refusal_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HOST_REFUSAL_CHILD, "1")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        // A child that hangs fails the test rather than holding it up.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child did not end");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            status.code(),
+            Some(HOST_REFUSAL_OK),
+            "child ended with {status:?}"
+        );
+    }
+
+    /// The status [`host_refusal_child`] exits with once its checks pass, so a
+    /// child that ran no test does not pass.
+    const HOST_REFUSAL_OK: i32 = 17;
+
+    #[test]
+    fn host_refusal_child() {
+        const FILES: usize = 400;
+        if std::env::var_os(HOST_REFUSAL_CHILD).is_none() {
+            return;
+        }
+        let (dir, mut dev) = fixture_with_access(true);
+        for i in 0..FILES {
+            fs::write(dir.join(format!("f{i}")), b"x").unwrap();
+        }
+        // A budget far above what the host will give, so the host refuses
+        // before the budget does.
+        dev.handle_limit = 1_000_000;
+        dev.parked_limit = 1_000_000;
+        let nodes: Vec<u64> = (0..FILES)
+            .map(|i| lookup_node(&mut dev, FUSE_ROOT_ID, format!("f{i}").as_bytes()))
+            .collect();
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes into a struct we own and fully initialized.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+        lim.rlim_cur = 128;
+        // SAFETY: setrlimit reads a struct we own and fully initialized.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0);
+
+        // The guest gets the host's refusal, as a program would, and tries
+        // again once, as one that handles it would.
+        let mut refused = 0;
+        let mut open_again_once = |dev: &mut VirtioFs, node: u64| match try_open(dev, node, 0) {
+            Err(e) if e == EMFILE || e == ENFILE => {
+                refused += 1;
+                try_open(dev, node, 0)
+            }
+            other => other,
+        };
+
+        // Open and release every file once. Each release parks a descriptor, so
+        // the host refuses long before the last file. Each refusal closes half
+        // the parked descriptors, so the open after it is served.
+        for (i, node) in nodes.iter().enumerate() {
+            let fh = open_again_once(&mut dev, *node)
+                .unwrap_or_else(|e| panic!("open {i} of {FILES} was refused twice, with {e}"));
+            release_handle(&mut dev, *node, fh);
+        }
+
+        // Now hold every handle. Once the caches are empty, the host refuses
+        // again on the second try, and the guest is told so.
+        let mut held = Vec::new();
+        let mut refusal = None;
+        for node in &nodes {
+            match open_again_once(&mut dev, *node) {
+                Ok(fh) => held.push((*node, fh)),
+                Err(e) => {
+                    refusal = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            matches!(refusal, Some(e) if e == EMFILE || e == ENFILE),
+            "the guest got {refusal:?} rather than a descriptor-limit errno"
+        );
+        assert!(held.len() > 64, "only {} handles were served", held.len());
+
+        // Once the guest lets go, it is served again: nothing it did left the
+        // export stuck at the host's limit.
+        for (node, fh) in held {
+            release_handle(&mut dev, node, fh);
+        }
+        for node in &nodes {
+            let fh = open_again_once(&mut dev, *node)
+                .expect("refused twice after the handles were released");
+            release_handle(&mut dev, *node, fh);
+        }
+        assert!(refused > 0, "the host never refused, so nothing was tested");
+        let _ = fs::remove_dir_all(dir);
+        std::process::exit(HOST_REFUSAL_OK);
     }
 
     // A guest cannot spend the host's whole descriptor table on open handles.
