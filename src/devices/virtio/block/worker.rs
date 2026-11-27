@@ -16,7 +16,7 @@
 
 use std::fs::File;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vm_memory::VolatileSlice;
@@ -28,8 +28,7 @@ use super::request::{
 };
 use super::store::{BackingStore, TransferError};
 use crate::devices::virtio::mmio::Interrupt;
-use crate::devices::virtio::wake::WorkerWake;
-use crate::devices::virtio::Queue;
+use crate::devices::virtio::{worker, Queue};
 use crate::events::{CapturedEvent, Ledger};
 use crate::io_threads::HostWork;
 use crate::memory::GuestRam;
@@ -46,136 +45,17 @@ pub const POLL_MAX_LIMIT: Duration = Duration::from_millis(1);
 const POLL_START: Duration = Duration::from_micros(4);
 
 /// The state a disk's device and its worker share.
-///
-/// The state's lock is never held across a call to the backing file or to a
-/// plugin's sink. It is taken before the lock of the device's [`Interrupt`],
-/// never after it, and after the lock that orders the records, never before
-/// it.
-pub(super) struct Shared {
-    /// The queue, the sink's slot and the requests in flight.
-    state: Mutex<State>,
-    /// The condition notified when a request leaves flight and when the vCPUs
-    /// stop.
-    idle: Condvar,
-    /// What wakes the worker.
-    pub(super) wake: WorkerWake,
-    /// The lock a thread holds while it moves the pending records to the
-    /// ledger, so the worker and the vCPUs' stop add them in the order the
-    /// requests completed.
-    recording: Mutex<()>,
-}
+pub(super) type Shared = worker::Shared<Active>;
 
 /// The state behind the lock of [`Shared`].
-pub(super) struct State {
-    /// The queue and the interrupt, from activation until a reset or the vCPUs'
-    /// stop.
-    active: Option<Active>,
-    /// The sink each request also feeds, when a plugin installed one.
-    pub(super) sink: Option<Arc<dyn IoSink>>,
-    /// The number of requests taken off the ring that the worker has not
-    /// completed: their call to the backing file or to the sink has not
-    /// returned.
-    in_flight: u32,
-    /// The records of the completed requests that are not in the ledger yet.
-    events: Vec<CapturedEvent>,
-    /// Whether the vCPUs have stopped, after which the queue is not served and
-    /// a reset does not wait.
-    stopping: bool,
-}
+type State = worker::State<Active>;
 
 /// The queue of an activated device, and the interrupt it raises.
-struct Active {
+pub(super) struct Active {
     /// The request queue.
-    queue: Queue,
+    pub(super) queue: Queue,
     /// The interrupt a completed request raises.
-    interrupt: Arc<Interrupt>,
-}
-
-impl Shared {
-    /// Returns the state of a device the driver has not activated.
-    ///
-    /// # Errors
-    ///
-    /// Errors if the worker's wake cannot be made.
-    pub(super) fn new() -> io::Result<Self> {
-        Ok(Self {
-            state: Mutex::new(State {
-                active: None,
-                sink: None,
-                in_flight: 0,
-                events: Vec::new(),
-                stopping: false,
-            }),
-            idle: Condvar::new(),
-            wake: WorkerWake::new()?,
-            recording: Mutex::new(()),
-        })
-    }
-
-    /// Returns the state, locked, whether or not a panic poisoned the lock.
-    ///
-    /// A worker that panics under the lock poisons it, and the vCPUs' stop
-    /// still has to free a vCPU waiting in a reset.
-    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Starts serving `queue`, which raises `interrupt`, unless the vCPUs have
-    /// stopped.
-    pub(super) fn activate(&self, queue: Option<Queue>, interrupt: Arc<Interrupt>) {
-        let mut state = self.lock();
-        if !state.stopping {
-            state.active = queue.map(|queue| Active { queue, interrupt });
-        }
-    }
-
-    /// Stops serving the queue.
-    ///
-    /// It returns once no request is in flight or the vCPUs have stopped. The
-    /// worker completes a request in flight only while the queue is served, so
-    /// once no request is in flight, no request of the reset device reaches
-    /// guest RAM or the used ring. When the vCPUs' stop ends the wait instead,
-    /// [`stop`](Self::stop) says what still reaches guest RAM.
-    pub(super) fn reset(&self) {
-        let mut state = self.lock();
-        state.active = None;
-        while state.in_flight > 0 && !state.stopping {
-            state = self
-                .idle
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    /// Stops serving the queue for good.
-    ///
-    /// It also frees a vCPU that waits in [`reset`](Self::reset). The vCPUs'
-    /// stop calls it, since a vCPU waiting for a slow backing file would
-    /// otherwise hold up the stop. A read in flight still writes its buffers in
-    /// guest RAM after the reset returns, while the VM is ending.
-    fn stop(&self) {
-        let mut state = self.lock();
-        state.stopping = true;
-        state.active = None;
-        self.idle.notify_all();
-    }
-
-    /// Adds the pending records to `ledger`.
-    ///
-    /// The records leave the state only here, under a lock of their own, so
-    /// each is added once and in the order its request completed, whichever
-    /// thread adds it. The state's lock is released before the ledger is
-    /// called, and both locks before a line about a full ledger is printed.
-    fn record_pending(&self, ledger: &Ledger) {
-        let recording = self
-            .recording
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let events = std::mem::take(&mut self.lock().events);
-        let report = ledger.captured_unreported(&events);
-        drop(recording);
-        report.print();
-    }
+    pub(super) interrupt: Arc<Interrupt>,
 }
 
 /// The thread that serves one disk's requests from its backing store.
@@ -325,7 +205,7 @@ impl<F: BackingStore> Worker<F> {
     /// stop.
     fn run(&self, stop: &StopToken) {
         let mut window = self.poll;
-        while self.shared.wake.wait(stop) {
+        while self.shared.wake(0).wait(stop) {
             self.serve(&mut window);
         }
     }
@@ -420,7 +300,7 @@ impl<F: BackingStore> Worker<F> {
             served = true;
             let request = self.parse(chain);
             let sink = state.sink.clone();
-            state.in_flight += 1;
+            self.shared.begin_call(&mut state);
             drop(state);
             let done = self.run_request(&request.work);
             // Only a read or write is I/O on the disk, since a flush carries no
@@ -451,8 +331,7 @@ impl<F: BackingStore> Worker<F> {
             }
             state = self.shared.lock();
             self.complete(&mut state, &request, done, record_len, &mut trace_lines);
-            state.in_flight -= 1;
-            self.shared.idle.notify_all();
+            self.shared.end_call(&mut state);
         }
         let more = state
             .active
@@ -489,7 +368,7 @@ impl<F: BackingStore> Worker<F> {
     fn poll_for(&self, start: Instant, len: Duration) -> Option<Instant> {
         loop {
             let mut state = self.shared.lock();
-            if state.stopping {
+            if state.is_stopped() {
                 return None;
             }
             let active = state.active.as_mut()?;
@@ -690,6 +569,8 @@ fn scatter(mem: &GuestRam, segs: &[(u64, u32)], mut src: &[u8]) -> std::io::Resu
 
 #[cfg(test)]
 mod queue_tests {
+    use std::sync::Mutex;
+
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, Driver, Rings};
     use crate::devices::virtio::{
@@ -1640,7 +1521,7 @@ mod capacity_tests {
 #[cfg(test)]
 mod worker_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Mutex};
     use std::time::Instant;
 
     use super::*;
@@ -1953,7 +1834,7 @@ mod worker_tests {
         /// Returns the number of requests in flight.
         fn in_flight(&self) -> u32 {
             let device = self.driver.device.lock().unwrap();
-            let in_flight = device.shared.lock().in_flight;
+            let in_flight = device.shared.lock().in_flight();
             in_flight
         }
     }
@@ -2615,6 +2496,7 @@ mod worker_tests {
 mod data_path_tests {
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, Rings};
