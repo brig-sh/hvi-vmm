@@ -115,7 +115,8 @@ pub trait VmHandle: Send + Sync {
     /// No-op with no disk. Call it once, in [`Plugin::on_attach`].
     fn set_block_sink(&self, sink: Arc<dyn IoSink>);
 
-    /// Feeds every virtio-net frame to `sink`. No-op with no net device.
+    /// Feeds every virtio-net frame the guest sends or takes to `sink`. No-op
+    /// with no net device.
     ///
     /// Call it once, in [`Plugin::on_attach`]. A sink set while the guest runs
     /// can miss the end of a batch, since a batch that fed two sinks ends on
@@ -131,9 +132,8 @@ pub trait VmHandle: Send + Sync {
     /// the kick a request against an idle guest waits for the next timer tick,
     /// or never lands at all.
     ///
-    /// A kick from the vCPU's own thread, from inside [`Plugin::on_safepoint`]
-    /// or an [`IoSink`] on its exit path, is dropped. Call it from a thread of
-    /// the plugin's own.
+    /// A kick from the vCPU's own thread, from inside [`Plugin::on_safepoint`],
+    /// is dropped. Call it from a thread of the plugin's own.
     fn kick(&self);
 
     /// Asks the run to stop, as a [`StopHandle`](crate::run::StopHandle) does.
@@ -250,16 +250,14 @@ pub trait Plugin: Send + Sync {
 ///
 /// The VMM already records these in its ledger; a sink is for a tool that wants
 /// them live and unaggregated, as [`crate::plugin::builtin::IoTrace`] does.
-/// [`IoSink::on_block`] runs on the disk's worker thread with no lock held,
-/// before the request completes, and [`IoSink::on_net`] with the device lock
-/// held. [`IoSink::on_batch_end`] runs with no lock held. No method may block:
-/// the guest waits for its request or its device until the call returns. Each
-/// disk has a worker thread of its own, so a sink gets [`IoSink::on_block`]
-/// from several threads at once when the guest has several disks. The egress
-/// side of [`IoSink::on_net`] always runs on a vCPU thread. An ingress frame
-/// reaches it from the tap or gateway reader thread under those two backends,
-/// and from a vCPU thread under the built-in stack, which generates its replies
-/// inside the transmit path.
+/// [`IoSink::on_block`] runs on the disk's worker thread, before the request
+/// completes. [`IoSink::on_net`] runs on the NIC's worker thread, for an egress
+/// frame before it is sent and for an ingress frame once the guest has it.
+/// Every method runs with no lock held. No method may block: the guest waits
+/// for its request, and the NIC moves no other frame, until the call returns.
+/// Each disk has a worker thread of its own, so a sink gets
+/// [`IoSink::on_block`] from several threads at once when the guest has several
+/// disks, and [`IoSink::on_net`] from one more.
 pub trait IoSink: Send + Sync {
     /// Receives a virtio-blk request of `length` data bytes from `sector`, a
     /// write when `write` is set.
@@ -275,10 +273,9 @@ pub trait IoSink: Send + Sync {
     /// Receives the end of a batch of [`IoSink::on_block`] or
     /// [`IoSink::on_net`] calls.
     ///
-    /// The VMM calls it once after each device access that called the sink,
-    /// once after each pass of a disk's worker that did, and once after each
-    /// burst of frames from the tap or gateway reader that did. It runs on the
-    /// thread that made those calls, with the lock released. A write that wakes
+    /// The VMM calls it once after each pass of a disk's worker that called the
+    /// sink, and once after each turn of the NIC's worker that did. It runs on
+    /// the thread that made those calls, with no lock held. A write that wakes
     /// a reader in another process belongs here, so a burst of records costs
     /// one write. The write must not block, so it goes to a non-blocking
     /// descriptor such as an eventfd or a pipe. A batch the run's stop cuts

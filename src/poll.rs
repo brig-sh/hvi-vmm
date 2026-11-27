@@ -39,7 +39,7 @@ const CAPACITY: usize = 8;
 ///
 /// Interests combine with `|`, for a descriptor the thread waits on for more
 /// than one of them.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Interest(libc::c_short);
 
 impl Interest {

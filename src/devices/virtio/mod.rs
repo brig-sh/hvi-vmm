@@ -18,9 +18,8 @@
 //! through `Queue` and walk each chain as a `DescriptorChain`, both from
 //! `queue`. `mmio` holds the virtio-mmio transport that serves a `Device` to
 //! the guest, and records each queue's programming as a `QueueConfig`. `tap`
-//! attaches virtio-net to a host tap device and holds the `virtio_net_hdr_v1`
-//! framing every tap read and write carries. `wake` holds what wakes a device's
-//! worker thread, and `worker` the state a device shares with it.
+//! attaches virtio-net to a host tap device. `wake` holds what wakes a device's
+//! worker thread, and `worker` holds the state a device shares with it.
 
 pub mod block;
 pub mod fs;
@@ -119,8 +118,8 @@ pub(crate) trait Device: Send {
     /// eventfd and do nothing else. The default returns none, and every
     /// notification calls `notify`.
     #[cfg(target_os = "linux")]
-    fn notify_fds(&self) -> &[EventFd] {
-        &[]
+    fn notify_fds(&self) -> Vec<&EventFd> {
+        Vec::new()
     }
 
     /// Resets the device to the state it was built in.
@@ -194,36 +193,5 @@ pub(crate) fn read_config_bytes(config: &[u8], offset: u64, data: &mut [u8]) {
             .and_then(|index| config.get(index))
             .copied()
             .unwrap_or(0);
-    }
-}
-
-/// A device's sink, and the sink it fed since its batch last ended.
-#[derive(Default)]
-pub(crate) struct SinkSlot {
-    /// The sink each record goes to, when a plugin installed one.
-    sink: Option<Arc<dyn IoSink>>,
-    /// The sink fed since the last [`SinkSlot::take_fed`].
-    fed: Option<Arc<dyn IoSink>>,
-}
-
-impl SinkSlot {
-    /// Sends the records that follow to `sink`.
-    pub(crate) fn set(&mut self, sink: Arc<dyn IoSink>) {
-        self.sink = Some(sink);
-    }
-
-    /// Hands the sink, when there is one, to `record`.
-    ///
-    /// The sink then counts as fed until the next [`SinkSlot::take_fed`].
-    pub(crate) fn feed(&mut self, record: impl FnOnce(&dyn IoSink)) {
-        if let Some(sink) = &self.sink {
-            record(sink.as_ref());
-            self.fed.get_or_insert_with(|| Arc::clone(sink));
-        }
-    }
-
-    /// Returns the sink fed since the last call, or `None` when none was.
-    pub(crate) fn take_fed(&mut self) -> Option<Arc<dyn IoSink>> {
-        self.fed.take()
     }
 }

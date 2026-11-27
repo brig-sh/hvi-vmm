@@ -1233,9 +1233,9 @@ impl VirtioVsock {
             // A buffer that holds exactly a header cannot carry a payload:
             // splitting there would hand the guest a zero-payload RW packet and
             // push the whole of the original back, consuming every buffer it
-            // posts without moving a byte. As in `net::inject_rx`, such a head
-            // blocks the packets behind it; leave the queue alone rather than
-            // complete it with a partial packet.
+            // posts without moving a byte. Such a head blocks the packets
+            // behind it. As in the NIC's delivery, leave the queue alone rather
+            // than complete it with a partial packet.
             if waiting > cap && cap == HDR_LEN {
                 rx.undo_pop();
                 return filled;

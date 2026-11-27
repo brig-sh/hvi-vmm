@@ -6,7 +6,7 @@ Keep them apart when you read a green tick.
 | Evidence | What it proves |
 | --- | --- |
 | Compiles for a target | The code type-checks there. Nothing runs. |
-| Unit tests | The tested functions behave. No guest, no virtqueue, no VM exit. |
+| Unit tests | The tested functions behave. No guest and no VM exit. A device's tests drive its queues in a guest RAM the test lays out. |
 | Confinement selftests | Specific probes are allowed or denied. Not that the sandbox is secure. |
 | Used-ring litmus | Demonstrates a memory-ordering defect and its fix. Not a reliable regression catcher. |
 | Live boot | A real guest reached a real gate on real hardware. |

@@ -42,6 +42,9 @@ pub enum Thread {
     /// A disk's worker thread, which runs the disk's requests against its
     /// backing file.
     Block,
+    /// The NIC's worker thread, which moves the guest's frames to and from the
+    /// tap, the gateway or the built-in stack.
+    Net,
 }
 
 /// Confines the calling host-side I/O thread with `filter`.

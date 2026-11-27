@@ -16,9 +16,11 @@
 
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use super::wake::WorkerWake;
 use crate::events::{CapturedEvent, Ledger};
+use crate::io_threads::HostWork;
 use crate::plugin::IoSink;
 
 /// The state a device and its worker share.
@@ -26,14 +28,20 @@ use crate::plugin::IoSink;
 /// `A` is what an activation hands the worker: the device's queues and the
 /// interrupt they raise.
 ///
+/// A worker with calls in flight outside the lock counts them with
+/// [`begin_call`](Self::begin_call) and [`end_call`](Self::end_call), and
+/// [`reset`](Self::reset) waits for them. A worker with none asks nothing of a
+/// reset, and a device whose guest may leave it work asks the worker for a last
+/// pass with [`wait_for_last_pass`](Self::wait_for_last_pass).
+///
 /// The state's lock is never held across a call to the device's backend or to a
 /// plugin's sink. It is taken after the lock that orders the records and before
 /// the lock of the device's interrupt.
 pub(crate) struct Shared<A> {
     /// The state the device and its worker change under one lock.
     state: Mutex<State<A>>,
-    /// The condition notified when a call leaves flight and when the vCPUs
-    /// stop.
+    /// The condition notified when a call leaves flight, when the worker ends a
+    /// last pass and when the vCPUs stop.
     idle: Condvar,
     /// What wakes the worker, one for each queue, in queue order.
     wakes: Box<[WorkerWake]>,
@@ -57,6 +65,11 @@ pub(crate) struct State<A> {
     pub(in crate::devices::virtio) events: Vec<CapturedEvent>,
     /// Whether the vCPUs have stopped.
     stopped: bool,
+    /// The number of last passes [`Shared::wait_for_last_pass`] asked the
+    /// worker for.
+    last_passes_requested: u64,
+    /// The latest of them the worker has ended.
+    last_passes_ended: u64,
 }
 
 impl<A> State<A> {
@@ -87,6 +100,8 @@ impl<A> Shared<A> {
                 in_flight: 0,
                 events: Vec::new(),
                 stopped: false,
+                last_passes_requested: 0,
+                last_passes_ended: 0,
             }),
             idle: Condvar::new(),
             wakes: (0..queues)
@@ -139,12 +154,78 @@ impl<A> Shared<A> {
         }
     }
 
+    /// Queues in `host` the hook for the vCPUs' stop, which takes the queues
+    /// back for good with [`stop`](Self::stop) and writes the pending records
+    /// to `ledger`.
+    pub(in crate::devices::virtio) fn queue_vcpu_stop(
+        self: &Arc<Self>,
+        host: &mut HostWork,
+        ledger: &Arc<Ledger>,
+    ) where
+        A: Send + 'static,
+    {
+        let shared = Arc::clone(self);
+        let ledger = Arc::clone(ledger);
+        host.on_vcpu_stop(move || {
+            shared.stop();
+            shared.record_pending(&ledger);
+        });
+    }
+
+    /// Asks the worker for a last pass over the queues and waits for it up to
+    /// `limit`, when `pending` finds work in the activation that the worker has
+    /// not finished.
+    ///
+    /// The wait ends when the worker ends a pass that began after the call,
+    /// when the vCPUs stop, or at `limit`. It does not wait on a device that is
+    /// not active or once the vCPUs have stopped.
+    pub(in crate::devices::virtio) fn wait_for_last_pass(
+        &self,
+        pending: impl FnOnce(&A) -> bool,
+        limit: Duration,
+    ) {
+        let mut state = self.lock();
+        if state.stopped || !state.active.as_ref().is_some_and(pending) {
+            return;
+        }
+        state.last_passes_requested += 1;
+        let asked = state.last_passes_requested;
+        for wake in &self.wakes {
+            wake.signal();
+        }
+        drop(
+            self.idle
+                .wait_timeout_while(state, limit, |state| {
+                    state.last_passes_ended < asked && !state.stopped
+                })
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    /// Returns the number of the latest last pass asked for, or `None` when the
+    /// worker has ended it.
+    ///
+    /// A pass that begins after this call serves every wait up to that number.
+    pub(in crate::devices::virtio) fn pending_last_pass(&self) -> Option<u64> {
+        let state = self.lock();
+        (state.last_passes_ended < state.last_passes_requested)
+            .then_some(state.last_passes_requested)
+    }
+
+    /// Ends the wait for each last pass up to number `pass`.
+    pub(in crate::devices::virtio) fn end_last_pass(&self, pass: u64) {
+        let mut state = self.lock();
+        state.last_passes_ended = state.last_passes_ended.max(pass);
+        self.idle.notify_all();
+    }
+
     /// Takes back what the activation handed over, for good.
     ///
-    /// It also frees a vCPU that waits in [`reset`](Self::reset). The vCPUs'
-    /// stop calls it, since a vCPU waiting for a slow backend would otherwise
-    /// hold up the stop. A call in flight that writes guest RAM still does so
-    /// after the reset returns, while the VM is ending.
+    /// It also frees a vCPU that waits in [`reset`](Self::reset) or in
+    /// [`wait_for_last_pass`](Self::wait_for_last_pass). A wait in `reset`
+    /// would otherwise hold up the vCPUs' stop for as long as a slow backend
+    /// takes. A call in flight that writes guest RAM still does so after the
+    /// reset returns, while the VM is ending.
     pub(in crate::devices::virtio) fn stop(&self) {
         let mut state = self.lock();
         state.stopped = true;
@@ -180,5 +261,97 @@ impl<A> Shared<A> {
         let report = ledger.captured_unreported(&events);
         drop(recording);
         report.print();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns the state of a device with one queue, activated.
+    fn active() -> Shared<()> {
+        let shared = Shared::new(1).unwrap();
+        shared.activate(Some(()));
+        shared
+    }
+
+    /// Returns the number of the last pass asked of the worker of `shared`,
+    /// once a wait for one has begun.
+    fn requested_last_pass(shared: &Shared<()>) -> u64 {
+        loop {
+            if let Some(pass) = shared.pending_last_pass() {
+                return pass;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// A limit far longer than a test may run, so only the event under test
+    /// ends a wait in time.
+    const LIMIT: Duration = Duration::from_secs(600);
+
+    /// Asserts that less than a tenth of [`LIMIT`] has passed since `start`.
+    fn assert_ended_early(start: std::time::Instant) {
+        assert!(start.elapsed() < LIMIT / 10, "the wait ran to its limit");
+    }
+
+    #[test]
+    fn wait_for_the_last_pass_ends_when_the_worker_ends_it() {
+        let shared = active();
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let wait = scope.spawn(|| shared.wait_for_last_pass(|()| true, LIMIT));
+            let pass = requested_last_pass(&shared);
+            shared.end_last_pass(pass);
+            wait.join().unwrap();
+        });
+        assert_ended_early(start);
+        assert_eq!(shared.pending_last_pass(), None);
+    }
+
+    // The worker ends a pass that began before the second wait did, and no pass
+    // after it, so the second wait runs to its limit.
+    #[test]
+    fn wait_for_the_last_pass_outlasts_a_pass_asked_for_earlier() {
+        let shared = active();
+        let limit = Duration::from_millis(50);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| shared.wait_for_last_pass(|()| true, LIMIT));
+            let pass = requested_last_pass(&shared);
+            let second = scope.spawn(|| {
+                let start = std::time::Instant::now();
+                shared.wait_for_last_pass(|()| true, limit);
+                start.elapsed()
+            });
+            while shared.pending_last_pass() == Some(pass) {
+                std::thread::yield_now();
+            }
+            shared.end_last_pass(pass);
+            first.join().unwrap();
+            assert!(second.join().unwrap() >= limit);
+        });
+    }
+
+    #[test]
+    fn wait_for_the_last_pass_ends_when_the_vcpus_stop() {
+        let shared = active();
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let wait = scope.spawn(|| shared.wait_for_last_pass(|()| true, LIMIT));
+            requested_last_pass(&shared);
+            shared.stop();
+            wait.join().unwrap();
+        });
+        assert_ended_early(start);
+    }
+
+    #[test]
+    fn no_last_pass_is_asked_for_with_nothing_pending_or_after_the_stop() {
+        let shared = active();
+        shared.wait_for_last_pass(|()| false, LIMIT);
+        assert_eq!(shared.pending_last_pass(), None);
+        shared.stop();
+        shared.wait_for_last_pass(|()| true, LIMIT);
+        assert_eq!(shared.pending_last_pass(), None);
     }
 }

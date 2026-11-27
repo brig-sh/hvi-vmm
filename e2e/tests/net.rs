@@ -362,9 +362,9 @@ mod gateway {
     // A ping goes out whether or not it is answered, so 4000 large ones fill
     // the socket to the stopped gateway many times over. The ping before the
     // stop puts the gateway's MAC in the guest's ARP cache. Without it, the
-    // guest would hold every ping back waiting for an ARP reply.
+    // guest would hold every ping back waiting for an ARP reply. Once the
+    // gateway reads again, the guest's traffic goes on.
     #[test]
-    #[ignore = "fails until a stalled gateway no longer blocks the vCPU in the virtio-net device (#125)"]
     fn stalled_gateway_leaves_the_guest_running() {
         let gateway = Gateway::start();
         let vm = Vm::builder().net_gateway(&gateway).boot();
@@ -379,6 +379,8 @@ mod gateway {
         .assert_success();
         vm.sh("true").assert_success();
         gateway.signal(libc::SIGCONT);
+        vm.sh(&format!("ping -c 5 -W 2 {}", Gateway::ADDRESS))
+            .assert_success();
         vm.power_off();
     }
 }

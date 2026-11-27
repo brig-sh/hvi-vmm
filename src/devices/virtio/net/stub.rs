@@ -45,10 +45,10 @@ const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 
 /// The stderr line for a guest's DNS query.
 ///
-/// The name is the guest's bytes, and stderr is often the operator's
-/// terminal, where an ESC or BEL in a label would act as an escape sequence.
-/// The name is printed escaped, so the line holds printable ASCII and the
-/// CR LF around it. The ledger and the host lookup take the name as is.
+/// The name is the guest's bytes, and stderr is often the operator's terminal,
+/// where an ESC or BEL in a label would act as an escape sequence. The name is
+/// printed escaped, so the line holds printable ASCII and the CR LF around it.
+/// The ledger takes the name as is.
 fn dns_query_line(name: &str) -> String {
     format!("\r\n[virtio-net] dns query {}\r\n", name.escape_default())
 }
@@ -76,10 +76,10 @@ fn parse_dns_name(msg: &[u8], off: usize) -> Option<(String, usize)> {
         name.push_str(&String::from_utf8_lossy(label));
         i = end;
     }
-    // A question is the name followed by QTYPE and QCLASS. Report the end
-    // only when those four bytes are really there: the caller slices the
-    // question out of the message with this offset, so a name that runs to
-    // the end of a truncated message would take the slice past it.
+    // A question is the name followed by QTYPE and QCLASS. Report the end only
+    // when those four bytes are really there: the caller slices the question
+    // out of the message with this offset, so a name that runs to the end of a
+    // truncated message would take the slice past it.
     let qend = i.checked_add(4)?;
     if qend > msg.len() {
         return None;
@@ -374,10 +374,10 @@ mod tests {
     use super::testing::bootp_discover;
     use super::*;
 
-    /// A guest chooses the bytes of a DNS label, and the query name is
-    /// printed to stderr. Between its CR LF the line must hold printable ASCII
-    /// only, so a label holding an escape sequence cannot reach the operator's
-    /// terminal as one.
+    // A guest chooses the bytes of a DNS label, and the query name is printed
+    // to stderr. Between its CR LF the line must hold printable ASCII only, so
+    // a label holding an escape sequence cannot reach the operator's terminal
+    // as one.
     #[test]
     fn dns_name_is_printed_escaped() {
         let labels: [&[u8]; 4] = [

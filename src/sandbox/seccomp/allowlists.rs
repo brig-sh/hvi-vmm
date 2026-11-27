@@ -93,7 +93,7 @@ pub(super) const KVM_IRQ_LINE: libc::Ioctl =
 
 impl Thread {
     /// Every kind of thread that has an allowlist.
-    pub(super) const ALL: [Thread; 3] = [Thread::Vmm, Thread::Vcpu, Thread::Block];
+    pub(super) const ALL: [Thread; 4] = [Thread::Vmm, Thread::Vcpu, Thread::Block, Thread::Net];
 
     /// Returns the rules of the allowlist a thread of this kind installs, the
     /// base's and then its own.
@@ -102,6 +102,7 @@ impl Thread {
             Thread::Vmm => VMM,
             Thread::Vcpu => VCPU,
             Thread::Block => BLOCK,
+            Thread::Net => NET,
         };
         BASE.iter().chain(own)
     }
@@ -194,9 +195,8 @@ const BASE: &[Rule] = &[
 /// Beyond the reasons the base gives, these threads make:
 ///
 /// - `write` for the guest console to stdout, the wake of a stop request and
-///   the ledger's other stderr lines. A plugin's on_batch_end wake comes from
-///   the tap and gateway readers. The irqfd write comes from the tap, gateway
-///   and agent bridge readers, and on x86-64 from the console reader too.
+///   the ledger's other stderr lines. The irqfd write comes from the agent
+///   bridge's readers, and on x86-64 from the console reader too.
 /// - `sendto` for the vsock bridge writer's `UnixStream::write`, which std
 ///   makes a send.
 /// - `poll` for the plugin waker, the readers, any timer thread and the stop
@@ -214,7 +214,7 @@ const BASE: &[Rule] = &[
 /// - `rt_sigprocmask` for the stop-signal thread unblocking the stop signals.
 /// - `restart_syscall`, a safety net, for a read the kick interrupted.
 const VMM: &[Rule] = &[
-    // Console stdin, tap and gateway readers; the stop loop draining its wake.
+    // The console reader on stdin; the stop loop draining its wake.
     Rule::syscall(libc::SYS_read),
     // The ledger writer.
     Rule::syscall(libc::SYS_pwrite64),
@@ -230,7 +230,7 @@ const VMM: &[Rule] = &[
     // Accepted connections, dropped descriptors.
     Rule::syscall(libc::SYS_close),
     // virtio-vsock shutting down a session's host end; the stop request; the
-    // gateway relay ending; the virtio-fs daemon connections at a stop.
+    // virtio-fs daemon connections at a stop.
     Rule::syscall(libc::SYS_shutdown),
     // set_nonblocking on accepted sockets.
     Rule::syscall(libc::SYS_fcntl),
@@ -239,8 +239,7 @@ const VMM: &[Rule] = &[
     Rule::ioctl_except(TERMINAL_INPUT),
     // Control socket and the agent bridge.
     Rule::syscall(libc::SYS_accept4),
-    // Agent bridge reads; the gateway relay's non-blocking receive; the
-    // stop-signal thread's read of its wake.
+    // Agent bridge reads; the stop-signal thread's read of its wake.
     Rule::syscall(libc::SYS_recvfrom),
     // Safety net: the control protocol's receive side.
     Rule::syscall(libc::SYS_recvmsg),
@@ -265,11 +264,11 @@ const VMM: &[Rule] = &[
 ///   of an MMIO access no device claims, and the wake a vCPU thread writes as
 ///   it starts and as it exits. With the split irqchip, the irqfd write also
 ///   sends the edge an IOAPIC input held while masked.
-/// - `sendto` for gateway and vsock TX from the device on an MMIO exit.
+/// - `sendto` for vsock TX from the device on an MMIO exit.
 /// - `futex` for the device and ledger locks, and the waits for the ledger's
 ///   writer.
 /// - `mmap` for a device's allocations, and `mremap`, a safety net, for the
-///   realloc of a frame buffer.
+///   realloc of a vsock buffer.
 /// - `getrandom` for the first `HashMap` a device makes.
 /// - `poll` for a plugin's own wait at the safe point on vcpu0, and for the
 ///   vsock device's check for a host hangup, which does not wait.
@@ -354,6 +353,52 @@ const BLOCK: &[Rule] = &[
     Rule::syscall(libc::SYS_close),
 ];
 
+/// The calls of the NIC's worker thread, beside [`BASE`].
+///
+/// Beyond the reasons the base gives, this thread makes:
+///
+/// - `write` for a frame to the tap, the I/O trace's buffer and the stop
+///   request of a worker that panics. It also writes the built-in stack's
+///   packet lines and the lines about a lost backend, a failed tap write and a
+///   malformed buffer. The irqfd write raises the NIC's interrupt.
+/// - `sendto` for a frame to the gateway's socket, which std writes with a
+///   send.
+/// - `sendto` and `rt_sigreturn` when the worker takes the stop signal, since
+///   the I/O threads block none.
+/// - `futex` for the lock and the condition variable the worker shares with the
+///   device, the interrupt's lock, the ledger's lock and the wake of its
+///   writer.
+/// - `poll` for the wait on the queues' wakes and the backend beside the stop
+///   token.
+/// - `exit_group`, a safety net, for the process exit on the abort path.
+const NET: &[Rule] = &[
+    // The worker clearing a queue's wake eventfd; a frame from the tap.
+    Rule::syscall(libc::SYS_read),
+    // A frame from the gateway's socket, which std reads with a receive.
+    Rule::syscall(libc::SYS_recvfrom),
+    // Raising the NIC's interrupt with the in-kernel irqchip, on its IOAPIC
+    // pin.
+    #[cfg(target_arch = "x86_64")]
+    Rule::ioctl(KVM_IRQ_LINE),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // glibc's tcsetattr reads the settings around its write.
+    Rule::ioctl(libc::TCGETS),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcsetattr.
+    Rule::ioctl(libc::TCSETS),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcgetattr and tcsetattr of a glibc that uses the termios2 requests.
+    Rule::ioctl(libc::TCGETS2),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcsetattr of a glibc that uses the termios2 requests.
+    Rule::ioctl(libc::TCSETS2),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcflush.
+    Rule::ioctl(libc::TCFLSH),
+    // The worker dropping its backend, once lost or as the worker exits.
+    Rule::syscall(libc::SYS_close),
+];
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -413,7 +458,7 @@ mod tests {
     #[test]
     fn all_holds_every_kind_of_thread() {
         let kinds = match Thread::Vmm {
-            Thread::Vmm | Thread::Vcpu | Thread::Block => 3,
+            Thread::Vmm | Thread::Vcpu | Thread::Block | Thread::Net => 4,
         };
         assert_eq!(Thread::ALL.len(), kinds);
         for (index, thread) in Thread::ALL.iter().enumerate() {
@@ -475,6 +520,33 @@ mod tests {
             block.len() < vmm.len(),
             "block should be the tighter filter"
         );
+    }
+
+    // The NIC's worker parses the guest's frames, so its list holds no call
+    // `vmm` lacks. Unlike the ledger's writer, it writes no file at an offset.
+    // It takes no connection, starts no thread and sends no descriptor.
+    #[test]
+    fn net_adds_nothing_to_vmm_and_has_no_file_socket_or_thread_calls() {
+        let vmm = numbers(Thread::Vmm);
+        let net = numbers(Thread::Net);
+        let extra: Vec<_> = net.difference(&vmm).collect();
+        assert!(
+            extra.is_empty(),
+            "net allows syscalls vmm does not: {extra:?}"
+        );
+        for (name, number) in named![
+            SYS_pwrite64,
+            SYS_accept4,
+            SYS_recvmsg,
+            SYS_sendmsg,
+            SYS_eventfd2,
+            SYS_clone,
+            SYS_clone3,
+            SYS_fcntl,
+            SYS_shutdown,
+        ] {
+            assert!(!net.contains(&number), "net allows {name}");
+        }
     }
 
     // A worker takes no connection, starts no thread, makes no eventfd and

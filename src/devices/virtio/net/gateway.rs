@@ -14,7 +14,8 @@
 
 //! The framing of the gateway's stream.
 
-use std::io;
+use std::io::{self, Read};
+use std::ops::Range;
 use std::os::unix::net::UnixStream;
 
 use super::device::MAX_FRAME_LEN;
@@ -23,91 +24,230 @@ use super::device::MAX_FRAME_LEN;
 /// big-endian `u32`.
 pub(super) const FRAME_LEN_PREFIX: usize = std::mem::size_of::<u32>();
 
-/// The frames of the gateway stream, reassembled from whatever each receive
-/// returns.
+/// The bytes read from the gateway's stream that the guest has not taken, and
+/// the frames in them.
 ///
 /// The stream carries each frame as a 4-byte big-endian length followed by the
-/// frame, as [`VirtioNet::relay_to_gateway`] writes it. A zero length is a
-/// keepalive and is skipped.
-///
-/// [`VirtioNet::relay_to_gateway`]: super::VirtioNet::relay_to_gateway
-#[derive(Default)]
-pub(super) struct GatewayFrames {
-    buf: Vec<u8>,
-    /// Offset of the first byte not yet consumed.
+/// frame. A zero length is a keepalive and is skipped. [`frame`](Self::frame)
+/// borrows the frame from the buffer, so taking one copies nothing.
+pub(super) struct Frames {
+    /// The stream's bytes. It has room for two of the largest frames, so one
+    /// read takes many frames of an ordinary size.
+    buf: Box<[u8]>,
+    /// The offset of the first byte the guest has not taken.
     start: usize,
+    /// The offset past the last byte read.
+    end: usize,
 }
 
-impl GatewayFrames {
-    /// Appends bytes read from the stream.
-    pub(super) fn push(&mut self, bytes: &[u8]) {
-        // Compacting once the consumed part reaches half the buffer keeps it
-        // bounded without copying the pending bytes on every push.
-        if self.start >= self.buf.len() - self.start {
-            self.buf.drain(..self.start);
+impl Default for Frames {
+    fn default() -> Self {
+        Self {
+            buf: vec![0u8; 2 * (FRAME_LEN_PREFIX + MAX_FRAME_LEN)].into_boxed_slice(),
+            start: 0,
+            end: 0,
+        }
+    }
+}
+
+impl Frames {
+    /// Reads what `stream` holds into the room left, returning the number of
+    /// bytes read.
+    ///
+    /// The room is never empty while [`has_frame`](Self::has_frame) is false,
+    /// so zero means the gateway closed the stream.
+    ///
+    /// # Errors
+    ///
+    /// Errors as the read does, with `WouldBlock` when the stream holds
+    /// nothing.
+    pub(super) fn fill(&mut self, mut stream: &UnixStream) -> io::Result<usize> {
+        self.start = self.skip_keepalives();
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        } else if self.buf.len() - self.end < FRAME_LEN_PREFIX + MAX_FRAME_LEN {
+            // The bytes move to the front once the room behind them is less
+            // than the largest frame and its length.
+            self.buf.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
             self.start = 0;
         }
-        self.buf.extend_from_slice(bytes);
+        let read = stream.read(&mut self.buf[self.end..])?;
+        self.end += read;
+        Ok(read)
     }
 
-    /// Returns the next complete frame, or `None` until more bytes arrive.
+    /// Returns whether [`frame`](Self::frame) returns a frame or an error
+    /// without more of the stream being read.
+    pub(super) fn has_frame(&self) -> bool {
+        !matches!(self.range(), Ok(None))
+    }
+
+    /// Returns the next frame, or `None` until more of the stream is read.
     ///
-    /// A length above [`MAX_FRAME_LEN`] leaves the rest of the stream
-    /// unparsable, so parsing ends on it.
+    /// The frame stays the next one until
+    /// [`consume_frame`](Self::consume_frame).
+    ///
+    /// # Errors
+    ///
+    /// Errors when a length exceeds [`MAX_FRAME_LEN`], which leaves the rest of
+    /// the stream unparsable.
+    pub(super) fn frame(&self) -> io::Result<Option<&[u8]>> {
+        Ok(self.range()?.map(|range| &self.buf[range]))
+    }
+
+    /// Drops the frame [`frame`](Self::frame) returned last.
+    pub(super) fn consume_frame(&mut self) {
+        if let Ok(Some(range)) = self.range() {
+            self.start = range.end;
+        }
+    }
+
+    /// Returns the offset of the first byte past the keepalives at the front.
+    fn skip_keepalives(&self) -> usize {
+        let mut at = self.start;
+        while self.buf[at..self.end].starts_with(&[0; FRAME_LEN_PREFIX]) {
+            at += FRAME_LEN_PREFIX;
+        }
+        at
+    }
+
+    /// Returns where the next frame is in the buffer, or `None` when the bytes
+    /// read so far do not hold one whole.
     ///
     /// # Errors
     ///
     /// Errors when a length exceeds [`MAX_FRAME_LEN`].
-    pub(super) fn next_frame(&mut self) -> io::Result<Option<&[u8]>> {
-        loop {
-            let pending = &self.buf[self.start..];
-            let Some(len) = pending.get(..FRAME_LEN_PREFIX) else {
-                return Ok(None);
-            };
-            let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
-            if len == 0 {
-                self.start += FRAME_LEN_PREFIX;
-                continue;
-            }
-            if len > MAX_FRAME_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("gateway frame of {len} bytes exceeds {MAX_FRAME_LEN}"),
-                ));
-            }
-            if pending.len() < FRAME_LEN_PREFIX + len {
-                return Ok(None);
-            }
-            let frame = self.start + FRAME_LEN_PREFIX..self.start + FRAME_LEN_PREFIX + len;
-            self.start += FRAME_LEN_PREFIX + len;
-            return Ok(Some(&self.buf[frame]));
+    fn range(&self) -> io::Result<Option<Range<usize>>> {
+        let at = self.skip_keepalives();
+        let Some(len) = self.buf[at..self.end].first_chunk::<FRAME_LEN_PREFIX>() else {
+            return Ok(None);
+        };
+        let len = u32::from_be_bytes(*len) as usize;
+        if len > MAX_FRAME_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gateway frame of {len} bytes exceeds {MAX_FRAME_LEN}"),
+            ));
         }
+        let frame = at + FRAME_LEN_PREFIX..at + FRAME_LEN_PREFIX + len;
+        Ok((frame.end <= self.end).then_some(frame))
     }
 }
 
-/// Receives what the socket holds without blocking, whichever mode the socket
-/// is in.
-///
-/// The gateway socket stays blocking, because the device's writes must not
-/// split a frame, so this call passes `MSG_DONTWAIT` per receive.
-///
-/// # Errors
-///
-/// Errors with `WouldBlock` when nothing is queued, and otherwise as `recv`
-/// does.
-pub(super) fn try_recv(stream: &UnixStream, buf: &mut [u8]) -> io::Result<usize> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: a live socket and a buffer of the stated length.
-    let n = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            libc::MSG_DONTWAIT,
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
+/// The gateway's framing, for the tests in the module's other files.
+#[cfg(test)]
+pub(super) mod testing {
+    /// Returns `frames` as the gateway's stream carries them.
+    pub(in crate::devices::virtio::net) fn framed(frames: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for frame in frames {
+            bytes.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(frame);
+        }
+        bytes
     }
-    Ok(n as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::framed;
+    use std::io::Write;
+
+    use super::*;
+
+    /// Returns the frames `frames` holds, taking each.
+    fn drain(frames: &mut Frames) -> Vec<Vec<u8>> {
+        let mut got = Vec::new();
+        while let Some(frame) = frames.frame().expect("well formed") {
+            got.push(frame.to_vec());
+            frames.consume_frame();
+        }
+        got
+    }
+
+    #[test]
+    fn frames_reassemble_across_reads() {
+        let (mut theirs, ours) = UnixStream::pair().expect("pair");
+        ours.set_nonblocking(true).expect("non-blocking");
+        let mut frames = Frames::default();
+        let mut got = Vec::new();
+        for chunk in framed(&[b"first", b"second frame"]).chunks(3) {
+            theirs.write_all(chunk).expect("write");
+            frames.fill(&ours).expect("fill");
+            got.append(&mut drain(&mut frames));
+        }
+        assert_eq!(got, vec![b"first".to_vec(), b"second frame".to_vec()]);
+        assert!(!frames.has_frame());
+    }
+
+    #[test]
+    fn keepalives_are_skipped() {
+        let (mut theirs, ours) = UnixStream::pair().expect("pair");
+        let mut stream = vec![0, 0, 0, 0];
+        stream.extend_from_slice(&framed(&[b"after"]));
+        stream.extend_from_slice(&[0, 0, 0, 0]);
+        theirs.write_all(&stream).expect("write");
+        let mut frames = Frames::default();
+        frames.fill(&ours).expect("fill");
+        assert_eq!(drain(&mut frames), vec![b"after".to_vec()]);
+        assert!(!frames.has_frame(), "a keepalive is no frame");
+    }
+
+    #[test]
+    fn oversized_length_is_refused() {
+        let (mut theirs, ours) = UnixStream::pair().expect("pair");
+        theirs
+            .write_all(&(MAX_FRAME_LEN as u32 + 1).to_be_bytes())
+            .expect("write");
+        let mut frames = Frames::default();
+        frames.fill(&ours).expect("fill");
+        assert!(
+            frames.has_frame(),
+            "the refusal needs no more of the stream"
+        );
+        assert!(frames.frame().is_err());
+    }
+
+    // The buffer has room for two of the largest frames. The stream sends a
+    // short third frame behind them, part of it before the first two are taken.
+    #[test]
+    fn largest_frames_fit_and_the_bytes_behind_them_are_kept() {
+        let (mut theirs, ours) = UnixStream::pair().expect("pair");
+        ours.set_nonblocking(true).expect("non-blocking");
+        theirs.set_nonblocking(true).expect("non-blocking");
+        let large = vec![0x5a; MAX_FRAME_LEN];
+        let stream = framed(&[&large, &large, b"tail"]);
+        let mut sent = 0;
+        let mut frames = Frames::default();
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            if sent < stream.len() {
+                match theirs.write(&stream[sent..]) {
+                    Ok(n) => sent += n,
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+                }
+            }
+            if !frames.has_frame() {
+                match frames.fill(&ours) {
+                    Ok(read) => assert!(read > 0, "the buffer always has room"),
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+                }
+            }
+            got.append(&mut drain(&mut frames));
+        }
+        assert_eq!(got, vec![large.clone(), large, b"tail".to_vec()]);
+    }
+
+    #[test]
+    fn empty_stream_fills_nothing_without_blocking() {
+        let (_theirs, ours) = UnixStream::pair().expect("pair");
+        ours.set_nonblocking(true).expect("non-blocking");
+        let mut frames = Frames::default();
+        assert_eq!(
+            frames.fill(&ours).expect_err("nothing queued").kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
 }

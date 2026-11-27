@@ -816,8 +816,8 @@ pub(crate) mod testing {
             let _ = self.fds[usize::from(queue)].write(1);
         }
 
-        fn notify_fds(&self) -> &[EventFd] {
-            &self.fds
+        fn notify_fds(&self) -> Vec<&EventFd> {
+            self.fds.iter().collect()
         }
 
         fn reset(&mut self) {}

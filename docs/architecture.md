@@ -358,16 +358,14 @@ sequenceDiagram
     participant B as Backend run loop
     participant R as Bus
     participant T as virtio-mmio transport
-    participant D as Device (net/vsock/fs)
+    participant D as Device (vsock/fs)
     participant M as GuestRam
-    participant L as Event ledger
     G->>B: MMIO/PIO exit @ device range
     B->>R: read/write(address, data)
     R->>T: read/write(offset, data)
     T->>D: notify(queue) / configuration space
     D->>M: read/write descriptors + buffers
     D->>G: raise its interrupt (GIC SPI / IOAPIC GSI)
-    T->>L: CapturedEvent (net / SNI)
     B->>G: resume
 ```
 
@@ -460,7 +458,8 @@ can reach it as one interrupt.
   worker](#the-disk-worker).
 - **virtio-net** (`devices/virtio/net/`, id 1) has three modes. See
   [networking.md](networking.md). It offers `VIRTIO_NET_F_MAC` and no offloads.
-  Queue 0 is RX, queue 1 is TX.
+  Queue 0 is RX, queue 1 is TX. A worker thread of its own serves both queues
+  and the backend. See [The NIC's worker](#the-nics-worker).
 - **virtio-vsock** (`devices/virtio/vsock.rs`, id 19) is the exec channel. Host
   CID 2, guest CID 3, port 1024.
 - **virtio-fs** (`devices/virtio/fs/`, id 26) has one device per export, each
@@ -517,6 +516,40 @@ for the request in flight, which is its call to the backing file and then to a
 plugin's sink, and no request of the reset device reaches guest RAM after the
 STATUS write returns. The vCPUs' stop ends that wait.
 
+### The NIC's worker
+
+The NIC's two queues and its backend, which is the tap, the gateway's socket or
+the built-in stack, are served by one worker thread. It runs under the `net`
+seccomp filter and never takes the transport's device lock. Each queue has a
+wake of its own. On KVM a notification of a queue does not exit to hvi: KVM
+signals the queue's eventfd. On macOS the notification exits, and the device
+signals the wake.
+
+The worker waits in one `poll(2)` on the two wakes, the backend and the stop. It
+asks for a readable backend only while the guest has a receive buffer, so a
+frame the guest cannot take yet stays with the host. It asks for a writable one
+only while it holds a frame the backend had no room for. It takes no more frames
+from the guest until that one is sent, so a backend that stops reading holds up
+the guest's outgoing traffic and nothing else.
+
+A transmit chain is copied out of guest RAM once and goes back to the guest at
+once, under the lock the worker shares with the device. The sink, the flow
+record and the backend then get the copy with no lock held, so what is recorded
+is what is sent. A receive buffer is filled under the same lock. The worker
+touches guest RAM nowhere else, so once the STATUS write of a reset returns,
+nothing of the reset device reaches guest RAM or a used ring. A reset and the
+vCPUs' stop wait up to 100 ms for the worker to finish the frame it holds and
+for its last transmit pass over the frames the guest made available before them.
+A guest's last frames before it powers off are then still sent, when the backend
+has room for them in that time. A frame the backend has no room for by then, and
+the frames behind it, are dropped. A frame the gateway took a part of is still
+finished after a reset, so the gateway's stream stays framed.
+
+The worker raises the interrupt once per pass over a queue, and a queue's
+notifications are off while it serves the queue. A gateway or a tap that is gone
+does not end the worker. It says so once on stderr, and from then on takes the
+guest's frames, records them and drops them.
+
 ### Used-ring ordering
 
 `Queue::add_used` writes the used element and then stores the index with release
@@ -540,11 +573,11 @@ never reaches a descriptor without NEXT is incomplete. The device completes it
 with a used length of 0, and on a receive queue the frame or packet then goes to
 the next buffer. A receive buffer with less writable room than the device's
 header goes back the same way. The replies to a transmit notification go to the
-receive queue in one pass after the drain, and a receive pass returns at most a
-queue's worth of malformed buffers. A head outside the ring gets no used entry.
-A queue becomes ready only with its rings aligned and in guest RAM and its avail
-ring not at address 0. Re-programming any queue register makes it not ready
-again.
+receive queue in one pass after the drain. A vsock receive pass returns at most
+a queue's worth of malformed buffers, and the NIC drops a frame once a queue's
+worth has gone back for it. A head outside the ring gets no used entry. A queue
+becomes ready only with its rings aligned and in guest RAM and its avail ring
+not at address 0. Re-programming any queue register makes it not ready again.
 
 ## 5. Concurrency and failure
 
@@ -633,7 +666,7 @@ how it works.
 | arm64 guest support | `arch/aarch64/`: `loader.rs`, `layout.rs`, `fdt.rs`, `esr.rs`, `psci.rs` |
 | x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs` |
 | Guest memory | `memory/`: `guest.rs`, `shared.rs`, `region.rs`, `io.rs` |
-| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/relay.rs`, `tap.rs`, `vsock.rs`, `wake.rs`, `worker.rs`, `fs/server.rs`, `fs/budget.rs`, `fs/worker.rs`, `fs/vhost_user.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
+| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock.rs`, `wake.rs`, `worker.rs`, `fs/server.rs`, `fs/budget.rs`, `fs/worker.rs`, `fs/vhost_user.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
 | Host terminal | `terminal/`: `filter.rs`, `raw.rs`, `input.rs` |
 | Confinement | `sandbox/seatbelt.rs` (macOS), `sandbox/seccomp/` (Linux): `mod.rs`, `allowlists.rs`, `selftest.rs` |
 | Extension and observation | `plugin/mod.rs`, `plugin/api.rs`, `hypervisor/guest.rs`, `plugin/builtin.rs`, `events.rs`, `examples/watch_guest.rs` |

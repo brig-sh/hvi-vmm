@@ -631,8 +631,8 @@ mod device {
             }
         }
 
-        fn notify_fds(&self) -> &[EventFd] {
-            &self.kick
+        fn notify_fds(&self) -> Vec<&EventFd> {
+            self.kick.iter().collect()
         }
 
         // The daemon walks the rings in its own process. Left enabled on rings
