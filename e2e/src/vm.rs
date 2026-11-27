@@ -94,6 +94,8 @@ pub struct VmBuilder {
     args: Vec<OsString>,
     /// Variables set in hvi's environment.
     envs: Vec<(OsString, OsString)>,
+    /// The environment variables hvi does not inherit.
+    unset: Vec<OsString>,
     /// Whether hvi runs confined, as it does by default.
     confined: bool,
     /// The kernel, when not the suite's.
@@ -187,6 +189,12 @@ impl VmBuilder {
         self
     }
 
+    /// Removes the environment variable `key` from what hvi inherits.
+    pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
+        self.unset.push(key.into());
+        self
+    }
+
     /// Runs hvi with `--no-sandbox`.
     pub fn no_sandbox(mut self) -> Self {
         self.confined = false;
@@ -248,6 +256,9 @@ impl VmBuilder {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for key in &self.unset {
+            command.env_remove(key);
+        }
         // hvi does not stop on a signal it starts out ignoring. It can inherit
         // SIGHUP ignored from `nohup` and SIGINT ignored from a shell's
         // background job, so each stop signal gets its default action back.
@@ -342,6 +353,7 @@ impl Vm {
             cmdline: Vec::new(),
             args: Vec::new(),
             envs: Vec::new(),
+            unset: Vec::new(),
             confined: true,
             kernel: None,
             initramfs: None,

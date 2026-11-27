@@ -358,9 +358,9 @@ const BLOCK: &[Rule] = &[
 /// Beyond the reasons the base gives, this thread makes:
 ///
 /// - `write` for a frame to the tap, the I/O trace's buffer and the stop
-///   request of a worker that panics. It also writes the built-in stack's
-///   packet lines and the lines about a lost backend, a failed tap write and a
-///   malformed buffer. The irqfd write raises the NIC's interrupt.
+///   request of a worker that panics. It also writes the `HVI_NET_TRACE` lines
+///   and the lines about a lost backend, a failed tap write and a malformed
+///   buffer. The irqfd write raises the NIC's interrupt.
 /// - `sendto` for a frame to the gateway's socket, which std writes with a
 ///   send.
 /// - `sendto` and `rt_sigreturn` when the worker takes the stop signal, since

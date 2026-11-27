@@ -192,6 +192,28 @@ mod stub {
         );
     }
 
+    #[test]
+    fn packets_are_logged_only_under_the_trace_switch() {
+        for traced in [false, true] {
+            let builder = Vm::builder().net_stub();
+            let vm = if traced {
+                builder.env("HVI_NET_TRACE", "1")
+            } else {
+                builder.env_remove("HVI_NET_TRACE")
+            }
+            .boot();
+            dhcp(&vm);
+            vm.sh("ping -c 1 -W 2 10.0.2.2").assert_success();
+            let ended = vm.power_off();
+            assert_eq!(
+                ended.stderr.contains("[virtio-net] icmp echo"),
+                traced,
+                "{}",
+                ended.context()
+            );
+        }
+    }
+
     // busybox's nslookup exits 0 on a reply with no answer, so the test reads
     // what it prints.
     #[test]

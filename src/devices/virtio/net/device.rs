@@ -244,7 +244,12 @@ impl VirtioNet {
         ledger: &Arc<Ledger>,
     ) -> Option<Worker> {
         let backend = match self.link.take()? {
-            Link::Stub => Backend::stub(stub::Stack::new(self.mac)),
+            Link::Stub => {
+                // A console line is a synchronous write to stderr per packet,
+                // so it is opt-in.
+                let trace = std::env::var_os("HVI_NET_TRACE").is_some();
+                Backend::stub(stub::Stack::new(self.mac, trace))
+            }
             Link::Gateway(stream, socket) => Backend::gateway(stream, socket),
             #[cfg(target_os = "linux")]
             Link::Tap(file) => Backend::tap(file),
