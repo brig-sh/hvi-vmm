@@ -20,7 +20,7 @@
 //! the guest, and records each queue's programming as a `QueueConfig`. `tap`
 //! attaches virtio-net to a host tap device and holds the `virtio_net_hdr_v1`
 //! framing every tap read and write carries. `wake` holds what wakes a device's
-//! worker thread.
+//! worker thread, and `worker` the state a device shares with it.
 
 pub mod block;
 pub mod fs;
@@ -30,6 +30,7 @@ mod queue;
 pub mod tap;
 pub mod vsock;
 mod wake;
+mod worker;
 
 use std::io;
 use std::sync::Arc;

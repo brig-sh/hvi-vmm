@@ -26,7 +26,7 @@ use virtio_bindings::virtio_blk::virtio_blk_config;
 #[cfg(target_os = "linux")]
 use vmm_sys_util::eventfd::EventFd;
 
-use super::worker::{Shared, DEFAULT_POLL_MAX};
+use super::worker::{Active, Shared, DEFAULT_POLL_MAX};
 use crate::config;
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, Queue, QUEUE_MAX_SIZE};
@@ -178,7 +178,7 @@ impl VirtioBlk {
             serial: id,
             serial_text: Arc::from(serial),
             disk_id,
-            shared: Arc::new(Shared::new()?),
+            shared: Arc::new(Shared::new(1)?),
             poll_max: DEFAULT_POLL_MAX,
         })
     }
@@ -247,17 +247,18 @@ impl virtio::Device for VirtioBlk {
         let queue = <[Option<Queue>; 1]>::try_from(queues)
             .ok()
             .and_then(|[queue]| queue);
-        self.shared.activate(queue, interrupt);
+        self.shared
+            .activate(queue.map(|queue| Active { queue, interrupt }));
         Ok(())
     }
 
     fn notify(&mut self, _ram: &GuestRam, _queue: u16) {
-        self.shared.wake.signal();
+        self.shared.wake(0).signal();
     }
 
     #[cfg(target_os = "linux")]
     fn notify_fds(&self) -> &[EventFd] {
-        std::slice::from_ref(self.shared.wake.eventfd())
+        std::slice::from_ref(self.shared.wake(0).eventfd())
     }
 
     // The reset waits for a request in flight, as `Shared::reset` describes.
