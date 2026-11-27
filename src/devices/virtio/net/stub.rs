@@ -92,12 +92,15 @@ fn parse_dns_name(msg: &[u8], off: usize) -> Option<(String, usize)> {
 pub(super) struct Stack {
     /// The guest's MAC, which each IPv4 reply is addressed to.
     mac: [u8; 6],
+    /// Whether each packet writes a `[virtio-net]` console line.
+    trace: bool,
 }
 
 impl Stack {
-    /// Returns a stack that answers the guest whose MAC is `mac`.
-    pub(super) fn new(mac: [u8; 6]) -> Self {
-        Self { mac }
+    /// Returns a stack that answers the guest whose MAC is `mac`, and writes a
+    /// console line for each packet when `trace` is set.
+    pub(super) fn new(mac: [u8; 6], trace: bool) -> Self {
+        Self { mac, trace }
     }
 
     /// Returns the replies to `frame`, an Ethernet frame the guest sent, adding
@@ -179,7 +182,9 @@ impl Stack {
                 } else if dport == 53 && dst == DNS_IP {
                     self.handle_dns(sport, &payload[8..], events)
                 } else {
-                    stderr!("\r\n[virtio-net] udp {src}:{sport} -> {dst}:{dport}\r\n");
+                    if self.trace {
+                        stderr!("\r\n[virtio-net] udp {src}:{sport} -> {dst}:{dport}\r\n");
+                    }
                     events.push(net_flow(
                         IP_UDP,
                         src,
@@ -197,10 +202,12 @@ impl Stack {
                 let dport = u16::from_be_bytes([payload[2], payload[3]]);
                 let flags = payload.get(13).copied().unwrap_or(0);
                 let syn = flags & 0x02 != 0;
-                stderr!(
-                    "\r\n[virtio-net] tcp {src}:{sport} -> {dst}:{dport}{}\r\n",
-                    if syn { " SYN" } else { "" }
-                );
+                if self.trace {
+                    stderr!(
+                        "\r\n[virtio-net] tcp {src}:{sport} -> {dst}:{dport}{}\r\n",
+                        if syn { " SYN" } else { "" }
+                    );
+                }
                 events.push(net_flow(
                     IP_TCP,
                     src,
@@ -233,7 +240,9 @@ impl Stack {
         msg[3] = 0;
         let ck = checksum16(&msg);
         msg[2..4].copy_from_slice(&ck.to_be_bytes());
-        stderr!("\r\n[virtio-net] icmp echo {src} -> {dst}\r\n");
+        if self.trace {
+            stderr!("\r\n[virtio-net] icmp echo {src} -> {dst}\r\n");
+        }
         events.push(net_flow(IP_ICMP, src, 0, dst, 0, icmp.len() as u64, None));
         Some(self.ipv4_to_guest(dst, src, IP_ICMP, &msg))
     }
@@ -270,10 +279,12 @@ impl Stack {
             3 => 5, // REQUEST  -> ACK
             _ => return None,
         };
-        stderr!(
-            "\r\n[virtio-net] dhcp {} -> {GUEST_IP}\r\n",
-            if msg_type == 1 { "discover" } else { "request" }
-        );
+        if self.trace {
+            stderr!(
+                "\r\n[virtio-net] dhcp {} -> {GUEST_IP}\r\n",
+                if msg_type == 1 { "discover" } else { "request" }
+            );
+        }
 
         let mut r = vec![0u8; 240];
         r[0] = 2; // op = reply
@@ -317,7 +328,9 @@ impl Stack {
             return None;
         }
         let (name, qend) = parse_dns_name(dns, 12)?;
-        stderr!("{}", dns_query_line(&name));
+        if self.trace {
+            stderr!("{}", dns_query_line(&name));
+        }
         events.push(net_flow(
             IP_UDP,
             GUEST_IP,
@@ -374,10 +387,10 @@ mod tests {
     use super::testing::bootp_discover;
     use super::*;
 
-    // A guest chooses the bytes of a DNS label, and the query name is printed
-    // to stderr. Between its CR LF the line must hold printable ASCII only, so
-    // a label holding an escape sequence cannot reach the operator's terminal
-    // as one.
+    // A guest chooses the bytes of a DNS label, and with `HVI_NET_TRACE` set
+    // the query name is printed to stderr. Between its CR LF the line must hold
+    // printable ASCII only, so a label holding an escape sequence cannot reach
+    // the operator's terminal as one.
     #[test]
     fn dns_name_is_printed_escaped() {
         let labels: [&[u8]; 4] = [
@@ -416,7 +429,7 @@ mod tests {
 
     #[test]
     fn dhcp_offers_guest_ip() {
-        let stack = Stack::new(GUEST_MAC);
+        let stack = Stack::new(GUEST_MAC, false);
         let bootp = bootp_discover(GUEST_MAC);
         let frame = stack.handle_dhcp(&bootp).expect("an OFFER frame");
         // Ethernet(14) + IPv4(20) + UDP(8) = 42, then BOOTP; yiaddr at +16.
@@ -436,7 +449,7 @@ mod tests {
         let question = b"\x07example\x03com\x00\x00\x01\x00\x01";
         query.extend_from_slice(question);
 
-        let stack = Stack::new(GUEST_MAC);
+        let stack = Stack::new(GUEST_MAC, false);
         let mut events = Vec::new();
         let frame = stack
             .handle_dns(1234, &query, &mut events)
@@ -464,7 +477,7 @@ mod tests {
         truncated.push(0); // root label, and then nothing
         assert_eq!(parse_dns_name(&truncated, 12), None);
 
-        let stack = Stack::new(GUEST_MAC);
+        let stack = Stack::new(GUEST_MAC, false);
         assert_eq!(stack.handle_dns(1234, &truncated, &mut Vec::new()), None);
     }
 }

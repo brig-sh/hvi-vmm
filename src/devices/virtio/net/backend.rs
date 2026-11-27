@@ -363,7 +363,7 @@ mod tests {
     // the ones kept.
     #[test]
     fn stub_keeps_a_queue_s_worth_of_replies() {
-        let mut backend = Backend::stub(stub::Stack::new(GUEST_MAC));
+        let mut backend = Backend::stub(stub::Stack::new(GUEST_MAC, false));
         let mut events = Vec::new();
         for sequence in 0..REPLY_BACKLOG as u16 + 10 {
             backend.answer(&echo(sequence), &mut events, 1);
@@ -384,7 +384,7 @@ mod tests {
     // A reset ended the activation whose replies fill the backlog.
     #[test]
     fn stub_replies_of_an_ended_activation_make_room_for_the_next() {
-        let mut backend = Backend::stub(stub::Stack::new(GUEST_MAC));
+        let mut backend = Backend::stub(stub::Stack::new(GUEST_MAC, false));
         let mut events = Vec::new();
         for sequence in 0..REPLY_BACKLOG as u16 {
             backend.answer(&echo(sequence), &mut events, 1);
