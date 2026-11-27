@@ -12,12 +12,91 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The TLS server name a guest's flow names.
+//! The flow record of a frame the guest transmits.
+
+use std::net::Ipv4Addr;
+
+use super::packet::{ETH_IPV4, IP_ICMP, IP_TCP, IP_UDP};
+use crate::events::CapturedEvent;
+
+/// Returns the record of one IPv4 flow, with no TLS server name.
+pub(super) fn net_flow(
+    proto: u8,
+    src: Ipv4Addr,
+    src_port: u16,
+    dst: Ipv4Addr,
+    dst_port: u16,
+    bytes: u64,
+    dns: Option<String>,
+) -> CapturedEvent {
+    CapturedEvent::NetFlow {
+        proto,
+        src,
+        src_port,
+        dst,
+        dst_port,
+        bytes,
+        dns,
+        sni: None,
+    }
+}
+
+/// Returns the flow record of a frame the guest transmits, or `None` when the
+/// frame is not an IPv4 TCP, UDP or ICMP packet, or is cut short.
+///
+/// The record holds the five-tuple, and for a TLS ClientHello the server name.
+pub(super) fn observe(frame: &[u8]) -> Option<CapturedEvent> {
+    if frame.len() < 14 || u16::from_be_bytes([frame[12], frame[13]]) != ETH_IPV4 {
+        return None;
+    }
+    let ip = &frame[14..];
+    if ip.len() < 20 {
+        return None;
+    }
+    let ihl = ((ip[0] & 0x0f) as usize) * 4;
+    let proto = ip[9];
+    let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+    let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+    let l4 = ip.get(ihl..)?;
+    match proto {
+        IP_TCP if l4.len() >= 20 => {
+            let sport = u16::from_be_bytes([l4[0], l4[1]]);
+            let dport = u16::from_be_bytes([l4[2], l4[3]]);
+            let data_off = ((l4[12] >> 4) as usize) * 4;
+            let sni = l4.get(data_off..).and_then(parse_tls_sni);
+            Some(CapturedEvent::NetFlow {
+                proto,
+                src,
+                src_port: sport,
+                dst,
+                dst_port: dport,
+                bytes: l4.len() as u64,
+                dns: None,
+                sni,
+            })
+        }
+        IP_UDP if l4.len() >= 8 => {
+            let sport = u16::from_be_bytes([l4[0], l4[1]]);
+            let dport = u16::from_be_bytes([l4[2], l4[3]]);
+            Some(net_flow(
+                IP_UDP,
+                src,
+                sport,
+                dst,
+                dport,
+                l4.len() as u64,
+                None,
+            ))
+        }
+        IP_ICMP => Some(net_flow(IP_ICMP, src, 0, dst, 0, l4.len() as u64, None)),
+        _ => None,
+    }
+}
 
 /// Best-effort TLS SNI from a TCP payload that begins with a TLS ClientHello.
 /// Fully bounds-checked: any inconsistency (including a ClientHello split
 /// across TCP segments) returns `None` rather than misreading.
-pub(super) fn parse_tls_sni(rec: &[u8]) -> Option<String> {
+fn parse_tls_sni(rec: &[u8]) -> Option<String> {
     // TLS record: content_type(1)=0x16 handshake, version(2), length(2).
     if rec.len() < 5 || rec[0] != 0x16 {
         return None;
