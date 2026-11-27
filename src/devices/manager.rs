@@ -448,12 +448,7 @@ impl<C: irq::Chip> DeviceManager<C> {
         self.insert(
             kind,
             slot,
-            Arc::new(mmio::Transport::new(
-                device,
-                &interrupt,
-                &self.ram,
-                &self.ledger,
-            )),
+            Arc::new(mmio::Transport::new(device, &interrupt, &self.ram)),
         )?;
         #[cfg(target_os = "linux")]
         for (fd, address, value) in mmio::notify_ioeventfds(&*device.lock().unwrap(), slot.base) {

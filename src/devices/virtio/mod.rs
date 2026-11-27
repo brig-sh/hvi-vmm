@@ -43,9 +43,7 @@ use queue::{DescriptorChain, Queue, QueueConfig, QUEUE_MAX_SIZE};
 #[cfg(test)]
 use queue::{VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 
-use crate::events::CapturedEvent;
 use crate::memory::GuestRam;
-use crate::plugin::IoSink;
 
 /// A virtio device that [`mmio::Transport`] serves.
 ///
@@ -55,9 +53,8 @@ use crate::plugin::IoSink;
 /// [`queue_max_sizes`](Self::queue_max_sizes) return the same value on every
 /// call.
 ///
-/// A device captures I/O in [`notify`](Self::notify), or on a thread of its
-/// own. Such a thread writes what it captures to the ledger and ends the sink's
-/// batch itself.
+/// A device that captures I/O does so on a thread of its own, which writes the
+/// records to the ledger and ends the sink's batch.
 pub(crate) trait Device: Send {
     /// Returns the device type, a `VIRTIO_ID_*` value.
     fn device_type(&self) -> u32;
@@ -131,17 +128,6 @@ pub(crate) trait Device: Send {
     /// [`notify`](Self::notify) no more until a reset. The default does
     /// nothing, which suits a device that serves a queue only from `notify`.
     fn driver_failed(&mut self) {}
-
-    /// Returns the I/O the device captured since the last call.
-    fn take_events(&mut self) -> Vec<CapturedEvent> {
-        Vec::new()
-    }
-
-    /// Returns the sink the device fed since the last call, or `None` when it
-    /// fed none.
-    fn take_fed_sink(&mut self) -> Option<Arc<dyn IoSink>> {
-        None
-    }
 
     /// Returns the waker of the thread the device left queue work to since the
     /// last call, or `None` when it left none.

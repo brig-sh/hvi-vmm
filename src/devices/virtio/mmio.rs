@@ -43,7 +43,6 @@ use crate::config::Stop;
 use crate::devices::bus;
 use crate::devices::irq;
 use crate::devices::virtio::{self, QueueConfig};
-use crate::events::Ledger;
 use crate::memory::GuestRam;
 use crate::LOG_PREFIX;
 
@@ -345,8 +344,6 @@ pub(crate) struct Transport<D> {
     queue_max_sizes: Vec<u16>,
     /// The guest RAM the queues are in.
     ram: Arc<GuestRam>,
-    /// The ledger that receives the events the device captures.
-    ledger: Arc<Ledger>,
 }
 
 /// What the driver has programmed into a [`Transport`].
@@ -461,7 +458,6 @@ impl<D: virtio::Device> Transport<D> {
         device: &Arc<Mutex<D>>,
         interrupt: &Arc<Interrupt>,
         ram: &Arc<GuestRam>,
-        ledger: &Arc<Ledger>,
     ) -> Self {
         let (device_type, device_features, queue_max_sizes) = {
             let device = device.lock().unwrap();
@@ -479,7 +475,6 @@ impl<D: virtio::Device> Transport<D> {
             device_features,
             queue_max_sizes,
             ram: Arc::clone(ram),
-            ledger: Arc::clone(ledger),
         }
     }
 
@@ -639,29 +634,17 @@ impl<D: virtio::Device> Transport<D> {
 
     /// Returns the result of `serve` run on the device.
     ///
-    /// Three steps follow once the device lock is released. The thread the
-    /// device left queue work to is woken, so it runs during the other two. The
-    /// sink the device fed ends its batch. The captured events go to the
-    /// ledger. The batch ends before the ledger write, so a reader that waits
-    /// on the sink does not also wait for the ledger.
+    /// The thread the device left queue work to is woken once the device lock
+    /// is released.
     fn access_device<R>(&self, serve: impl FnOnce(&mut D, &GuestRam) -> R) -> R {
-        let (served, wake, events, sink) = {
+        let (served, wake) = {
             let mut device = self.device.lock().unwrap();
             let served = serve(&mut device, &self.ram);
-            (
-                served,
-                device.take_pending_wake(),
-                device.take_events(),
-                device.take_fed_sink(),
-            )
+            (served, device.take_pending_wake())
         };
         if let Some(waker) = wake {
             waker.wake();
         }
-        if let Some(sink) = sink {
-            sink.on_batch_end();
-        }
-        self.ledger.captured(&events);
         served
     }
 }
@@ -922,9 +905,8 @@ pub(crate) mod testing {
         pub(crate) fn with_trigger(device: D, ram: &Arc<GuestRam>, trigger: Arc<T>) -> Self {
             let device = Arc::new(Mutex::new(device));
             let interrupt = Arc::new(Interrupt::new(Arc::clone(&trigger) as Arc<dyn irq::Trigger>));
-            let ledger = Arc::new(Ledger::new(None, "transport-test").unwrap());
             Self {
-                transport: Transport::new(&device, &interrupt, ram, &ledger),
+                transport: Transport::new(&device, &interrupt, ram),
                 device,
                 trigger,
             }
@@ -1002,15 +984,12 @@ pub(crate) mod testing {
 mod tests {
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Weak;
     use std::time::{Duration, Instant};
 
     use super::testing::{self, Driver, Rings};
     use super::*;
     use crate::devices::bus::Device as _;
     use crate::devices::virtio::{read_config_bytes, DeviceState, Queue};
-    use crate::events::CapturedEvent;
-    use crate::plugin::IoSink;
 
     const BASE: u64 = 0x4000_0000;
     /// The feature bits the stub offers besides `VIRTIO_F_VERSION_1`, one in
@@ -1023,32 +1002,6 @@ mod tests {
         avail_ring: BASE + 0x1000,
         used_ring: BASE + 0x2000,
     };
-
-    /// A sink that counts the batches that end, and how many of them ended with
-    /// its device locked.
-    struct BatchSink {
-        /// The device whose lock each batch end checks.
-        device: Weak<Mutex<Stub>>,
-        /// The batches that ended.
-        batches: AtomicUsize,
-        /// The batches that ended with the device locked.
-        locked_at_end: AtomicUsize,
-    }
-
-    impl IoSink for BatchSink {
-        fn on_block(&self, _sector: u64, _length: u64, _disk_id: u64, _write: bool) {}
-
-        fn on_net(&self, _frame: &[u8], _egress: bool) {}
-
-        fn on_batch_end(&self) {
-            self.batches.fetch_add(1, Ordering::SeqCst);
-            if let Some(device) = self.device.upgrade() {
-                if device.try_lock().is_err() {
-                    self.locked_at_end.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        }
-    }
 
     /// A trigger that refuses the first time it is called, and counts the
     /// interrupts it delivered after that.
@@ -1119,10 +1072,6 @@ mod tests {
         config_writes: Vec<(u64, Vec<u8>)>,
         /// The resets since the stub was built.
         resets: usize,
-        /// The sink a notification feeds, when a test set one.
-        sink: Option<Arc<BatchSink>>,
-        /// The sink fed since the last `take_fed_sink`.
-        fed_sink: Option<Arc<dyn IoSink>>,
     }
 
     impl Stub {
@@ -1136,8 +1085,6 @@ mod tests {
                 refuse_activation: false,
                 config_writes: Vec::new(),
                 resets: 0,
-                sink: None,
-                fed_sink: None,
             }
         }
     }
@@ -1179,29 +1126,16 @@ mod tests {
             Ok(())
         }
 
-        // A notification completes a buffer and feeds the sink, as a served
-        // request does.
+        // A notification completes a buffer, as a served request does.
         fn notify(&mut self, _ram: &GuestRam, queue: u16) {
             self.notified.push(queue);
             self.state.signal_used_buffer();
-            if let Some(sink) = &self.sink {
-                sink.on_block(0, 512, 0, false);
-                self.fed_sink = Some(Arc::clone(sink) as Arc<dyn IoSink>);
-            }
         }
 
         fn reset(&mut self) {
             self.resets += 1;
             self.queues.clear();
             self.state = DeviceState::Inactive;
-        }
-
-        fn take_events(&mut self) -> Vec<CapturedEvent> {
-            Vec::new()
-        }
-
-        fn take_fed_sink(&mut self) -> Option<Arc<dyn IoSink>> {
-            self.fed_sink.take()
         }
     }
 
@@ -1791,30 +1725,5 @@ mod tests {
         assert_eq!(half, [0, 0]);
         driver.transport.write(STATUS, &[1, 0]);
         assert_eq!(driver.read(STATUS), 0);
-    }
-
-    #[test]
-    fn notify_that_feeds_the_sink_ends_one_batch_with_the_device_unlocked() {
-        let driver = driver();
-        let sink = Arc::new(BatchSink {
-            device: Arc::downgrade(&driver.device),
-            batches: AtomicUsize::new(0),
-            locked_at_end: AtomicUsize::new(0),
-        });
-        driver.device.lock().unwrap().sink = Some(Arc::clone(&sink));
-        driver.start(&[RINGS]);
-        driver.notify(0);
-        assert_eq!(
-            sink.batches.load(Ordering::SeqCst),
-            2,
-            "the replay and the notify"
-        );
-        assert_eq!(sink.locked_at_end.load(Ordering::SeqCst), 0);
-        driver.read(INTERRUPT_STATUS);
-        assert_eq!(
-            sink.batches.load(Ordering::SeqCst),
-            2,
-            "a read feeds nothing"
-        );
     }
 }
