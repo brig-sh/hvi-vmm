@@ -250,24 +250,53 @@ mod path {
         assert_eq!(names.len(), 2, "the host directory changed");
     }
 
-    // A soft limit inherited from a shell can be far above the kernel's
-    // per-process cap, and macOS accepts it. hvi budgets its exports from what
-    // the process can hold, so its startup line names the cap.
+    // `hvi boot` sets its open-file limit to `--max-open-files`, and setting up
+    // the exports afterwards does not raise it again, so the startup line names
+    // the limit asked for.
+    #[test]
+    fn max_open_files_holds_hvi_to_that_limit() {
+        const LIMIT: libc::rlim_t = 8192;
+        let hard = hard_open_file_limit();
+        let cap = per_process_cap();
+        if hard < LIMIT || cap < LIMIT {
+            eprintln!("skipped: hard limit {hard} or kern.maxfilesperproc {cap} is below {LIMIT}");
+            return;
+        }
+        let dir = export_dir("export");
+        let export = FsExport::new(&dir, "export");
+        let vm = Vm::builder()
+            .fs(&export)
+            .arg("--max-open-files")
+            .arg(LIMIT.to_string())
+            .boot();
+        let shown = vm.stderr_shows(
+            &format!("open-file limit: {LIMIT}"),
+            Duration::from_secs(10),
+        );
+        vm.power_off();
+        assert!(shown, "hvi did not report the limit it was given ({LIMIT})");
+    }
+
+    // A limit above the kernel's per-process cap is accepted by macOS, and the
+    // kernel still refuses past the cap. hvi budgets its exports from what the
+    // process can hold, so its startup line names the cap.
     #[test]
     fn open_file_limit_above_the_kernel_cap_is_reported_as_the_cap() {
         let cap = per_process_cap();
         let hard = hard_open_file_limit();
         if hard <= cap {
-            // The soft limit cannot go above the hard one, so this host cannot
-            // start hvi in the state the test is about.
+            // The limit cannot go above the hard one, so this host cannot start
+            // hvi in the state the test is about.
             eprintln!("skipped: the hard open-file limit {hard} is not above {cap}");
             return;
         }
         let dir = export_dir("export");
         let export = FsExport::new(&dir, "export");
-        // Above the cap, and no higher than the hard limit allows.
-        let soft = (cap + 1024).min(hard);
-        let vm = Vm::builder().fs(&export).open_file_limit(soft).boot();
+        let vm = Vm::builder()
+            .fs(&export)
+            .arg("--max-open-files")
+            .arg((cap + 1024).to_string())
+            .boot();
         let shown = vm.stderr_shows(&format!("open-file limit: {cap}"), Duration::from_secs(10));
         vm.power_off();
         assert!(shown, "hvi did not report kern.maxfilesperproc ({cap})");
