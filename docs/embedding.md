@@ -107,6 +107,7 @@ let cfg = BootConfig {
     disks: Vec::new(),
     fs_shares: Vec::new(),
     fs: Vec::new(),
+    max_open_files: None,
     net: true,
     net_gateway: None,
     net_tap: None,
@@ -147,6 +148,7 @@ cargo build --release --example watch_guest
 | `disks` | `Vec<DiskConfig>` | virtio-blk disks, in guest order. `DiskConfig::rw(path)`, `DiskConfig::ro(path)` or `DiskConfig::parse(spec)`. A disk without a `serial` answers `disk<N>` for its index `N`. |
 | `fs_shares` | `Vec<FsShare>` | virtio-fs exports served in-process. macOS only. |
 | `fs` | `Vec<FsConfig>` | virtio-fs exports served by vhost-user daemons the caller runs. Linux only. |
+| `max_open_files` | `Option<usize>` | `--max-open-files`, except that hvi does not set the process's limit to it. `None` is 16384. macOS only; on Linux `boot` refuses a value below 64. |
 | `net` | `bool` | The built-in stub stack. |
 | `net_gateway` | `Option<String>` | A gvisor-tap socket path. Takes precedence over `net`. |
 | `net_tap` | `Option<String>` | An existing tap. Linux only. Takes precedence over both. |

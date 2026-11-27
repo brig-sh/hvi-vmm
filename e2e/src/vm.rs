@@ -102,9 +102,6 @@ pub struct VmBuilder {
     initramfs: Option<PathBuf>,
     /// Whether hvi's stdout is left unread.
     console_unread: bool,
-    /// The soft open-file limit hvi starts with, when not the one this process
-    /// has.
-    open_file_limit: Option<libc::rlim_t>,
 }
 
 impl VmBuilder {
@@ -190,13 +187,6 @@ impl VmBuilder {
         self
     }
 
-    /// Starts hvi with a soft open-file limit of `soft`, as a shell's
-    /// `ulimit -n` leaves it, and the hard limit unchanged.
-    pub fn open_file_limit(mut self, soft: libc::rlim_t) -> Self {
-        self.open_file_limit = Some(soft);
-        self
-    }
-
     /// Runs hvi with `--no-sandbox`.
     pub fn no_sandbox(mut self) -> Self {
         self.confined = false;
@@ -261,27 +251,12 @@ impl VmBuilder {
         // hvi does not stop on a signal it starts out ignoring. It can inherit
         // SIGHUP ignored from `nohup` and SIGINT ignored from a shell's
         // background job, so each stop signal gets its default action back.
-        let open_file_limit = self.open_file_limit;
         // SAFETY: the closure runs in the child between fork and exec, and
-        // signal(2), getrlimit(2) and setrlimit(2) are async-signal-safe. The
-        // rlimit struct is the closure's own.
+        // signal(2) is async-signal-safe.
         unsafe {
-            command.pre_exec(move || {
+            command.pre_exec(|| {
                 for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
                     if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                if let Some(soft) = open_file_limit {
-                    let mut limit = libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
-                    };
-                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    limit.rlim_cur = soft;
-                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
@@ -371,7 +346,6 @@ impl Vm {
             kernel: None,
             initramfs: None,
             console_unread: false,
-            open_file_limit: None,
         }
     }
 
