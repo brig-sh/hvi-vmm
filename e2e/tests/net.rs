@@ -16,27 +16,14 @@
 //! stack, a gvisor-tap-vsock gateway, and a Linux tap.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use hvi_e2e::{pattern, scratch_dir, sha256, Gateway, Suite, Vm};
+use hvi_e2e::{accept_guest, pattern, scratch_dir, sha256, Gateway, Suite, Vm};
 
 /// A locally administered MAC address for the tests that set one.
 const MAC: &str = "52:54:00:e2:e0:01";
-
-/// Returns the address and default route DHCP gives `eth0`, as `ip` prints
-/// them.
-///
-/// It brings `eth0` up first.
-fn dhcp(vm: &Vm) -> String {
-    vm.sh(
-        "ip link set eth0 up && udhcpc -i eth0 -n -q -t 5 -T 1 >/dev/null 2>&1 && \
-         ip -4 -o address show dev eth0 && ip route show default",
-    )
-    .assert_success()
-    .stdout
-}
 
 /// Returns the MAC address of the guest's `eth0`.
 fn guest_mac(vm: &Vm) -> String {
@@ -47,36 +34,11 @@ fn guest_mac(vm: &Vm) -> String {
         .to_string()
 }
 
-/// Accepts one connection on `listener`, waiting thirty seconds, scaled for
-/// this host, for the guest to connect.
-///
-/// # Panics
-///
-/// Panics if accepting fails or the guest does not connect by then, so a thread
-/// joined on this fails rather than waits forever.
-fn accept(listener: &TcpListener) -> TcpStream {
-    let deadline = Instant::now() + Suite::get().timeout(Duration::from_secs(30));
-    listener.set_nonblocking(true).unwrap();
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).unwrap();
-                return stream;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "the guest did not connect");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => panic!("accepting the guest's connection: {e}"),
-        }
-    }
-}
-
 /// Spawns a thread that accepts one connection on `listener` and reads it to
 /// its end.
 fn receive_one(listener: TcpListener) -> JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
-        let mut stream = accept(&listener);
+        let mut stream = accept_guest(&listener);
         stream
             .set_read_timeout(Some(Suite::get().timeout(Duration::from_secs(30))))
             .unwrap();
@@ -90,7 +52,7 @@ fn receive_one(listener: TcpListener) -> JoinHandle<Vec<u8>> {
 /// to it.
 fn send_one(listener: TcpListener, bytes: Vec<u8>) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut stream = accept(&listener);
+        let mut stream = accept_guest(&listener);
         stream.write_all(&bytes).unwrap();
     })
 }
@@ -150,7 +112,7 @@ mod stub {
     #[test]
     fn dhcp_gives_the_documented_lease() {
         let vm = Vm::builder().net_stub().boot();
-        let lease = dhcp(&vm);
+        let lease = vm.dhcp();
         let resolv = vm.sh("cat /etc/resolv.conf").assert_success().stdout;
         vm.power_off();
         assert!(lease.contains("inet 10.0.2.15/24"), "{lease}");
@@ -161,7 +123,7 @@ mod stub {
     #[test]
     fn gateway_answers_ping_and_no_other_address_does() {
         let vm = Vm::builder().net_stub().boot();
-        dhcp(&vm);
+        vm.dhcp();
         let gateway = vm.sh("ping -c 3 -W 2 10.0.2.2");
         let other = vm.sh("ping -c 1 -W 1 10.0.2.9");
         vm.power_off();
@@ -175,7 +137,7 @@ mod stub {
     #[test]
     fn tcp_is_recorded_and_not_forwarded() {
         let vm = Vm::builder().net_stub().boot();
-        dhcp(&vm);
+        vm.dhcp();
         let connect = vm.sh("nc -w 2 10.0.2.2 8080 < /dev/null");
         let ended = vm.power_off();
         assert!(
@@ -202,7 +164,7 @@ mod stub {
                 builder.env_remove("HVI_NET_TRACE")
             }
             .boot();
-            dhcp(&vm);
+            vm.dhcp();
             vm.sh("ping -c 1 -W 2 10.0.2.2").assert_success();
             let ended = vm.power_off();
             assert_eq!(
@@ -219,7 +181,7 @@ mod stub {
     #[test]
     fn dns_question_is_recorded_and_hvi_keeps_running() {
         let vm = Vm::builder().net_stub().boot();
-        dhcp(&vm);
+        vm.dhcp();
         let lookup = vm
             .sh("nslookup hvi-e2e.example 10.0.2.3 2>&1; true")
             .assert_success();
@@ -255,7 +217,7 @@ mod stub {
     #[test]
     fn deprecated_net_flag_attaches_the_stub_with_a_note() {
         let vm = Vm::builder().arg("--net").boot();
-        let lease = dhcp(&vm);
+        let lease = vm.dhcp();
         let ended = vm.power_off();
         assert!(lease.contains("inet 10.0.2.15/24"), "{lease}");
         assert!(
@@ -273,7 +235,7 @@ mod gateway {
     fn dhcp_gives_an_address_from_the_gateway() {
         let gateway = Gateway::start();
         let vm = Vm::builder().net_gateway(&gateway).boot();
-        let lease = dhcp(&vm);
+        let lease = vm.dhcp();
         vm.power_off();
         assert!(
             lease.contains(&format!("inet {}", Gateway::SUBNET_PREFIX)),
@@ -289,7 +251,7 @@ mod gateway {
     fn guest_and_host_exchange_data() {
         let gateway = Gateway::start();
         let vm = Vm::builder().net_gateway(&gateway).boot();
-        dhcp(&vm);
+        vm.dhcp();
         transfers_both_ways(&vm, Gateway::HOST, Ipv4Addr::LOCALHOST);
         vm.power_off();
     }
@@ -298,7 +260,7 @@ mod gateway {
     fn dns_is_answered_by_the_gateway() {
         let gateway = Gateway::start();
         let vm = Vm::builder().net_gateway(&gateway).boot();
-        dhcp(&vm);
+        vm.dhcp();
         let answer = vm.sh(&format!(
             "nslookup gateway.containers.internal {}",
             Gateway::ADDRESS
@@ -358,7 +320,7 @@ mod gateway {
     fn wins_over_the_stub() {
         let gateway = Gateway::start();
         let vm = Vm::builder().net_gateway(&gateway).net_stub().boot();
-        let lease = dhcp(&vm);
+        let lease = vm.dhcp();
         vm.power_off();
         assert!(
             lease.contains(&format!("inet {}", Gateway::SUBNET_PREFIX)),
@@ -370,7 +332,7 @@ mod gateway {
     fn killed_gateway_leaves_the_guest_running() {
         let mut gateway = Gateway::start();
         let vm = Vm::builder().net_gateway(&gateway).boot();
-        dhcp(&vm);
+        vm.dhcp();
         gateway.kill();
         vm.sh(&format!(
             "ping -c 2 -W 1 {} >/dev/null 2>&1; true",
@@ -390,7 +352,7 @@ mod gateway {
     fn stalled_gateway_leaves_the_guest_running() {
         let gateway = Gateway::start();
         let vm = Vm::builder().net_gateway(&gateway).boot();
-        dhcp(&vm);
+        vm.dhcp();
         vm.sh(&format!("ping -c 1 -W 2 {}", Gateway::ADDRESS))
             .assert_success();
         gateway.signal(libc::SIGSTOP);
@@ -409,23 +371,16 @@ mod gateway {
 
 #[cfg(target_os = "linux")]
 mod tap {
-    use super::*;
+    use std::net::TcpStream;
+    use std::time::Instant;
 
-    /// Brings the guest's `eth0` up with the guest's address on the tap.
-    fn configure(vm: &Vm, tap: &hvi_e2e::Tap) {
-        vm.sh(&format!(
-            "ip address add {}/{} dev eth0 && ip link set eth0 up",
-            tap.guest(),
-            tap.prefix_len
-        ))
-        .assert_success();
-    }
+    use super::*;
 
     #[test]
     fn guest_and_host_exchange_data() {
         let tap = Suite::get().tap();
         let vm = Vm::builder().net_tap(&tap.name).boot();
-        configure(&vm, tap);
+        tap.configure_guest(&vm);
         vm.sh(&format!("ping -c 3 -W 2 {}", tap.host))
             .assert_success();
         transfers_both_ways(&vm, tap.host, tap.host);
@@ -436,7 +391,7 @@ mod tap {
     fn host_connects_to_a_guest_listener() {
         let tap = Suite::get().tap();
         let vm = Vm::builder().net_tap(&tap.name).boot();
-        configure(&vm, tap);
+        tap.configure_guest(&vm);
         vm.sh("(nc -l -p 5555 > /tmp/in) >/dev/null 2>&1 &")
             .assert_success();
         let bytes = pattern(1 << 20, 8);
@@ -464,7 +419,7 @@ mod tap {
     fn host_sees_the_mac_given() {
         let tap = Suite::get().tap();
         let vm = Vm::builder().net_tap(&tap.name).net_mac(MAC).boot();
-        configure(&vm, tap);
+        tap.configure_guest(&vm);
         vm.sh(&format!("ping -c 1 -W 2 {}", tap.host))
             .assert_success();
         let neighbors = std::process::Command::new("ip")
@@ -488,7 +443,7 @@ mod tap {
             .net_gateway(&gateway)
             .net_tap(&tap.name)
             .boot();
-        configure(&vm, tap);
+        tap.configure_guest(&vm);
         vm.sh(&format!("ping -c 2 -W 2 {}", tap.host))
             .assert_success();
         vm.power_off();

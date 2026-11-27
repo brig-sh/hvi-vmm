@@ -104,9 +104,47 @@ pub struct VmBuilder {
     initramfs: Option<PathBuf>,
     /// Whether hvi's stdout is left unread.
     console_unread: bool,
+    /// Whether hvi writes a ledger.
+    ledger: bool,
+    /// The host CPU hvi's threads are held to, when they are held to one.
+    host_cpu: Option<usize>,
 }
 
 impl VmBuilder {
+    /// Runs hvi without `--events`, so it writes no ledger.
+    pub fn no_ledger(mut self) -> Self {
+        self.ledger = false;
+        self
+    }
+
+    /// Holds every thread of hvi to the host CPU `cpu`, as a container limited
+    /// to one CPU does.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cpu` is past what a CPU set holds.
+    #[cfg(target_os = "linux")]
+    pub fn host_cpu(mut self, cpu: usize) -> Self {
+        assert!(
+            cpu < libc::CPU_SETSIZE as usize,
+            "host CPU {cpu} should be below {}",
+            libc::CPU_SETSIZE
+        );
+        self.host_cpu = Some(cpu);
+        self
+    }
+
+    /// Holds every thread of hvi to the host CPU `cpu`, as a container limited
+    /// to one CPU does.
+    ///
+    /// # Panics
+    ///
+    /// Panics always, since macOS cannot hold a thread to a CPU.
+    #[cfg(target_os = "macos")]
+    pub fn host_cpu(self, _cpu: usize) -> Self {
+        panic!("cannot hold hvi to a host CPU on macOS");
+    }
+
     /// Leaves hvi's stdout, which carries the console, unread.
     pub fn console_unread(mut self) -> Self {
         self.console_unread = true;
@@ -241,8 +279,6 @@ impl VmBuilder {
             .arg(self.cpus.to_string())
             .arg("--cmdline")
             .arg(&cmdline)
-            .arg("--events")
-            .arg(dir.join("ledger.ndjson"))
             .arg("--agent-sock")
             .arg(sockets.path().join(AGENT_SOCKET))
             .args(
@@ -252,6 +288,12 @@ impl VmBuilder {
                     .flat_map(|irqchip| ["--irqchip", irqchip]),
             )
             .args(&self.args)
+            .args(
+                self.ledger
+                    .then(|| [OsString::from("--events"), dir.join("ledger.ndjson").into()])
+                    .into_iter()
+                    .flatten(),
+            )
             .envs(self.envs.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -273,6 +315,9 @@ impl VmBuilder {
                 }
                 Ok(())
             });
+        }
+        if let Some(cpu) = self.host_cpu {
+            set_affinity(&mut command, cpu);
         }
         let line = format!("{command:?}\n");
         let command_file = dir.join("command.txt");
@@ -301,6 +346,7 @@ impl VmBuilder {
             dir,
             sockets,
             confined: self.confined,
+            ledger: self.ledger,
         }
     }
 
@@ -317,9 +363,34 @@ impl VmBuilder {
     }
 }
 
+/// Holds the process `command` starts, and every thread it starts, to the host
+/// CPU `cpu`.
+///
+/// The affinity is set before the exec, so each thread hvi starts inherits it.
+#[cfg(target_os = "linux")]
+fn set_affinity(command: &mut Command, cpu: usize) {
+    // SAFETY: the closure runs in the child between fork and exec. It fills a
+    // set on its own stack, and sched_setaffinity(2) is a plain system call.
+    unsafe {
+        command.pre_exec(move || {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut set);
+            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Does nothing, since [`VmBuilder::host_cpu`] refuses a CPU on macOS.
+#[cfg(target_os = "macos")]
+fn set_affinity(_command: &mut Command, _cpu: usize) {}
+
 /// A running guest.
 ///
-/// A `Vm` must be ended with [`Vm::power_off`], [`Vm::reset`], [`Vm::wait`] or
+/// A `Vm` must be ended with [`Vm::power_off`],
+/// [`Vm::power_off_allowing_drops`], [`Vm::reset`], [`Vm::wait`] or
 /// [`Vm::kill`]. Dropping one that is still running kills hvi, and panics
 /// unless the thread is already panicking, since nothing checked how that run
 /// ended.
@@ -342,6 +413,8 @@ pub struct Vm {
     sockets: SocketDir,
     /// Whether hvi runs confined.
     confined: bool,
+    /// Whether hvi writes a ledger.
+    ledger: bool,
 }
 
 impl Vm {
@@ -358,6 +431,8 @@ impl Vm {
             kernel: None,
             initramfs: None,
             console_unread: false,
+            ledger: true,
+            host_cpu: None,
         }
     }
 
@@ -367,7 +442,11 @@ impl Vm {
     }
 
     /// Returns hvi's process id.
-    fn pid(&self) -> u32 {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the run has ended.
+    pub fn pid(&self) -> u32 {
         self.child
             .as_ref()
             .expect("the run should not have ended")
@@ -383,6 +462,23 @@ impl Vm {
         let timeout = Suite::get().timeout(CONNECT_TIMEOUT);
         Agent::connect(&self.agent_socket(), timeout)
             .unwrap_or_else(|e| panic!("connecting to the agent: {e}"))
+    }
+
+    /// Returns the address and default route DHCP gives `eth0`, as `ip` prints
+    /// them.
+    ///
+    /// It brings `eth0` up first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the guest gets no lease.
+    pub fn dhcp(&self) -> String {
+        self.sh(
+            "ip link set eth0 up && udhcpc -i eth0 -n -q -t 5 -T 1 >/dev/null 2>&1 && \
+             ip -4 -o address show dev eth0 && ip route show default",
+        )
+        .assert_success()
+        .stdout
     }
 
     /// Runs `script` with the guest's `sh -c` and returns how it ended.
@@ -510,6 +606,20 @@ impl Vm {
         ended
     }
 
+    /// Powers the guest off through its agent and returns the ended run,
+    /// checked by [`RunOutput::assert_stopped_allowing_drops`] for
+    /// [`Stop::SystemOff`].
+    ///
+    /// # Panics
+    ///
+    /// Panics with the run's files if the run did not end as a power-off.
+    #[track_caller]
+    pub fn power_off_allowing_drops(self) -> RunOutput {
+        let ended = self.stop_with(&Request::PowerOff);
+        ended.assert_stopped_allowing_drops(Stop::SystemOff);
+        ended
+    }
+
     /// Resets the guest through its agent and returns the ended run, checked by
     /// [`RunOutput::assert_stopped`] for [`Stop::SystemReset`].
     ///
@@ -599,6 +709,7 @@ impl Vm {
             ledger: Ledger::read(&self.dir.join("ledger.ndjson")),
             dir: self.dir.clone(),
             confined: self.confined,
+            ledgered: self.ledger,
         }
     }
 }
@@ -611,8 +722,8 @@ impl Drop for Vm {
         let ended = self.kill_now();
         if !std::thread::panicking() {
             panic!(
-                "a Vm was dropped while hvi was running; end it with power_off, reset, \
-                 wait or kill\n{}",
+                "a Vm was dropped while hvi was running; end it with power_off, \
+                 power_off_allowing_drops, reset, wait or kill\n{}",
                 ended.context()
             );
         }
@@ -634,6 +745,8 @@ pub struct RunOutput {
     dir: PathBuf,
     /// Whether hvi ran confined.
     confined: bool,
+    /// Whether hvi wrote a ledger.
+    ledgered: bool,
 }
 
 impl RunOutput {
@@ -643,13 +756,36 @@ impl RunOutput {
     /// its `guest stopped:` line, and a failure prints its error instead. The
     /// ledger's `vmm.start` must report the confinement hvi was started with,
     /// its `vmm.stop` must give the reason and any signal or error that `stop`
-    /// names, and no record may be dropped.
+    /// names, and no record may be dropped. A run without a ledger skips those
+    /// checks.
     ///
     /// # Panics
     ///
     /// Panics with the run's files when any of those does not hold.
     #[track_caller]
     pub fn assert_stopped(&self, stop: Stop) -> &RunOutput {
+        self.assert_stopped_allowing_drops(stop);
+        if !self.ledgered {
+            return self;
+        }
+        let dropped = self.ledger.records_from("vmm.dropped").count();
+        let stopped = self.ledger.stop_record();
+        assert!(
+            dropped == 0 && stopped.is_some_and(|stopped| stopped.get("dropped").is_none()),
+            "the ledger dropped records\n{}",
+            self.context()
+        );
+        self
+    }
+
+    /// Checks as [`assert_stopped`](Self::assert_stopped) does, except that the
+    /// ledger may have dropped records.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the run's files when a check does not hold.
+    #[track_caller]
+    pub fn assert_stopped_allowing_drops(&self, stop: Stop) -> &RunOutput {
         let (exited_as_expected, line, reason) = match stop {
             Stop::SystemOff => (self.status.code() == Some(0), "SystemOff", "system_off"),
             Stop::SystemReset => (self.status.code() == Some(0), "SystemReset", "system_reset"),
@@ -678,6 +814,9 @@ impl RunOutput {
             );
         }
         assert!(!self.stderr.contains("panicked"), "hvi panicked\n{context}");
+        if !self.ledgered {
+            return self;
+        }
         let start = self
             .ledger
             .start_record()
@@ -710,11 +849,6 @@ impl RunOutput {
                 "vmm.stop gives the wrong error\n{context}"
             );
         }
-        let dropped = self.ledger.records_from("vmm.dropped").count();
-        assert!(
-            dropped == 0 && stopped.get("dropped").is_none(),
-            "the ledger dropped records\n{context}"
-        );
         self
     }
 
@@ -726,7 +860,8 @@ impl RunOutput {
     ///
     /// # Panics
     ///
-    /// Panics with the run's files when it did not.
+    /// Panics with the run's files when it did not, or when the run wrote no
+    /// ledger.
     #[track_caller]
     pub fn assert_refused(&self, message: &str) -> &RunOutput {
         let context = self.context();
@@ -741,6 +876,10 @@ impl RunOutput {
             "hvi's stderr does not contain {message:?}\n{context}"
         );
         assert!(!self.stderr.contains("panicked"), "hvi panicked\n{context}");
+        assert!(
+            self.ledgered,
+            "a run without a ledger does not show whether it started\n{context}"
+        );
         assert!(
             self.ledger.start_record().is_none(),
             "the run started before it failed\n{context}"

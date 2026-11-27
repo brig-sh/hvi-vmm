@@ -1,4 +1,4 @@
-# Measuring virtio-fs
+# Measuring performance
 
 The unit tests in `src/devices/virtio/fs/server.rs` drive the FUSE handlers
 directly: no guest, no virtqueue, no VM exits. That is the right shape for
@@ -167,6 +167,15 @@ other check together.
 State the host, the filesystem, the workload, the cache policy, the number of
 samples and the spread. A single sample is not a measurement, and two numbers
 next to each other are not a cause.
+
+## The network
+
+[`tools/netbench`](../tools/netbench/README.md) does for the NIC what fsbench
+does for a share. It boots guests on the stub, a gateway or, on Linux, a tap,
+and prints a ping's round trip, a TCP stream each way, both ways at once and a
+stream of the smallest frames. Each row also gives the interrupts, hvi's CPU
+time and, where the host shows them, the VM exits for each frame. It runs on
+Linux and macOS. Its README covers the rows and how to compare two builds.
 
 ## See also
 

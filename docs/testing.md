@@ -257,4 +257,5 @@ the README covers verifying one.
 
 - [../CONTRIBUTING.md](../CONTRIBUTING.md) for commits, branches and pull
   requests.
-- [benchmarking.md](benchmarking.md) for measuring a virtio-fs change.
+- [benchmarking.md](benchmarking.md) for measuring a virtio-fs or network
+  change.
