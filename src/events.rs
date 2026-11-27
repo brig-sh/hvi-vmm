@@ -354,21 +354,22 @@ impl Ledger {
             .is_some_and(|shared| shared.closed.load(Ordering::Acquire))
     }
 
+    /// Adds `events` and prints the report of the overflows they started or
+    /// ended.
+    #[cfg(test)]
+    pub(crate) fn captured(&self, events: &[CapturedEvent]) {
+        self.add_captured(events).print();
+    }
+
     /// Adds the `block` and `net` records of `events`, with `boundary`
     /// provenance, observed by the host at the device model.
     ///
-    /// It does not wait for the writer. A record that does not fit in the
-    /// buffer is dropped.
-    pub(crate) fn captured(&self, events: &[CapturedEvent]) {
-        self.captured_unreported(events).print();
-    }
-
-    /// Adds `events` as [`captured`](Self::captured) does, and returns the
-    /// report of the overflows they started or ended in place of printing it.
-    ///
-    /// It never blocks on stderr, so a caller can hold a lock of its own across
-    /// it and print the report once that lock is released.
-    pub(crate) fn captured_unreported(&self, events: &[CapturedEvent]) -> OverflowReport {
+    /// It returns the report of the overflows the records started or ended, and
+    /// does not print it. It does not wait for the writer. A record that does
+    /// not fit in the buffer is dropped. It never blocks on stderr, so a caller
+    /// can hold a lock of its own across it and print the report once that lock
+    /// is released.
+    pub(crate) fn add_captured(&self, events: &[CapturedEvent]) -> OverflowReport {
         let Some(shared) = &self.shared else {
             return OverflowReport::default();
         };

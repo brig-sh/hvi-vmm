@@ -258,7 +258,7 @@ impl<A> Shared<A> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let events = std::mem::take(&mut self.lock().events);
-        let report = ledger.captured_unreported(&events);
+        let report = ledger.add_captured(&events);
         drop(recording);
         report.print();
     }
