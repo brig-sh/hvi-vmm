@@ -38,7 +38,7 @@ cargo install --locked virtiofsd@<version>
 
 | Crate | What it holds |
 | --- | --- |
-| `e2e` (`hvi-e2e`) | The suite library, the setup binary, and one test binary per subsystem in `tests/`. |
+| `e2e` (`hvi-e2e`) | The suite library, the setup binary, one test binary per subsystem in `tests/`, and the binary of the [network benchmark](../tools/netbench/README.md). |
 | `e2e/protocol` (`hvi-e2e-protocol`) | The messages the harness and the agent exchange. |
 | `e2e/guest/agent` (`hvi-e2e-agent`) | The program the guest's init starts. It listens on vsock port 1024 behind `--agent-sock`, and runs programs, moves bytes and powers the guest off. |
 

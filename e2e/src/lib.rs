@@ -42,6 +42,6 @@ pub use agent::{Agent, GuestOutput};
 pub use data::{pattern, sha256};
 pub use export::{export_dir, FsExport, PendingSocket, Virtiofsd};
 pub use ledger::Ledger;
-pub use net::{Gateway, Tap};
+pub use net::{accept_guest, Gateway, Tap};
 pub use suite::{vars, Suite};
 pub use vm::{scratch_dir, sparse_file, RunOutput, Stop, Vm, VmBuilder};

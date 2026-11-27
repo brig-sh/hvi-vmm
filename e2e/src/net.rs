@@ -12,15 +12,18 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! The gvisor-tap-vsock gateway and the tap device a guest network reaches.
+//! The gvisor-tap-vsock gateway and the tap device a guest network reaches, and
+//! the helpers that bring the guest's `eth0` up and accept its connections.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use crate::daemon::Daemon;
 use crate::sockets::SocketDir;
 use crate::suite::Suite;
+use crate::vm::Vm;
 
 /// The name of gvproxy's socket in its directory.
 const SOCKET: &str = "gateway.sock";
@@ -105,6 +108,20 @@ impl Tap {
         Ipv4Addr::from(u32::from(self.host) + 1)
     }
 
+    /// Brings the `eth0` of `vm` up with the guest's address on the tap.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the guest cannot set the address.
+    pub fn configure_guest(&self, vm: &Vm) {
+        vm.sh(&format!(
+            "ip address add {}/{} dev eth0 && ip link set eth0 up",
+            self.guest(),
+            self.prefix_len
+        ))
+        .assert_success();
+    }
+
     /// Returns the tap `name` at `address`, an `<ip>/<prefix length>` string,
     /// or `None` if `address` does not parse.
     pub(crate) fn parse(name: String, address: &str) -> Option<Tap> {
@@ -114,5 +131,29 @@ impl Tap {
             host: host.parse().ok()?,
             prefix_len: prefix_len.parse().ok()?,
         })
+    }
+}
+
+/// Accepts one connection on `listener`, waiting thirty seconds, scaled for
+/// this host, for the guest to connect.
+///
+/// # Panics
+///
+/// Panics if accepting fails or the guest does not connect by then.
+pub fn accept_guest(listener: &TcpListener) -> TcpStream {
+    let deadline = Instant::now() + Suite::get().timeout(Duration::from_secs(30));
+    listener.set_nonblocking(true).unwrap();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "the guest did not connect");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("accepting the guest's connection: {e}"),
+        }
     }
 }
