@@ -83,7 +83,7 @@ impl WorkerWake {
     }
 
     /// Takes the signals that arrived, so they wake the worker once.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         // The read clears the count.
         let _ = self.0.read();
     }
@@ -134,7 +134,7 @@ impl WorkerWake {
     ///
     /// One read takes at most 512 of them. With more pending, the next wait
     /// returns at once and clears again.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         let mut signals = [0u8; 512];
         let _ = (&self.read).read(&mut signals);
     }

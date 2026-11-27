@@ -135,6 +135,53 @@ fn probes() -> Vec<Probe> {
             },
         },
         Probe {
+            what: "open a file (net)",
+            thread: Thread::Net,
+            expected: OPEN_OUTCOME,
+            run: open_each_way,
+        },
+        Probe {
+            what: "create a socket (net)",
+            thread: Thread::Net,
+            expected: Outcome::Trapped,
+            // The gateway's socket is connected before the filters go in, and
+            // the NIC's worker opens no other.
+            // SAFETY: socket(2) with constant arguments.
+            run: || {
+                unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            },
+        },
+        Probe {
+            what: "spawn a thread (net)",
+            thread: Thread::Net,
+            expected: Outcome::Trapped,
+            // The NIC's worker is queued before the filters go in and starts no
+            // thread of its own.
+            run: || {
+                let _ = std::thread::spawn(|| 0u8).join();
+            },
+        },
+        Probe {
+            what: "make an ioctl outside its requests (net)",
+            thread: Thread::Net,
+            expected: Outcome::Trapped,
+            // SAFETY: an ioctl on a descriptor that is not open, which the
+            // kernel refuses with EBADF once the filter has passed it.
+            run: || {
+                unsafe { libc::ioctl(-1, libc::FIONREAD, std::ptr::null_mut::<libc::c_int>()) };
+            },
+        },
+        Probe {
+            what: "write at an offset (net)",
+            thread: Thread::Net,
+            expected: Outcome::Trapped,
+            // The ledger's writer writes the file at an offset, and the NIC's
+            // worker, which parses the guest's frames, cannot.
+            run: || {
+                let _ = std::os::unix::fs::FileExt::write_at(&*inherited(1), &[], 0);
+            },
+        },
+        Probe {
             what: "unlink a file (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
@@ -341,6 +388,77 @@ fn probes() -> Vec<Probe> {
             },
         },
         Probe {
+            what: "write to an inherited descriptor (net)",
+            thread: Thread::Net,
+            expected: Outcome::Allowed,
+            // The NIC's worker writes a frame to the tap, and raises the NIC's
+            // interrupt with a write to an irqfd on arm64, and on x86-64 with
+            // the split irqchip.
+            run: || {
+                let msg = b"";
+                // SAFETY: writing zero bytes to fd 1, which we inherited.
+                unsafe { libc::write(1, msg.as_ptr().cast(), 0) };
+            },
+        },
+        Probe {
+            what: "receive from an inherited descriptor (net)",
+            thread: Thread::Net,
+            expected: Outcome::Allowed,
+            // The NIC's worker reads the gateway's socket with a receive.
+            run: || {
+                // SAFETY: a zero-length receive on fd 0, which we inherited,
+                // that leaves what a socket there holds: without `MSG_PEEK` a
+                // datagram socket would lose its next datagram. The filter has
+                // passed the call before the kernel looks at the arguments. It
+                // does not wait.
+                unsafe {
+                    libc::recv(
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                };
+            },
+        },
+        Probe {
+            what: "poll an inherited descriptor (net)",
+            thread: Thread::Net,
+            expected: Outcome::Allowed,
+            // The worker waits in `poll` on its queues' wakes and its backend
+            // beside the stop token.
+            run: || {
+                let mut fds = [libc::pollfd {
+                    fd: 1,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                }];
+                // SAFETY: one pollfd for fd 1, which we inherited, and a zero
+                // timeout, so the call returns at once.
+                unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) };
+            },
+        },
+        Probe {
+            what: "restore the terminal (net)",
+            thread: Thread::Net,
+            expected: Outcome::Allowed,
+            run: restore_terminal,
+        },
+        #[cfg(target_arch = "x86_64")]
+        Probe {
+            what: "raise an interrupt line (net)",
+            thread: Thread::Net,
+            expected: Outcome::Allowed,
+            // With the in-kernel irqchip, the worker raises the NIC's IOAPIC
+            // pin with KVM_IRQ_LINE.
+            run: || {
+                let level = kvm_bindings::kvm_irq_level::default();
+                // SAFETY: KVM_IRQ_LINE on a descriptor that is not open, which
+                // the kernel refuses with EBADF once the filter has passed it.
+                unsafe { libc::ioctl(-1, KVM_IRQ_LINE, &level) };
+            },
+        },
+        Probe {
             what: "write to an inherited descriptor (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Allowed,
@@ -424,12 +542,21 @@ fn probes() -> Vec<Probe> {
             what: "receive without blocking on an inherited descriptor (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Allowed,
-            // The gateway relay drains its socket with `recv(MSG_DONTWAIT)`.
+            // The agent bridge reads a connection with a receive, and the
+            // stop-signal thread reads its wake with one.
             run: || {
                 // SAFETY: a zero-length receive on fd 1, which we inherited,
-                // so a stream socket loses nothing. The filter has passed the
-                // call before the kernel looks at the length.
-                unsafe { libc::recv(1, std::ptr::null_mut(), 0, libc::MSG_DONTWAIT) };
+                // that leaves what a socket there holds: without `MSG_PEEK` a
+                // datagram socket would lose its next datagram. The filter has
+                // passed the call before the kernel looks at the arguments.
+                unsafe {
+                    libc::recv(
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                };
             },
         },
         Probe {
@@ -720,10 +847,11 @@ pub fn selftest() -> io::Result<usize> {
         )));
     }
     println!(
-        "hvi seccomp selftest: vmm allows {vmm} syscalls, vcpu allows {vcpu}, block allows {block}",
+        "hvi seccomp selftest: vmm allows {vmm} syscalls, vcpu allows {vcpu}, block allows {block}, net allows {net}",
         vmm = allowed_count(Thread::Vmm),
         vcpu = allowed_count(Thread::Vcpu),
         block = allowed_count(Thread::Block),
+        net = allowed_count(Thread::Net),
     );
     println!("hvi seccomp selftest: each probe runs in a child that installs the real filter\n");
 

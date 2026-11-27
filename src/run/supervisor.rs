@@ -197,10 +197,10 @@ impl CurrentRun {
             return false;
         };
         drop(current);
-        // Every `net` record comes from a vCPU thread, so once the vCPUs have
-        // exited, the closed ledger drops none of them. A disk's worker writes
-        // its `block` records itself, and the closed ledger drops one it adds
-        // after the stop record.
+        // Every record a vCPU thread adds is in the ledger once the vCPUs have
+        // exited, so the closed ledger drops none of them. A disk's worker and
+        // the NIC's worker write their `block` and `net` records themselves,
+        // and the closed ledger drops one either adds after the stop record.
         vcpus.stop_without_blocking(error);
         vcpus.wait_for_exits_until(start + STOP_TIMEOUT / 2);
         let stop = StopRecord {
@@ -805,9 +805,10 @@ mod tests {
     }
 
     // The vCPUs exit before the ledger closes, so the closed ledger drops no
-    // `net` record a vCPU adds. The host-path ban in clippy.toml is aimed at
-    // the virtio-fs device, where every component of a path comes from the
-    // guest. This test reads the ledger file it made.
+    // record a vCPU adds. Each body adds a record every millisecond, and any
+    // kind of record would do. The host-path ban in clippy.toml is aimed at the
+    // virtio-fs device, where every component of a path comes from the guest.
+    // This test reads the ledger file it made.
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn failure_record_follows_the_exit_of_the_vcpus() {

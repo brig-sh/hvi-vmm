@@ -65,13 +65,14 @@ three exceptions. A thread still running at its deadline is left running and
 `boot` returns an error naming the first such thread, a vCPU thread before a
 helper thread. The thread that receives the stop signals runs for the life of
 the process (see [Stopping a run from the host](#stopping-a-run-from-the-host)).
-The ledger's writer thread is not joined. `boot` waits up to one second for the
-vCPU threads, then up to one second for the helper threads, and then up to one
-second for the writer to write the `vmm.stop` record, so it returns at most
-three seconds after the stop, with no error for a writer still in a write. The
-writer finishes the ledger if the process keeps running. A write that blocks, as
-on a hung network file system, holds the file and its lock until it returns, so
-a later run needs another ledger path (see [When a record reaches the
+The ledger's writer thread is not joined. `boot` waits up to 100 ms for the
+NIC's worker to send the guest's last frames, then up to one second for the vCPU
+threads, then up to one second for the helper threads, and then up to one second
+for the writer to write the `vmm.stop` record, so it returns at most 3.1 seconds
+after the stop, with no error for a writer still in a write. The writer finishes
+the ledger if the process keeps running. A write that blocks, as on a hung
+network file system, holds the file and its lock until it returns, so a later
+run needs another ledger path (see [When a record reaches the
 file](observability.md#when-a-record-reaches-the-file)). The waits `boot` cannot
 interrupt are a plugin blocking in `on_request`, in `on_safepoint` or on a
 thread it started with `VmHandle::spawn`, and a virtio-fs worker waiting on a
@@ -84,15 +85,14 @@ through the vCPU kicker on macOS and through the interrupt line of each block,
 net or vsock device on Linux. The ledger's writer closes the ledger file once it
 has written the `vmm.stop` record, whether or not a plugin keeps the handle. The
 vCPUs have exited or been left running, so a kick reaches only a vCPU left
-running. The tap under `--net-tap` keeps its carrier up. The disks stay open.
-The gateway connection under `--net-gateway` stays on the handle, but the relay
-shut it down as it ended, so it carries nothing. A thread the plugin started
-with `VmHandle::spawn` is joined with the I/O threads. One it started any other
-way is not joined, and holds the handle for as long as it runs. On macOS a
-second `boot` fails while such a handle exists, because Hypervisor.framework
-allows one VM per process. On either host the handle also holds the disks' image
-locks, so a second `boot` on the same writable image fails with "the image is
-open elsewhere" while it lives.
+running. The disks stay open. The NIC's worker closes the tap under `--net-tap`,
+or the gateway connection under `--net-gateway`, as it ends. A thread the plugin
+started with `VmHandle::spawn` is joined with the I/O threads. One it started
+any other way is not joined, and holds the handle for as long as it runs. On
+macOS a second `boot` fails while such a handle exists, because
+Hypervisor.framework allows one VM per process. On either host the handle also
+holds the disks' image locks, so a second `boot` on the same writable image
+fails with "the image is open elsewhere" while it lives.
 
 ## A minimal caller
 

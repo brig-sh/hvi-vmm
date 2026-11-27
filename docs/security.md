@@ -27,7 +27,7 @@ Everything a hostile guest can touch, it touches through hvi:
 | Surface | Exposure |
 | --- | --- |
 | virtio device registers | Parsed on the vCPU thread, from guest-controlled memory. |
-| Descriptor chains and buffers | Guest-controlled indices and lengths, bounds-checked against guest RAM. A disk's chains are parsed on its worker thread. |
+| Descriptor chains and buffers | Guest-controlled indices and lengths, bounds-checked against guest RAM. A disk's chains are parsed on its worker thread, and the NIC's on the NIC's worker thread. |
 | IOAPIC registers (x86-64, split irqchip) | Parsed on the vCPU thread. A redirection entry whose MSI changes becomes a `KVM_SET_GSI_ROUTING` call. |
 | virtio-blk backing file | Whatever `--disk` names. |
 | virtio-fs shares | The exported tree, read-only or read-write. |
@@ -96,6 +96,7 @@ installed by each thread for itself:
 | --- | --- |
 | `vcpu` | the vCPU threads, where guest descriptors are parsed |
 | `block` | each disk's worker thread, which parses the disk's descriptors and runs its requests |
+| `net` | the NIC's worker thread, which parses the guest's frames and moves them to and from the tap, the gateway or the built-in stack |
 | `vmm` | the thread that calls `boot`, the other host-side I/O threads, the threads a plugin starts with `VmHandle::spawn`, the stop-signal thread and the ledger writer |
 
 The stop-signal thread starts in the first run after a call to
@@ -115,17 +116,18 @@ starts.
 requests run on the disk's worker, so `vcpu` allows no read or write at an
 offset, no seek and no file sync. `block` is a subset of `vmm` too, apart from
 `preadv` and `pwritev`, with which a worker reads and writes a request's data
-straight between the backing file and guest RAM. Tests check these rules. Every
-filter uses a default action of `trap`, so an off-list syscall raises `SIGSYS`
-and kills the process.
+straight between the backing file and guest RAM. `net` allows nothing `vmm` does
+not, and no write to a file at an offset, no connection and no thread. Tests
+check these rules. Every filter uses a default action of `trap`, so an off-list
+syscall raises `SIGSYS` and kills the process.
 
-`block` allows `ioctl` only for the requests a worker makes: `KVM_IRQ_LINE` on
-x86-64, which raises the disk's interrupt with the in-kernel irqchip, and
-`TCGETS`, `TCSETS`, `TCGETS2`, `TCSETS2` and `TCFLSH`, which the fatal-signal
-handler and the panic hook make from whichever thread they run on to restore the
-terminal. Which of the first four a restore makes depends on the libc. The rule
-matches the request number, not the descriptor. A syscall with a rule per
-request counts once in the table.
+`block` and `net` allow `ioctl` only for the requests a worker makes:
+`KVM_IRQ_LINE` on x86-64, which raises the device's interrupt with the in-kernel
+irqchip, and `TCGETS`, `TCSETS`, `TCGETS2`, `TCSETS2` and `TCFLSH`, which the
+fatal-signal handler and the panic hook make from whichever thread they run on
+to restore the terminal. Which of the first four a restore makes depends on the
+libc. The rule matches the request number, not the descriptor. A syscall with a
+rule per request counts once in the table.
 
 No list carries an open syscall (`openat`, `openat2`, and on x86-64 `open`). A
 glibc build also installs, on every filtered thread and before the allowlist, a
@@ -138,15 +140,16 @@ whose malloc opens no file, installs the allowlist alone.
 
 In the `vmm` and `vcpu` lists the `ioctl` rule refuses `TIOCSTI` and
 `TIOCLINUX` on any descriptor, and a refused request traps like an off-list
-syscall. `block` allows neither. Each request can push bytes into a
-terminal's input, and the process shares the operator's terminal. The
-kernel's own checks vary by host. Its `TIOCSTI` check depends on
+syscall. `block` and `net` allow neither. Each request can push bytes into a
+terminal's input, and the process shares the operator's terminal. The kernel's
+own checks vary by host. Its `TIOCSTI` check depends on
 `dev.tty.legacy_tiocsti`, and neither check applies to a caller with
 `CAP_SYS_ADMIN`.
 
 Each filter serves both architectures. `poll` is the only syscall that differs:
 x86-64 has both `poll` and `ppoll`, and aarch64 has `ppoll` alone, because
-aarch64 has no `poll` syscall. `block`'s `KVM_IRQ_LINE` rule is on x86-64 only.
+aarch64 has no `poll` syscall. The `KVM_IRQ_LINE` rules of `block` and `net` are
+on x86-64 only.
 
 Failure behaviour differs by install site, and all three fail closed:
 
@@ -179,9 +182,9 @@ hvi sandbox-selftest    # macOS
 hvi seccomp-selftest    # Linux
 ```
 
-The Linux selftest runs its `KVM_IRQ_LINE` probe on x86-64 only. A glibc build
-expects the open probes, one per filter, to fail with `EPERM`, and a musl build
-expects every denial to raise `SIGSYS`.
+The Linux selftest runs its `KVM_IRQ_LINE` probes, one for `block` and one for
+`net`, on x86-64 only. A glibc build expects the open probes, one per filter, to
+fail with `EPERM`, and a musl build expects every denial to raise `SIGSYS`.
 
 Both install the profile or the filters that actually ship and check both
 directions: what a confined thread must keep, and what it must lose. Neither
@@ -207,11 +210,11 @@ sandbox is secure.
   a thread starts in `on_attach`, before the Linux filters are armed, and stays
   unfiltered. A thread started with `VmHandle::spawn` installs the `vmm` filter
   as it begins, as the memory-dump plugin's `--dump-after` timer does.
-- **It constrains syscall arguments only for `ioctl`.** The `block` filter
-  limits `ioctl` to the requests its thread makes. The `vmm` and `vcpu`
+- **It constrains syscall arguments only for `ioctl`.** The `block` and `net`
+  filters limit `ioctl` to the requests their threads make. The `vmm` and `vcpu`
   filters refuse `TIOCSTI` and `TIOCLINUX` and allow every other `ioctl`
   request. `sendmsg` is unconstrained under `vmm` and `vcpu`. Every `ioctl`
-  request that is allowed, in all three, reaches every descriptor the process
+  request that is allowed, in any filter, reaches every descriptor the process
   already holds.
 - **It does not remove the risk of an escape.** It reduces what an escape
   reaches first.

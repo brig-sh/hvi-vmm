@@ -257,8 +257,8 @@ impl virtio::Device for VirtioBlk {
     }
 
     #[cfg(target_os = "linux")]
-    fn notify_fds(&self) -> &[EventFd] {
-        std::slice::from_ref(self.shared.wake(0).eventfd())
+    fn notify_fds(&self) -> Vec<&EventFd> {
+        vec![self.shared.wake(0).eventfd()]
     }
 
     // The reset waits for a request in flight, as `Shared::reset` describes.

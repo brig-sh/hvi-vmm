@@ -19,9 +19,10 @@
 //! - [`MemoryDump`] writes guest RAM to a file, with the vCPUs parked so no
 //!   guest code runs during the write. Post-mortem debugging, and the thing you
 //!   want when a guest wedges and the console has stopped answering.
-//! - [`IoTrace`] logs every virtio-blk request and virtio-net frame as it
-//!   crosses the device. The ledger already aggregates flows; this is the
-//!   unaggregated version, for when the aggregate is what you distrust.
+//! - [`IoTrace`] logs every virtio-blk request, and every virtio-net frame the
+//!   guest sends or takes, as it crosses the device. The ledger already
+//!   aggregates flows; this is the unaggregated version, for when the aggregate
+//!   is what you distrust.
 //!
 //! [`Chain`] runs several at once, since a boot takes one plugin.
 //!
@@ -216,12 +217,12 @@ impl Plugin for MemoryDump {
     ///
     /// The vCPUs are stopped for the whole write, which for a large guest on a
     /// slow disk is a visible stall. That is the deliberate choice: a dump
-    /// taken while the vCPUs run is torn, and a torn memory image is worse
-    /// than a slow one, because nothing about it says so. The pause parks the
-    /// vCPUs only. A disk's worker and a shared folder's server still complete
-    /// the requests the guest made before it, and a network reader delivers
-    /// the frames that arrive, so the image can hold part of a read that was
-    /// in flight.
+    /// taken while the vCPUs run is torn, and a torn memory image is worse than
+    /// a slow one, because nothing about it says so. The pause parks the vCPUs
+    /// only. A disk's worker and a shared folder's server still complete the
+    /// requests the guest made before it, and the NIC's worker sends the frames
+    /// the guest made available before it and delivers the frames that arrive,
+    /// so the image can hold part of a read that was in flight.
     fn on_safepoint(&self, cpu: &dyn CpuHandle) {
         if !self.pending.swap(false, Ordering::SeqCst) {
             return;
@@ -248,7 +249,8 @@ impl Plugin for MemoryDump {
     }
 }
 
-/// Logs every virtio-blk request and virtio-net frame as it crosses the device.
+/// Logs every virtio-blk request, and every virtio-net frame the guest sends or
+/// takes, as it crosses the device.
 ///
 /// One line per event, which on a busy guest is a lot of lines -- that is the
 /// point of it. The ledger's `net` records are per-flow and its `block` records

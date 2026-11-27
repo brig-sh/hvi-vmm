@@ -294,23 +294,28 @@ impl<C: irq::Chip> DeviceManager<C> {
 
     /// Attaches the network `cfg` asks for, when it asks for one.
     ///
+    /// It also queues the NIC's worker.
+    ///
     /// # Errors
     ///
     /// Errors when `net::open` does, no slot is left, or the range overlaps one
     /// already on the bus.
     fn attach_net(&mut self, cfg: &BootConfig) -> Result<(), Error> {
-        let Some(network) = net::open(cfg)? else {
+        let Some(device) = net::open(cfg)? else {
             return Ok(());
         };
         let slot = self
             .slots
             .allocate()
             .map_err(|e| format!("virtio-net: {e}"))?;
-        self.attach_virtio(DeviceKind::Net, slot, &network.device)?;
-        if let Some(source) = network.source {
-            source.queue_relay(&network.device, &self.ram, &mut self.devices.host);
-        }
-        self.devices.net = Some(network.device);
+        self.attach_virtio(DeviceKind::Net, slot, &device)?;
+        device
+            .lock()
+            .unwrap()
+            .take_worker(&self.ram, &self.ledger)
+            .expect("a network just opened should hold its backend")
+            .queue_thread(&mut self.devices.host);
+        self.devices.net = Some(device);
         Ok(())
     }
 

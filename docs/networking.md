@@ -40,6 +40,9 @@ It answers four things, and each is narrower than "supports the protocol":
 TCP is seen and recorded, and it is not forwarded. A guest that opens a TCP
 connection gets nothing back.
 
+The stack keeps up to a queue's worth of replies for a guest with no receive
+buffer posted, and drops those past it.
+
 ### DNS
 
 The stack parses the question and records the name. It refuses a question that
@@ -82,6 +85,25 @@ hvi: --net-gateway /run/hvi/gateway.qemu: connecting to the gateway: No such fil
 A socket path is also subject to the platform's `sockaddr_un` length limit,
 and an over-long path fails the same way.
 
+A gateway that stops reading holds up the guest's outgoing traffic and nothing
+else. hvi holds the one frame the socket has no room for and takes no more from
+the guest until the socket has room, so the guest's own stack holds the traffic
+meanwhile. No frame is lost while the device runs. Frames from the gateway still
+reach the guest, and the guest keeps running.
+
+While the guest has no receive buffer posted, hvi does not read the gateway or
+the tap, so their frames wait there. See
+[architecture.md](architecture.md#the-nics-worker).
+
+A gateway that closes the connection is reported once on stderr:
+
+```text
+[hvi] virtio-net: the gateway at /run/hvi/gateway.qemu closed; frames are dropped
+```
+
+From then on hvi takes the guest's frames, records them and drops them. It does
+not connect again.
+
 CAUTION: The gateway enforces whatever egress policy it enforces. hvi does not
 filter egress in this mode. Do not describe traffic through an external
 gateway as filtered by hvi.
@@ -107,6 +129,12 @@ host that forwards the guest's header.
 
 An interface name must be 1 to 15 bytes. A tap that cannot be opened fails the
 boot and names the interface.
+
+A tap write that returns `EAGAIN` is treated as a gateway that stops reading:
+hvi holds the frame until the write goes through. A tap's own queue does not
+fill, since the kernel takes each frame or drops it. A frame the tap refuses for
+another reason, such as a detached tap or an interface that is down, is dropped,
+with one line on stderr the first time.
 
 On macOS the flag is refused after the backend starts:
 

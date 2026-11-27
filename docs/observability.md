@@ -114,17 +114,23 @@ a disk's worker, but the worker starts no request once the ledger is closed. So
 at most a queue's worth of requests per disk, the ones in progress at
 `vmm.stop`, reach the disk with no record.
 
+The NIC's worker adds the `net` records of a turn together, at the end of the
+turn. A panic does not stop it either, and it takes no frame once the ledger is
+closed. So at most a queue's worth of frames, those of the turn in progress at
+`vmm.stop`, are sent with no record.
+
 A run loses nothing when the guest stops it, a vCPU fails, or a stop is
 requested, by `SIGTERM` for example. The exceptions are a write at the stop that
-stalls for one second or more, and a vCPU or a disk's worker left running at the
-stop, whose later records are discarded. A worker left running loses the record
-of the request it has in progress. The stop writes the records of the requests
-completed before it. A VMM ended by `SIGKILL`, a crash or a syscall the seccomp
-filter refuses loses the records not written yet. Under hvi's own binary, a
-panic loses the records not written within one second of it. A panic before
-`vmm.start` loses every record not written yet. A repeated stop signal that
-arrives one second or more after the first ends the process at once and loses
-the records not written yet. One that arrives sooner has no effect.
+stalls for one second or more, and a vCPU, a disk's worker or the NIC's worker
+left running at the stop, whose later records are discarded. A worker left
+running loses the record of the request or the frame it has in progress. The
+stop writes the records of the requests and the frames completed before it. A
+VMM ended by `SIGKILL`, a crash or a syscall the seccomp filter refuses loses
+the records not written yet. Under hvi's own binary, a panic loses the records
+not written within one second of it. A panic before `vmm.start` loses every
+record not written yet. A repeated stop signal that arrives one second or more
+after the first ends the process at once and loses the records not written yet.
+One that arrives sooner has no effect.
 
 Once a stalled write lets the buffer fill to 4 MiB, the ledger drops later
 `block` and `net` records. A `vmm.dropped` record after each run of drops says
@@ -154,9 +160,9 @@ net tx len=42
 net rx len=42
 ```
 
-This is the raw counterpart to the ledger. It carries every layer-2 frame in
-both directions, unparsed, where the ledger's `net` records cover only IPv4
-TCP, UDP and ICMP leaving the guest.
+This is the raw counterpart to the ledger. It carries every layer-2 frame the
+guest sends and every one the guest takes, unparsed, where the ledger's `net`
+records cover only IPv4 TCP, UDP and ICMP leaving the guest.
 
 The trace buffers on the device path and flushes at a vCPU safe point, so a VMM
 that is killed, or that panics, loses only what had not reached the last safe
@@ -181,8 +187,9 @@ The vCPUs are stopped for the whole write. That is deliberate. A dump taken
 while the vCPUs run is torn, and a torn image is worse than a slow one because
 nothing about it says so. The pause parks the vCPUs only: a disk's worker and a
 shared folder's server still complete the requests the guest made before it, and
-a network reader delivers the frames that arrive. So the image can hold part of
-a read that was in flight, and a used ring the guest has not seen yet.
+the NIC's worker sends the frames the guest made available before it and
+delivers the frames that arrive. So the image can hold part of a read that was
+in flight, and a used ring the guest has not seen yet.
 
 ### The dump needs somewhere it is allowed to write
 

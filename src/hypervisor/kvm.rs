@@ -190,9 +190,9 @@ impl VcpuThread {
     /// Ends the thread's current or next `KVM_RUN`, unless the caller is the
     /// thread itself.
     fn kick(&mut self) {
-        // A kick from the thread itself, from a plugin's `on_safepoint` or a
-        // sink on the exit path, would end its next run before the guest ran
-        // and call the hook again at once.
+        // A kick from the thread itself, from a plugin's `on_safepoint`, would
+        // end its next run before the guest ran and call the hook again at
+        // once.
         // SAFETY: pthread_self is always valid on the current thread.
         if self.tid == unsafe { libc::pthread_self() } as u64 {
             return;

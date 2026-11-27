@@ -16,7 +16,7 @@
 //!
 //! [`IoThreads`] starts the console reader, the threads a plugin asked for in
 //! `on_attach`, and the threads that serve the guest from the host, such as the
-//! agent bridge and the network relay, which each device queues in a
+//! agent bridge and a device's worker, which each device queues in a
 //! [`HostWork`]. Each thread polls a stop token beside its own descriptor. Once
 //! the vCPUs have exited or been left running, [`IoThreads::stop`] requests the
 //! stop and joins every thread, as `teardown` describes.
@@ -51,8 +51,8 @@ pub(crate) struct HostWork {
     /// The actions the I/O threads' stop runs, for a thread that waits on
     /// something a stop token cannot reach.
     io_stops: Vec<Box<dyn FnOnce() + Send>>,
-    /// The hooks the vCPUs' stop runs, for a vCPU that waits outside the
-    /// hypervisor or a thread that may be left running.
+    /// The hooks the vCPUs' stop runs, in the order they were queued, as
+    /// [`Vcpus::on_stop`] describes.
     vcpu_stops: Vec<Box<dyn Fn() + Send + Sync>>,
 }
 

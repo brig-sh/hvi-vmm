@@ -359,6 +359,25 @@ impl DescriptorChain<'_> {
         }
         self.is_complete().then_some(buf)
     }
+
+    /// Reads the bytes of the chain's device-readable descriptors into `buf`,
+    /// in order, returning how many it read, or `None` when the chain is
+    /// incomplete, a read fails or the bytes do not fit in `buf`.
+    ///
+    /// Each length comes from the guest, so it is checked against the room left
+    /// in `buf` before its descriptor is read.
+    pub(crate) fn read_into(mut self, ram: &GuestRam, buf: &mut [u8]) -> Option<usize> {
+        let mut len = 0usize;
+        for descriptor in self.by_ref() {
+            if descriptor.is_write_only() {
+                continue;
+            }
+            let end = len.checked_add(descriptor.len() as usize)?;
+            ram.read(descriptor.addr().0, buf.get_mut(len..end)?).ok()?;
+            len = end;
+        }
+        self.is_complete().then_some(len)
+    }
 }
 
 impl Iterator for DescriptorChain<'_> {
@@ -719,6 +738,56 @@ mod tests {
         let chain = queue.pop(&mem).unwrap();
 
         assert_eq!(chain.read_to_vec(&mem, 5), Some(b"abcde".to_vec()));
+    }
+
+    #[test]
+    fn read_into_joins_the_readable_descriptors_in_order() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        mem.write(BASE + 0x3000, b"abc").unwrap();
+        mem.write(BASE + 0x3100, b"de").unwrap();
+        write_descriptor(&mem, DESC, 0, BASE + 0x3000, 3, VIRTQ_DESC_F_NEXT, 1);
+        write_descriptor(
+            &mem,
+            DESC,
+            1,
+            BASE + 0x3200,
+            8,
+            VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+            2,
+        );
+        write_descriptor(&mem, DESC, 2, BASE + 0x3100, 2, 0, 0);
+        make_available(&mem, 8, 0);
+        let mut buf = [0u8; 5];
+
+        let chain = queue.pop(&mem).unwrap();
+
+        assert_eq!(chain.read_into(&mem, &mut buf), Some(5));
+        assert_eq!(&buf, b"abcde");
+    }
+
+    #[test]
+    fn read_into_past_the_buffer_is_refused() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        write_descriptor(&mem, DESC, 0, BASE + 0x3000, 6, 0, 0);
+        make_available(&mem, 8, 0);
+
+        let chain = queue.pop(&mem).unwrap();
+
+        assert_eq!(chain.read_into(&mem, &mut [0u8; 5]), None);
+    }
+
+    #[test]
+    fn read_into_of_an_incomplete_chain_is_refused() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        write_descriptor(&mem, DESC, 0, BASE + 0x3000, 1, VIRTQ_DESC_F_NEXT, 0);
+        make_available(&mem, 8, 0);
+
+        let chain = queue.pop(&mem).unwrap();
+
+        assert_eq!(chain.read_into(&mem, &mut [0u8; 64]), None);
     }
 
     #[test]

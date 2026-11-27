@@ -14,26 +14,26 @@
 
 //! The virtio-net device, and the network the `--net` options open for it.
 
+#[cfg(target_os = "linux")]
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
-use super::flow;
-use super::relay::GatewayRelay;
 #[cfg(target_os = "linux")]
-use super::relay::TapRelay;
+use vmm_sys_util::eventfd::EventFd;
+
+use super::backend::Backend;
 use super::stub::{self, stub_stack_line, GUEST_MAC};
+use super::worker::{Active, Shared, Worker};
 use crate::config::BootConfig;
 use crate::devices::virtio::mmio::Interrupt;
-use crate::devices::virtio::{
-    self, read_config_bytes, tap, DescriptorChain, DeviceState, Queue, SinkSlot, QUEUE_MAX_SIZE,
-};
-use crate::events::CapturedEvent;
-use crate::io_threads::HostWork;
+#[cfg(target_os = "linux")]
+use crate::devices::virtio::tap;
+use crate::devices::virtio::{self, read_config_bytes, Queue, QUEUE_MAX_SIZE};
+use crate::events::Ledger;
 use crate::memory::GuestRam;
 use crate::plugin::IoSink;
-use crate::sandbox::Thread;
 use crate::LOG_PREFIX;
 
 /// `VIRTIO_NET_F_MAC`: the configuration space carries the guest's MAC.
@@ -41,27 +41,22 @@ const F_MAC: u64 = 1 << virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
 
 /// virtio-net header length with `VIRTIO_F_VERSION_1`.
 ///
-/// Taken from the header layout rather than written down: this is the number
-/// of bytes the device prepends to every frame, so a guest and a host that
+/// Taken from the header layout rather than written down: this is the number of
+/// bytes the device prepends to every frame, so a guest and a host that
 /// disagree about it misalign every packet.
 pub const NET_HDR_LEN: usize =
     std::mem::size_of::<virtio_bindings::virtio_net::virtio_net_hdr_v1>();
 
-/// The largest frame the readers accept.
+/// The largest frame the device carries in either direction.
 ///
-/// It is also the size of the tap and gateway read buffers, and the frame part
-/// of [`MAX_TX_FRAME`].
+/// Descriptor lengths are guest-controlled, so a longer transmit chain is
+/// dropped. No MTU the device serves comes near it.
 pub(super) const MAX_FRAME_LEN: usize = 65_536;
 
-/// Ceiling on the frame a transmit chain may assemble.
-///
-/// Descriptor lengths are guest-controlled, so without a ceiling the guest
-/// decides how much the host allocates and zeroes for one frame. No MTU this
-/// device serves comes near [`MAX_FRAME_LEN`], so a longer chain is rejected.
-const MAX_TX_FRAME: usize = NET_HDR_LEN + MAX_FRAME_LEN;
-
-const RX_QUEUE: u16 = 0;
-const TX_QUEUE: u16 = 1;
+/// The index of the receive queue.
+pub(super) const RX_QUEUE: u16 = 0;
+/// The index of the transmit queue.
+pub(super) const TX_QUEUE: u16 = 1;
 
 /// How the guest's network reaches the host, as [`connect`] set it up.
 #[derive(Debug)]
@@ -80,66 +75,10 @@ impl std::fmt::Display for NetOutcome {
         match self {
             #[cfg(target_os = "linux")]
             Self::Tap(ifname) => write!(f, "virtio-net: tap {ifname}"),
-            Self::Gateway(socket) => write!(f, "virtio-net: gvisor-tap gateway relay via {socket}"),
+            Self::Gateway(socket) => write!(f, "virtio-net: gvisor-tap gateway via {socket}"),
             Self::Stub => write!(f, "virtio-net: {}", stub_stack_line()),
         }
     }
-}
-
-/// Where the network's frames come from, when they come from the host.
-pub(crate) enum NetSource {
-    /// A gvisor-tap-vsock gateway, over a stream socket.
-    Gateway(UnixStream),
-    /// A tap device.
-    #[cfg(target_os = "linux")]
-    Tap(File),
-}
-
-impl NetSource {
-    /// Queues in `host` the relay thread that reads the host's frames and
-    /// delivers them to `device`, whose queues are in `ram`.
-    pub(crate) fn queue_relay(
-        self,
-        device: &Arc<Mutex<VirtioNet>>,
-        ram: &Arc<GuestRam>,
-        host: &mut HostWork,
-    ) {
-        let (device, ram) = (Arc::clone(device), Arc::clone(ram));
-        let deliver = move |frame: &[u8]| device.lock().unwrap().deliver(&ram, frame);
-        match self {
-            Self::Gateway(stream) => host.spawn("gateway relay", Thread::Vmm, move |stop| {
-                if let Err(e) = GatewayRelay::new(stream).run(&stop, deliver) {
-                    stderrln!("{LOG_PREFIX} virtio-net: {e}; gateway relay stopped");
-                }
-            }),
-            #[cfg(target_os = "linux")]
-            Self::Tap(file) => host.spawn("tap relay", Thread::Vmm, move |stop| {
-                if let Err(e) = TapRelay::new(file).run(&stop, deliver) {
-                    stderrln!("{LOG_PREFIX} virtio-net: {e}; tap relay stopped");
-                }
-            }),
-        }
-    }
-}
-
-/// The guest's network, as [`open`] returns it.
-pub(crate) struct Network {
-    /// The device.
-    pub(crate) device: Arc<Mutex<VirtioNet>>,
-    /// Where the relay thread reads the host's frames, or `None` for the stub
-    /// stack.
-    pub(crate) source: Option<NetSource>,
-}
-
-/// A network as [`connect`] sets it up, with the device not yet shared.
-struct Connected {
-    /// The device, not yet shared.
-    device: VirtioNet,
-    /// Where the relay thread reads the host's frames, or `None` for the stub
-    /// stack.
-    source: Option<NetSource>,
-    /// How the network reaches the host.
-    outcome: NetOutcome,
 }
 
 /// Opens the network `cfg` asks for, or returns `None` when it asks for none.
@@ -149,25 +88,17 @@ struct Connected {
 ///
 /// # Errors
 ///
-/// Errors when the tap does not open, the gateway cannot be reached or a
-/// connection does not clone, as [`connect`] describes.
-pub(crate) fn open(cfg: &BootConfig) -> Result<Option<Network>, String> {
-    let Some(Connected {
-        mut device,
-        source,
-        outcome,
-    }) = connect(cfg)?
-    else {
+/// Errors when the tap does not open, the gateway cannot be reached or the
+/// device cannot be made, as [`connect`] describes.
+pub(crate) fn open(cfg: &BootConfig) -> Result<Option<Arc<Mutex<VirtioNet>>>, String> {
+    let Some((mut device, outcome)) = connect(cfg)? else {
         return Ok(None);
     };
     eprintln!("{LOG_PREFIX} {outcome}");
     if let Some(mac) = cfg.net_mac {
         device.set_mac(mac);
     }
-    Ok(Some(Network {
-        device: Arc::new(Mutex::new(device)),
-        source,
-    }))
+    Ok(Some(Arc::new(Mutex::new(device))))
 }
 
 /// Sets up the network `cfg` asks for, or returns `None` when it asks for none.
@@ -178,344 +109,148 @@ pub(crate) fn open(cfg: &BootConfig) -> Result<Option<Network>, String> {
 ///
 /// Errors when the tap does not open or the gateway cannot be reached: on the
 /// stub stack the guest would be on the wrong network and nothing outside the
-/// guest could tell. Errors when the tap fd or the gateway connection does not
-/// clone for the relay.
-fn connect(cfg: &BootConfig) -> Result<Option<Connected>, String> {
+/// guest could tell. Errors when the device's wakes cannot be made, or the
+/// gateway's socket refuses non-blocking mode.
+fn connect(cfg: &BootConfig) -> Result<Option<(VirtioNet, NetOutcome)>, String> {
     // The caller created the tap, so this only attaches to it, which brings
     // carrier up.
     #[cfg(target_os = "linux")]
     if let Some(ifname) = &cfg.net_tap {
         let file = tap::open(ifname).map_err(|e| format!("--net-tap {ifname}: {e}"))?;
-        let reader = file
-            .try_clone()
-            .map_err(|e| format!("--net-tap {ifname}: cloning the tap fd: {e}"))?;
-        return Ok(Some(Connected {
-            device: VirtioNet::with_tap(file),
-            source: Some(NetSource::Tap(reader)),
-            outcome: NetOutcome::Tap(ifname.clone()),
-        }));
+        let device = VirtioNet::with_tap(file).map_err(|e| format!("--net-tap {ifname}: {e}"))?;
+        return Ok(Some((device, NetOutcome::Tap(ifname.clone()))));
     }
-    let connected = if let Some(socket) = &cfg.net_gateway {
+    if let Some(socket) = &cfg.net_gateway {
         let stream = UnixStream::connect(socket)
             .map_err(|e| format!("--net-gateway {socket}: connecting to the gateway: {e}"))?;
-        let reader = stream
-            .try_clone()
-            .map_err(|e| format!("--net-gateway {socket}: cloning the socket: {e}"))?;
-        Connected {
-            device: VirtioNet::with_gateway(stream),
-            source: Some(NetSource::Gateway(reader)),
-            outcome: NetOutcome::Gateway(socket.clone()),
-        }
-    } else if cfg.net {
-        Connected {
-            device: VirtioNet::new(),
-            source: None,
-            outcome: NetOutcome::Stub,
-        }
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(connected))
+        let device = VirtioNet::gateway(stream, socket.clone())
+            .map_err(|e| format!("--net-gateway {socket}: {e}"))?;
+        return Ok(Some((device, NetOutcome::Gateway(socket.clone()))));
+    }
+    if cfg.net {
+        let device = VirtioNet::new().map_err(|e| format!("virtio-net: {e}"))?;
+        return Ok(Some((device, NetOutcome::Stub)));
+    }
+    Ok(None)
 }
 
-/// A virtio-net device with a user-space capture backend.
+/// What a device's frames travel over, until its worker takes it.
+enum Link {
+    /// The built-in stack.
+    Stub,
+    /// A gateway's socket, and the name it has in a log line.
+    Gateway(UnixStream, String),
+    /// A tap.
+    #[cfg(target_os = "linux")]
+    Tap(File),
+}
+
+/// A virtio-net device, whose queues and backend a worker thread serves.
 pub struct VirtioNet {
-    /// The RX and TX queues, in that order, each `None` before activation,
-    /// after reset, or when the driver did not make it ready.
-    queues: [Option<Queue>; 2],
-    /// Whether a malformed receive buffer was reported, so only the first is.
-    malformed_rx_reported: bool,
-    /// The activation state, with the interrupt once active.
-    state: DeviceState,
-    /// Captured flows, drained by the hypervisor backend into the event ledger.
-    events: Vec<CapturedEvent>,
-    /// The QEMU stream socket to the gvisor-tap-vsock gateway, when frames go
-    /// there instead of to the built-in stack.
-    gw: Option<UnixStream>,
-    /// Whether a tap write has already failed, so only the first failure is
-    /// reported.
-    tap_write_reported: bool,
-    /// The tap device frames go to instead, the container's real NIC path.
-    tap: Option<File>,
-    /// MAC handed to the guest through config space.
+    /// The MAC handed to the guest through config space.
     mac: [u8; 6],
-    /// The built-in stack, which answers the guest when no backend carries its
-    /// frames.
-    stub: stub::Stack,
-    /// Live feed of every frame to a plugin, when one asked for it.
-    /// Every L2 frame crossing the device goes in raw and unparsed, whichever
-    /// backend carries it, so the reader decodes it with its own stack.
-    sink: SinkSlot,
+    /// What the frames travel over, until the worker takes it.
+    link: Option<Link>,
+    /// The state the device shares with its worker.
+    shared: Arc<Shared>,
+    /// The number of times the driver activated the device.
+    activations: u64,
+    /// The guest RAM the worker serves the queues in, once the worker is taken.
+    ram: Option<Arc<GuestRam>>,
 }
 
 impl VirtioNet {
-    #[must_use]
-    pub fn new() -> Self {
-        VirtioNet {
-            queues: [None, None],
-            malformed_rx_reported: false,
-            state: DeviceState::Inactive,
-            events: Vec::new(),
-            gw: None,
-            tap_write_reported: false,
-            tap: None,
+    /// Returns a device on the built-in stack.
+    ///
+    /// # Errors
+    ///
+    /// Errors if a wake of the device's worker cannot be made.
+    pub fn new() -> io::Result<Self> {
+        Self::with_link(Link::Stub)
+    }
+
+    /// Returns a device whose frames go to the gateway behind `stream`, the
+    /// connection to the gateway's QEMU stream socket.
+    ///
+    /// It puts the socket in non-blocking mode, which a clone of it shares.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the socket refuses non-blocking mode, or a wake of the
+    /// device's worker cannot be made.
+    pub fn with_gateway(stream: UnixStream) -> io::Result<Self> {
+        let socket = stream
+            .peer_addr()
+            .ok()
+            .and_then(|addr| Some(addr.as_pathname()?.display().to_string()))
+            .unwrap_or_else(|| "an unnamed socket".to_string());
+        Self::gateway(stream, socket)
+    }
+
+    /// Returns a device whose frames go to the gateway behind `stream`, which
+    /// log lines call `socket`.
+    fn gateway(stream: UnixStream, socket: String) -> io::Result<Self> {
+        // A send with `MSG_DONTWAIT` still blocks on a full socket on macOS, so
+        // the socket itself is non-blocking.
+        stream.set_nonblocking(true)?;
+        Self::with_link(Link::Gateway(stream, socket))
+    }
+
+    /// Returns a device whose frames go to `tap`, a tap already attached and in
+    /// non-blocking mode.
+    ///
+    /// # Errors
+    ///
+    /// Errors if a wake of the device's worker cannot be made.
+    #[cfg(target_os = "linux")]
+    pub fn with_tap(tap: File) -> io::Result<Self> {
+        Self::with_link(Link::Tap(tap))
+    }
+
+    /// Returns a device whose frames travel over `link`.
+    fn with_link(link: Link) -> io::Result<Self> {
+        Ok(Self {
             mac: GUEST_MAC,
-            stub: stub::Stack::new(GUEST_MAC),
-            sink: SinkSlot::default(),
-        }
+            link: Some(link),
+            shared: Arc::new(Shared::new(2)?),
+            activations: 0,
+            ram: None,
+        })
     }
 
-    /// Feeds every L2 frame to `sink` as well as the ledger.
-    pub fn set_io_sink(&mut self, sink: Arc<dyn IoSink>) {
-        self.sink.set(sink);
-    }
-
-    /// Builds a device in gateway-relay mode. `stream` is the (write side of
-    /// the) connection to the gateway's QEMU stream socket; the caller
-    /// keeps a cloned read side for the RX reader thread.
-    #[must_use]
-    pub fn with_gateway(stream: UnixStream) -> Self {
-        VirtioNet {
-            gw: Some(stream),
-            ..VirtioNet::new()
-        }
-    }
-
-    /// Builds a device backed by an already-attached tap. The caller keeps a
-    /// cloned fd for the RX reader thread.
-    #[must_use]
-    pub fn with_tap(tap: File) -> Self {
-        VirtioNet {
-            tap: Some(tap),
-            ..VirtioNet::new()
-        }
+    /// Feeds each L2 frame the guest sends or takes to `sink`, beside the flow
+    /// records the ledger gets.
+    ///
+    /// Each frame goes in raw and unparsed, whichever backend carries it, so
+    /// the reader decodes it with its own stack.
+    pub fn set_io_sink(&self, sink: Arc<dyn IoSink>) {
+        self.shared.lock().sink = Some(sink);
     }
 
     /// Overrides the MAC presented to the guest.
     ///
-    /// It decides what the guest reads from config space, and on the built-in
-    /// stack it also decides the L2 destination of every synthesized reply, so
-    /// it is not a tap-only concern.
+    /// It decides what the guest reads from config space. On the built-in stack
+    /// it also decides the L2 destination of each IPv4 reply, for a worker
+    /// taken after the call.
     pub fn set_mac(&mut self, mac: [u8; 6]) {
         self.mac = mac;
-        self.stub = stub::Stack::new(mac);
     }
 
-    /// Drains the transmit queue, captures each frame, and injects the replies
-    /// the built-in stack generates into the receive queue after the drain.
-    fn process_tx(&mut self, mem: &GuestRam) {
-        // The drain takes the transmit queue out of `self.queues`, so handling
-        // a frame can borrow `self` mutably.
-        let Some(mut tx) = self.queues[TX_QUEUE as usize].take() else {
-            return;
+    /// Returns the worker that serves the device's queues in `ram` and records
+    /// each flow in `ledger`, or `None` when it was already taken.
+    pub(crate) fn take_worker(
+        &mut self,
+        ram: &Arc<GuestRam>,
+        ledger: &Arc<Ledger>,
+    ) -> Option<Worker> {
+        let backend = match self.link.take()? {
+            Link::Stub => Backend::stub(stub::Stack::new(self.mac)),
+            Link::Gateway(stream, socket) => Backend::gateway(stream, socket),
+            #[cfg(target_os = "linux")]
+            Link::Tap(file) => Backend::tap(file),
         };
-        let mut replies = Vec::new();
-        let served = tx.serve(mem, |chain| {
-            if let Some(frame) = Self::read_tx_frame(mem, chain) {
-                // Publish before the backend branch, so the ring carries egress
-                // whichever one carries the frame -- including the built-in
-                // stack, which `flow::observe` never sees. Raw and unparsed:
-                // the flow record is IPv4-only by design, while a reader with
-                // its own stack should get ARP, IPv6 and
-                // anything else too.
-                // The ledger records the frame before the write, so a frame the
-                // tap's full send buffer refuses still appears in it.
-                self.sink.feed(|sink| sink.on_net(&frame, true));
-                if self.tap.is_some() {
-                    // Out through the container's NIC; capture the flow too, so
-                    // the boundary vantage still sees it (incl. TLS SNI).
-                    self.events.extend(flow::observe(&frame));
-                    self.write_to_tap(&frame);
-                } else if self.gw.is_some() {
-                    // Relay to the gateway; capture the flow (incl. TLS SNI).
-                    self.events.extend(flow::observe(&frame));
-                    self.relay_to_gateway(&frame);
-                } else {
-                    replies.extend(self.stub.handle_frame(&frame, &mut self.events));
-                }
-            }
-            0
-        });
-        self.queues[TX_QUEUE as usize] = Some(tx);
-        // The replies share one receive pass, so one transmit notification
-        // returns at most a queue's worth of malformed buffers. The used-buffer
-        // interrupt below covers the receive buffers too.
-        let mut malformed = 0;
-        for reply in &replies {
-            self.inject_rx(mem, reply, &mut malformed);
-        }
-        if served {
-            self.state.signal_used_buffer();
-        }
-    }
-
-    /// Returns the Ethernet frame after the virtio-net header in a transmit
-    /// chain's readable bytes, or `None` when the chain is incomplete, longer
-    /// than `MAX_TX_FRAME` or holds no frame.
-    fn read_tx_frame(mem: &GuestRam, chain: DescriptorChain<'_>) -> Option<Vec<u8>> {
-        let buf = chain.read_to_vec(mem, MAX_TX_FRAME)?;
-        (buf.len() > NET_HDR_LEN).then(|| buf[NET_HDR_LEN..].to_vec())
-    }
-
-    /// Writes one frame, behind a virtio-net header with `num_buffers` 1, into
-    /// a receive-queue buffer and puts the buffer on the used ring.
-    ///
-    /// A malformed buffer, one whose chain is incomplete, has a segment outside
-    /// guest RAM or has less writable room than the virtio-net header, goes
-    /// back to the guest empty, and the frame goes to the next buffer.
-    /// `malformed` counts the buffers that went back in this receive pass; once
-    /// it reaches the queue size, the frame is dropped instead.
-    ///
-    /// Returns whether it put a buffer on the used ring.
-    fn inject_rx(&mut self, mem: &GuestRam, frame: &[u8], malformed: &mut u16) -> bool {
-        // Ingress, published before the queue check: what the device was handed
-        // for the guest is an observation whether or not the guest had a buffer
-        // posted to take it.
-        self.sink.feed(|sink| sink.on_net(frame, false));
-        let Some(rx) = self.queues[RX_QUEUE as usize].as_mut() else {
-            return false;
-        };
-        let mut packet = None;
-        let mut returned = false;
-        while *malformed < rx.size() {
-            // No RX buffer posted; drop silently (TCP/UDP recover). Logging
-            // here would flood under gateway-relay load.
-            let Some(mut chain) = rx.pop(mem) else {
-                return returned;
-            };
-            let head = chain.head_index();
-            // The header and frame are copied only once a buffer is posted, so
-            // a frame dropped for want of one costs no copy.
-            let out = packet.get_or_insert_with(|| {
-                let mut out = vec![0u8; NET_HDR_LEN];
-                out[10] = 1; // num_buffers = 1
-                out.extend_from_slice(frame);
-                out
-            });
-            // Spread the header and frame over the whole writable chain.
-            // Unikraft posts the header and the frame as two descriptors.
-            let mut written = 0usize;
-            let mut room = 0usize;
-            let mut fault = false;
-            for descriptor in chain.by_ref() {
-                if !descriptor.is_write_only() {
-                    continue;
-                }
-                room += descriptor.len() as usize;
-                if written < out.len() {
-                    let n = (descriptor.len() as usize).min(out.len() - written);
-                    if mem
-                        .write(descriptor.addr().0, &out[written..written + n])
-                        .is_err()
-                    {
-                        fault = true;
-                        break;
-                    }
-                    written += n;
-                }
-            }
-            if fault || !chain.is_complete() || room < NET_HDR_LEN {
-                *malformed += 1;
-                if rx.add_used(mem, head, 0) {
-                    returned = true;
-                    if !self.malformed_rx_reported {
-                        self.malformed_rx_reported = true;
-                        stderrln!(
-                            "{LOG_PREFIX} virtio-net: a receive buffer is malformed or outside guest RAM; \
-                             it goes back to the guest empty, and later ones are not reported"
-                        );
-                    }
-                }
-                continue;
-            }
-            // num_buffers is 1, so a frame that does not fit the posted chain
-            // cannot be split across the next one. Drop it and leave the buffer
-            // posted rather than complete a truncated packet the guest would
-            // have to reject.
-            //
-            // The chain stays at the front of the avail ring, so a buffer too
-            // small for any frame blocks the ones behind it. Linux and Unikraft
-            // post uniform buffers, so neither does that.
-            if written < out.len() {
-                rx.undo_pop();
-                return returned;
-            }
-            return rx.add_used(mem, head, written as u32) || returned;
-        }
-        returned
-    }
-
-    // --- gateway relay mode -------------------------------------------------
-
-    /// Writes one guest Ethernet frame to the gateway, framed with a 4-byte
-    /// big-endian length prefix (gvisor-tap-vsock's QEMU stream protocol).
-    fn relay_to_gateway(&mut self, frame: &[u8]) {
-        if let Some(sock) = self.gw.as_mut() {
-            let len = (frame.len() as u32).to_be_bytes();
-            if sock
-                .write_all(&len)
-                .and_then(|()| sock.write_all(frame))
-                .is_err()
-            {
-                // The gateway is gone, or `GatewayRelay::run` ended and shut
-                // the socket down. The write fails at once and the frame is
-                // dropped.
-            }
-        }
-    }
-
-    /// Writes one guest Ethernet frame to the tap, prefixed with the all-zero
-    /// `virtio_net_hdr_v1` its `IFF_VNET_HDR` framing expects (see
-    /// [`tap::prepend_vnet_hdr`]).
-    fn write_to_tap(&mut self, frame: &[u8]) {
-        if let Some(file) = self.tap.as_mut() {
-            match file.write_all(&tap::prepend_vnet_hdr(frame)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // The tap's send buffer is full. The tap is non-blocking
-                    // (see `tap::open`), so the write fails here instead of
-                    // holding the device lock while the vCPU waits.
-                    if !self.tap_write_reported {
-                        self.tap_write_reported = true;
-                        stderrln!(
-                            "{LOG_PREFIX} virtio-net: the tap's send buffer is full; frames are dropped \
-                             while it stays full"
-                        );
-                    }
-                }
-                Err(e) => {
-                    // The tap is detached (`EBADFD`), its interface is down
-                    // (`EIO`), the kernel could not allocate the frame, or it
-                    // rejected the frame's header. The frame is dropped.
-                    if !self.tap_write_reported {
-                        self.tap_write_reported = true;
-                        stderrln!(
-                            "{LOG_PREFIX} virtio-net: writing to the tap failed ({e}); frames are dropped"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Delivers one inbound Ethernet frame into the RX queue, and returns the
-    /// sink the frame fed, or `None` when no sink is installed.
-    ///
-    /// Public so the gateway or tap relay thread that `IoThreads` starts can
-    /// call it under the device lock. The sink is handed over rather than kept,
-    /// so the device's next notification does not end its batch.
-    #[must_use = "the caller ends the batch of the sink the frame fed"]
-    pub fn deliver(&mut self, mem: &GuestRam, frame: &[u8]) -> Option<Arc<dyn IoSink>> {
-        if self.inject_rx(mem, frame, &mut 0) {
-            self.state.signal_used_buffer();
-        }
-        self.sink.take_fed()
-    }
-}
-
-impl Default for VirtioNet {
-    fn default() -> Self {
-        Self::new()
+        self.ram = Some(Arc::clone(ram));
+        Some(Worker::new(backend, ram, ledger, &self.shared))
     }
 }
 
@@ -537,928 +272,76 @@ impl virtio::Device for VirtioNet {
         read_config_bytes(&self.mac, offset, data);
     }
 
+    // The worker is woken, so it starts to read the backend for the guest.
     fn activate(
         &mut self,
-        _ram: &GuestRam,
+        ram: &GuestRam,
         _driver_features: u64,
         queues: Vec<Option<Queue>>,
         interrupt: Arc<Interrupt>,
     ) -> io::Result<()> {
-        if let Ok(queues) = <[Option<Queue>; 2]>::try_from(queues) {
-            self.queues = queues;
+        let mut queues = <[Option<Queue>; 2]>::try_from(queues).unwrap_or([None, None]);
+        // The worker tracks whether each queue's notifications are off, from
+        // on, whatever flag the driver left in the ring.
+        for queue in queues.iter_mut().flatten() {
+            queue.enable_notification(ram);
         }
-        self.state = DeviceState::Active(interrupt);
+        self.activations += 1;
+        self.shared.activate(Some(Active {
+            queues,
+            interrupt,
+            activation: self.activations,
+            quiet: [false; 2],
+            frame_held: false,
+        }));
+        self.shared.wake(RX_QUEUE).signal();
         Ok(())
     }
 
-    // The receive queue is filled when a frame arrives, so only a notification
-    // of the transmit queue has work.
-    fn notify(&mut self, ram: &GuestRam, queue: u16) {
-        if self.state.is_active() && queue == TX_QUEUE {
-            self.process_tx(ram);
-        }
+    fn notify(&mut self, _ram: &GuestRam, queue: u16) {
+        self.shared.wake(queue).signal();
     }
 
+    #[cfg(target_os = "linux")]
+    fn notify_fds(&self) -> Vec<&EventFd> {
+        [RX_QUEUE, TX_QUEUE]
+            .map(|queue| self.shared.wake(queue).eventfd())
+            .into()
+    }
+
+    // A guest resets its devices as it powers off, right behind its last
+    // frames, so the reset first waits for the worker to take them, with
+    // `Shared::wait_for_last_transmit`. The worker reads and writes guest RAM
+    // only under the lock the reset then takes, so nothing of the reset device
+    // reaches guest RAM or a used ring after the STATUS write returns.
     fn reset(&mut self) {
-        self.queues = [None, None];
-        self.state = DeviceState::Inactive;
+        if let Some(ram) = &self.ram {
+            self.shared.wait_for_last_transmit(ram);
+        }
+        self.shared.reset();
     }
 
-    fn take_events(&mut self) -> Vec<CapturedEvent> {
-        std::mem::take(&mut self.events)
-    }
-
-    fn take_fed_sink(&mut self) -> Option<Arc<dyn IoSink>> {
-        self.sink.take_fed()
+    // The worker serves the queues from its own wakes and from its backend,
+    // which the transport's refusal of a notification does not reach.
+    fn driver_failed(&mut self) {
+        self.shared.reset();
     }
 }
-
 // The tests bind and remove gateway sockets of their own; see clippy.toml.
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use std::net::Ipv4Addr;
-
-    use super::super::gateway::{try_recv, GatewayFrames};
-    use super::super::packet::*;
-    use super::super::relay::*;
-    use super::super::stub::testing::bootp_discover;
-    use super::super::stub::*;
     use super::*;
-    use crate::devices::virtio::mmio::testing::{self, CountingTrigger, Driver, Rings};
-    use crate::devices::virtio::mmio::{INTERRUPT_ACK, INTERRUPT_STATUS};
-    use crate::devices::virtio::{Device as _, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
-    use std::io::Read;
-    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-
-    /// A sink that counts the frames it is fed and the batches that end.
-    #[derive(Default)]
-    struct CountingSink {
-        frames: AtomicUsize,
-        batches: AtomicUsize,
-    }
-
-    impl IoSink for CountingSink {
-        fn on_block(&self, _sector: u64, _length: u64, _disk_id: u64, _write: bool) {}
-
-        fn on_net(&self, _frame: &[u8], _egress: bool) {
-            self.frames.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn on_batch_end(&self) {
-            self.batches.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Returns `frames` as the device writes them to the gateway, framed by
-    /// `relay_to_gateway`.
-    fn relayed(frames: &[&[u8]]) -> Vec<u8> {
-        let (ours, theirs) = UnixStream::pair().expect("pair");
-        let mut dev = VirtioNet::with_gateway(ours);
-        for frame in frames {
-            dev.relay_to_gateway(frame);
-        }
-        drop(dev);
-        let mut theirs = theirs;
-        let mut out = Vec::new();
-        theirs.read_to_end(&mut out).expect("read");
-        out
-    }
-
-    #[test]
-    fn gateway_frames_reassemble_across_chunk_boundaries() {
-        let bytes = relayed(&[b"first", b"second frame"]);
-        let mut frames = GatewayFrames::default();
-        let mut got: Vec<Vec<u8>> = Vec::new();
-        for chunk in bytes.chunks(3) {
-            frames.push(chunk);
-            while let Some(frame) = frames.next_frame().expect("well formed") {
-                got.push(frame.to_vec());
-            }
-        }
-        assert_eq!(got, vec![b"first".to_vec(), b"second frame".to_vec()]);
-        assert!(frames.next_frame().expect("well formed").is_none());
-    }
-
-    #[test]
-    fn gateway_frames_skip_keepalives() {
-        let mut frames = GatewayFrames::default();
-        frames.push(&[0, 0, 0, 0]);
-        frames.push(&relayed(&[b"after"]));
-        assert_eq!(
-            frames.next_frame().expect("well formed"),
-            Some(&b"after"[..])
-        );
-    }
-
-    #[test]
-    fn gateway_frames_reject_oversized_length() {
-        let mut frames = GatewayFrames::default();
-        frames.push(&(MAX_FRAME_LEN as u32 + 1).to_be_bytes());
-        assert!(frames.next_frame().is_err());
-    }
-
-    mod relay {
-        use super::*;
-        use crate::teardown::StopSource;
-
-        // The close ends the relay inside the burst that delivered the frames,
-        // and that burst still ends after them.
-        #[test]
-        fn delivers_until_the_gateway_closes() {
-            let source = StopSource::new().expect("pair");
-            let (mut ours, theirs) = UnixStream::pair().expect("pair");
-            ours.write_all(&relayed(&[b"one", b"two"])).expect("write");
-            drop(ours);
-            let sink = Arc::new(CountingSink::default());
-            let mut got: Vec<Vec<u8>> = Vec::new();
-            GatewayRelay::new(theirs)
-                .run(&source.token(), |frame| {
-                    assert_eq!(sink.batches.load(Ordering::SeqCst), 0);
-                    got.push(frame.to_vec());
-                    Some(Arc::clone(&sink) as Arc<dyn IoSink>)
-                })
-                .expect("relay");
-            assert_eq!(got, vec![b"one".to_vec(), b"two".to_vec()]);
-            assert_eq!(sink.batches.load(Ordering::SeqCst), 1);
-        }
-
-        // A framing error ends the relay inside the burst that delivered the
-        // frame before it, and that burst still ends.
-        #[test]
-        fn burst_cut_short_by_a_framing_error_still_ends() {
-            let source = StopSource::new().expect("pair");
-            let (mut ours, theirs) = UnixStream::pair().expect("pair");
-            let mut bytes = relayed(&[b"one"]);
-            bytes.extend_from_slice(&(MAX_FRAME_LEN as u32 + 1).to_be_bytes());
-            ours.write_all(&bytes).expect("write");
-            let sink = Arc::new(CountingSink::default());
-            let mut delivered = 0;
-            let relayed = GatewayRelay::new(theirs).run(&source.token(), |_| {
-                assert_eq!(sink.batches.load(Ordering::SeqCst), 0);
-                delivered += 1;
-                Some(Arc::clone(&sink) as Arc<dyn IoSink>)
-            });
-            assert!(relayed.is_err());
-            assert_eq!(delivered, 1);
-            assert_eq!(sink.batches.load(Ordering::SeqCst), 1);
-        }
-
-        #[test]
-        fn returns_when_stopped() {
-            let source = StopSource::new().expect("pair");
-            let (_ours, theirs) = UnixStream::pair().expect("pair");
-            let token = source.token();
-            let relay = std::thread::spawn(move || GatewayRelay::new(theirs).run(&token, |_| None));
-            source.request_stop();
-            relay.join().expect("thread").expect("relay");
-        }
-
-        // A framing error ends the relay and shuts the socket down, so the
-        // device's writes fail instead of queueing for a peer nobody reads.
-        #[test]
-        fn framing_error_shuts_the_socket_down() {
-            use std::io::Read;
-            let source = StopSource::new().expect("pair");
-            let (hvi, mut gateway) = UnixStream::pair().expect("pair");
-            let mut dev = VirtioNet::with_gateway(hvi.try_clone().expect("clone"));
-            gateway
-                .write_all(&(MAX_FRAME_LEN as u32 + 1).to_be_bytes())
-                .expect("write");
-            let relayed = GatewayRelay::new(hvi).run(&source.token(), |_| None);
-            assert!(relayed.is_err());
-            dev.relay_to_gateway(b"after");
-            let mut buf = [0u8; 16];
-            assert_eq!(
-                gateway.read(&mut buf).expect("read"),
-                0,
-                "the gateway sees EOF"
-            );
-        }
-
-        // A gateway that stops sending but keeps the socket open ends the relay
-        // too, and the device's writes fail rather than queue for it. macOS
-        // refuses the shutdown once the peer has half-closed, so the write goes
-        // through there.
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn half_closed_gateway_shuts_the_socket_down() {
-            use std::io::Read;
-            let source = StopSource::new().expect("pair");
-            let (hvi, mut gateway) = UnixStream::pair().expect("pair");
-            let mut dev = VirtioNet::with_gateway(hvi.try_clone().expect("clone"));
-            gateway
-                .shutdown(std::net::Shutdown::Write)
-                .expect("shutdown");
-            GatewayRelay::new(hvi)
-                .run(&source.token(), |_| None)
-                .expect("relay");
-            dev.relay_to_gateway(b"after");
-            let mut buf = [0u8; 16];
-            assert_eq!(
-                gateway.read(&mut buf).expect("read"),
-                0,
-                "the gateway sees EOF"
-            );
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    mod tap_relay {
-        use super::*;
-        use crate::teardown::StopSource;
-        use std::os::fd::OwnedFd;
-        use std::os::unix::net::UnixDatagram;
-
-        /// Returns a datagram pair that stands in for the tap.
-        ///
-        /// One `read` returns one frame, and the relay's end is non-blocking as
-        /// `tap::open` makes it. The host end is non-blocking too, so a queue
-        /// too small for a test's frames fails the send instead of blocking it.
-        /// The send buffer is raised above the host's default.
-        fn tap_pair() -> (UnixDatagram, File) {
-            use std::os::fd::AsRawFd;
-            let (host, dev) = UnixDatagram::pair().expect("pair");
-            dev.set_nonblocking(true).expect("nonblocking");
-            host.set_nonblocking(true).expect("nonblocking");
-            let bytes: libc::c_int = 1 << 20;
-            // SAFETY: setsockopt on a socket this test owns, with a live
-            // c_int and its size.
-            let set = unsafe {
-                libc::setsockopt(
-                    host.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    std::ptr::addr_of!(bytes).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            assert_eq!(set, 0, "SO_SNDBUF");
-            (host, File::from(OwnedFd::from(dev)))
-        }
-
-        // The device drops a frame the full queue refuses and keeps the tap:
-        // once the queue drains, the next frame goes through.
-        #[test]
-        fn tap_refusing_a_write_drops_the_frame() {
-            let (host, dev) = tap_pair();
-            let mut net = VirtioNet::with_tap(dev);
-            let frame = [0u8; 1514];
-            // Nothing reads the other end, so the queue fills.
-            const WRITTEN: usize = 10_000;
-            for _ in 0..WRITTEN {
-                net.write_to_tap(&frame);
-            }
-            let mut buf = [0u8; 2048];
-            let mut delivered = 0;
-            while host.recv(&mut buf).is_ok() {
-                delivered += 1;
-            }
-            assert!(delivered > 0, "the tap received nothing");
-            assert!(delivered < WRITTEN, "the full queue never refused a write");
-            net.write_to_tap(&frame);
-            assert!(
-                host.recv(&mut buf).is_ok(),
-                "the tap is unusable after a refused write"
-            );
-        }
-
-        #[test]
-        fn delivers_frames_without_their_headers() {
-            let source = StopSource::new().expect("pair");
-            let (host, dev) = tap_pair();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let token = source.token();
-            let relay = std::thread::spawn(move || {
-                TapRelay::new(dev).run(&token, |frame| {
-                    tx.send(frame.to_vec()).expect("send");
-                    None
-                })
-            });
-            host.send(&tap::prepend_vnet_hdr(b"one")).expect("send");
-            host.send(&tap::prepend_vnet_hdr(b"two")).expect("send");
-            let wait = std::time::Duration::from_secs(5);
-            assert_eq!(rx.recv_timeout(wait).expect("first"), b"one".to_vec());
-            assert_eq!(rx.recv_timeout(wait).expect("second"), b"two".to_vec());
-            source.request_stop();
-            relay.join().expect("thread").expect("relay");
-        }
-
-        // Pins the burst size from both sides: the wakeup neither stops short
-        // of `DRAIN_BURST` nor runs past it. The stop is requested from the
-        // first delivery, so the wakeup still drains its whole burst, and the
-        // wait that follows sees the stop before the frames left over.
-        #[test]
-        fn delivers_one_burst_per_wakeup() {
-            let source = StopSource::new().expect("pair");
-            let (host, dev) = tap_pair();
-            let frame = tap::prepend_vnet_hdr(b"x");
-            let mut queued = 0;
-            while host.send(&frame).is_ok() {
-                queued += 1;
-            }
-            assert!(
-                queued > DRAIN_BURST,
-                "the socket holds {queued} frames, the test needs more than one burst"
-            );
-            let sink = Arc::new(CountingSink::default());
-            let mut delivered = 0;
-            TapRelay::new(dev)
-                .run(&source.token(), |_| {
-                    delivered += 1;
-                    if delivered == 1 {
-                        source.request_stop();
-                    }
-                    Some(Arc::clone(&sink) as Arc<dyn IoSink>)
-                })
-                .expect("relay");
-            assert_eq!(delivered, DRAIN_BURST);
-            assert_eq!(
-                sink.batches.load(Ordering::SeqCst),
-                1,
-                "the burst ends once"
-            );
-        }
-
-        // A zero-length read ends the relay inside the burst that delivered the
-        // frames before it, and that burst still ends.
-        #[test]
-        fn burst_cut_short_by_a_gone_tap_still_ends() {
-            let source = StopSource::new().expect("pair");
-            let (host, dev) = tap_pair();
-            for _ in 0..3 {
-                host.send(&tap::prepend_vnet_hdr(b"x")).expect("send");
-            }
-            host.send(&[]).expect("send");
-            let sink = Arc::new(CountingSink::default());
-            let mut delivered = 0;
-            TapRelay::new(dev)
-                .run(&source.token(), |_| {
-                    assert_eq!(sink.batches.load(Ordering::SeqCst), 0);
-                    delivered += 1;
-                    Some(Arc::clone(&sink) as Arc<dyn IoSink>)
-                })
-                .expect("relay");
-            assert_eq!(delivered, 3);
-            assert_eq!(sink.batches.load(Ordering::SeqCst), 1);
-        }
-
-        #[test]
-        fn returns_when_stopped() {
-            let source = StopSource::new().expect("pair");
-            let (_host, dev) = tap_pair();
-            let token = source.token();
-            let relay = std::thread::spawn(move || TapRelay::new(dev).run(&token, |_| None));
-            source.request_stop();
-            relay.join().expect("thread").expect("relay");
-        }
-    }
-
-    #[test]
-    fn try_recv_reports_empty_socket_without_blocking() {
-        let (mut ours, theirs) = UnixStream::pair().expect("pair");
-        let mut buf = [0u8; 8];
-        assert_eq!(
-            try_recv(&theirs, &mut buf)
-                .expect_err("nothing queued")
-                .kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-        ours.write_all(b"abc").expect("write");
-        assert_eq!(try_recv(&theirs, &mut buf).expect("queued"), 3);
-    }
-
-    /// Activates `net` with an 8-entry queue `index` ready at the given rings.
-    ///
-    /// Returns the trigger the device's interrupt calls.
-    fn activate_with_queue(
-        net: &mut VirtioNet,
-        mem: &GuestRam,
-        index: u16,
-        desc: u64,
-        avail: u64,
-        used: u64,
-    ) -> Arc<CountingTrigger> {
-        let rings = Rings {
-            size: 8,
-            desc_table: desc,
-            avail_ring: avail,
-            used_ring: used,
-        };
-        let queues = (0..2)
-            .map(|queue| (queue == index).then(|| testing::ready_queue(QUEUE_MAX_SIZE, rings, mem)))
-            .collect();
-        let (interrupt, trigger) = testing::enabled_interrupt();
-        net.activate(mem, 0, queues, interrupt).unwrap();
-        trigger
-    }
-
-    // The built-in stack answers the DISCOVER inside the transmit path, so the
-    // frame and its reply feed the sink in one notification.
-    #[test]
-    fn transmitted_frame_and_its_reply_feed_the_sink_in_one_batch() {
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x8000)]);
-        let mut net = VirtioNet::new();
-        let sink = Arc::new(CountingSink::default());
-        net.set_io_sink(Arc::clone(&sink) as Arc<dyn IoSink>);
-        let (desc, avail, used, data) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000);
-        activate_with_queue(&mut net, &mem, TX_QUEUE, desc, avail, used);
-        assert!(net.take_fed_sink().is_none(), "queue setup feeds no sink");
-
-        let udp = udp_datagram(68, 67, &bootp_discover(GUEST_MAC));
-        let ip = ipv4_packet(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, IP_UDP, &udp);
-        let mut buf = vec![0u8; NET_HDR_LEN];
-        buf.extend_from_slice(&eth_frame([0xff; 6], GUEST_MAC, ETH_IPV4, &ip));
-        mem.write(data, &buf).unwrap();
-        mem.write_u64(desc, data).unwrap();
-        mem.write_u32(desc + 8, buf.len() as u32).unwrap();
-        mem.write_u16(desc + 12, 0).unwrap();
-        mem.write_u16(desc + 14, 0).unwrap();
-        mem.write_u16(avail + 2, 1).unwrap();
-        mem.write_u16(avail + 4, 0).unwrap();
-        net.notify(&mem, TX_QUEUE);
-
-        assert_eq!(
-            sink.frames.load(Ordering::SeqCst),
-            2,
-            "the DISCOVER and the OFFER"
-        );
-        let fed = net.take_fed_sink().expect("the frames fed the sink");
-        assert!(std::ptr::addr_eq(Arc::as_ptr(&fed), Arc::as_ptr(&sink)));
-        assert!(net.take_fed_sink().is_none(), "the sink is taken once");
-    }
-
-    // A vCPU's next notification must not end the relay's batch, so the device
-    // keeps no fed sink after the frame.
-    #[test]
-    fn delivered_frame_returns_the_sink_it_fed() {
-        let mem = GuestRam::from_ranges(&[(0x4000_0000, 0x1000)]);
-        let mut net = VirtioNet::new();
-        let sink = Arc::new(CountingSink::default());
-        net.set_io_sink(Arc::clone(&sink) as Arc<dyn IoSink>);
-        let fed = net.deliver(&mem, b"frame").expect("the frame fed the sink");
-        assert!(std::ptr::addr_eq(Arc::as_ptr(&fed), Arc::as_ptr(&sink)));
-        assert_eq!(sink.frames.load(Ordering::SeqCst), 1);
-        assert!(net.take_fed_sink().is_none());
-    }
-
-    /// Returns chain `head` as the device pops it, after making it the next
-    /// entry of the avail ring at `avail` of the transmit queue
-    /// [`activate_with_queue`] set up.
-    fn tx_chain<'r>(
-        net: &mut VirtioNet,
-        mem: &'r GuestRam,
-        avail: u64,
-        head: u16,
-    ) -> DescriptorChain<'r> {
-        let idx = mem.read_u16(avail + 2).unwrap();
-        mem.write_u16(avail + 4 + u64::from(idx % 8) * 2, head)
-            .unwrap();
-        mem.write_u16(avail + 2, idx.wrapping_add(1)).unwrap();
-        net.queues[TX_QUEUE as usize]
-            .as_mut()
-            .expect("the transmit queue should be ready")
-            .pop(mem)
-            .expect("the chain should be available")
-    }
-
-    // A readable descriptor that points back at itself ends at the queue size
-    // and gives no frame. Without the bound, its eight copies would make one.
-    #[test]
-    fn tx_descriptor_cycle_gives_no_frame() {
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x8000)]);
-        let mut net = VirtioNet::new();
-        let avail = BASE + 0x1000;
-        activate_with_queue(&mut net, &mem, TX_QUEUE, BASE, avail, BASE + 0x2000);
-        mem.write_u64(BASE, BASE + 0x4000).unwrap();
-        mem.write_u32(BASE + 8, (NET_HDR_LEN + 4) as u32).unwrap();
-        mem.write_u16(BASE + 12, VIRTQ_DESC_F_NEXT).unwrap();
-        mem.write_u16(BASE + 14, 0).unwrap();
-
-        let chain = tx_chain(&mut net, &mem, avail, 0);
-
-        assert_eq!(VirtioNet::read_tx_frame(&mem, chain), None);
-    }
-
-    // A `next` outside the ring ends the walk. The descriptor one past the ring
-    // is a valid readable one carrying real bytes, so a walk past the ring
-    // would return a frame.
-    #[test]
-    fn tx_next_index_outside_the_ring_gives_no_frame() {
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x8000)]);
-        let mut net = VirtioNet::new();
-        let avail = BASE + 0x1000;
-        activate_with_queue(&mut net, &mem, TX_QUEUE, BASE, avail, BASE + 0x2000);
-        mem.write_u64(BASE, BASE + 0x4000).unwrap();
-        mem.write_u32(BASE + 8, (NET_HDR_LEN + 4) as u32).unwrap();
-        mem.write_u16(BASE + 12, VIRTQ_DESC_F_NEXT).unwrap();
-        mem.write_u16(BASE + 14, 8).unwrap();
-        mem.write_u64(BASE + 128, BASE + 0x5000).unwrap();
-        mem.write_u32(BASE + 136, 8).unwrap();
-        mem.write_u16(BASE + 140, 0).unwrap();
-        mem.write_u16(BASE + 142, 0).unwrap();
-
-        let chain = tx_chain(&mut net, &mem, avail, 0);
-        assert_eq!(VirtioNet::read_tx_frame(&mem, chain), None);
-        let chain = tx_chain(&mut net, &mem, avail, 8);
-        assert_eq!(
-            VirtioNet::read_tx_frame(&mem, chain),
-            None,
-            "a head outside the ring"
-        );
-    }
-
-    /// Asserts that a one-descriptor receive buffer goes back empty and a
-    /// 60-byte frame takes the good buffer behind it.
-    ///
-    /// `first` maps the data address to that descriptor's `(address, length,
-    /// flags)`.
-    fn assert_rx_buffer_goes_back_empty(first: impl FnOnce(u64) -> (u64, u32, u16)) {
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x8000)]);
-        let mut net = VirtioNet::new();
-        let (desc, avail, used, data) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000);
-        activate_with_queue(&mut net, &mem, RX_QUEUE, desc, avail, used);
-        let (addr, len, flags) = first(data);
-        mem.write_u64(desc, addr).unwrap();
-        mem.write_u32(desc + 8, len).unwrap();
-        mem.write_u16(desc + 12, flags).unwrap();
-        mem.write_u16(desc + 14, 0).unwrap();
-        mem.write_u64(desc + 16, data + 0x1000).unwrap();
-        mem.write_u32(desc + 24, 2048).unwrap();
-        mem.write_u16(desc + 28, VIRTQ_DESC_F_WRITE).unwrap();
-        mem.write_u16(desc + 30, 0).unwrap();
-        mem.write_u16(avail + 4, 0).unwrap();
-        mem.write_u16(avail + 6, 1).unwrap();
-        mem.write_u16(avail + 2, 2).unwrap();
-        let frame = [0x5au8; 60];
-
-        let _ = net.deliver(&mem, &frame);
-
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
-        assert_eq!(mem.read_u32(used + 4).unwrap(), 0, "the malformed head");
-        assert_eq!(mem.read_u32(used + 8).unwrap(), 0, "goes back empty");
-        assert_eq!(mem.read_u32(used + 12).unwrap(), 1, "the next head");
-        assert_eq!(
-            mem.read_u32(used + 16).unwrap(),
-            (NET_HDR_LEN + frame.len()) as u32
-        );
-        let mut got = [0u8; 60];
-        mem.read(data + 0x1000 + NET_HDR_LEN as u64, &mut got)
-            .unwrap();
-        assert_eq!(got, frame);
-    }
-
-    // A writable descriptor that points back at itself is malformed.
-    #[test]
-    fn rx_descriptor_cycle_goes_back_empty() {
-        assert_rx_buffer_goes_back_empty(|data| {
-            (data, 2048, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT)
-        });
-    }
-
-    // A buffer with no writable descriptor has no room for the virtio-net
-    // header, so it can never take a frame.
-    #[test]
-    fn rx_buffer_without_room_for_a_header_goes_back_empty() {
-        assert_rx_buffer_goes_back_empty(|data| (data, 2048, 0));
-    }
-
-    #[test]
-    fn rx_buffer_smaller_than_a_header_goes_back_empty() {
-        assert_rx_buffer_goes_back_empty(|data| (data, NET_HDR_LEN as u32 - 1, VIRTQ_DESC_F_WRITE));
-    }
-
-    #[test]
-    fn rx_buffer_outside_guest_ram_goes_back_empty() {
-        assert_rx_buffer_goes_back_empty(|data| (data + 0x10_0000, 2048, VIRTQ_DESC_F_WRITE));
-    }
-
-    /// A sink that reposts every receive buffer each time it is fed, as a
-    /// second vCPU can while the device drains the transmit queue.
-    struct RepostingSink {
-        /// The host address of the receive queue's `avail.idx`.
-        avail: usize,
-        /// The host address of the receive queue's `used.idx`.
-        used: usize,
-    }
-
-    impl IoSink for RepostingSink {
-        fn on_block(&self, _sector: u64, _length: u64, _disk_id: u64, _write: bool) {}
-
-        fn on_net(&self, _frame: &[u8], _egress: bool) {
-            // SAFETY: both addresses are 2-byte aligned fields of guest RAM,
-            // which outlives the test's device.
-            let (avail, used) = unsafe {
-                (
-                    &*(self.avail as *const AtomicU16),
-                    &*(self.used as *const AtomicU16),
-                )
-            };
-            avail.store(
-                used.load(Ordering::SeqCst).wrapping_add(8),
-                Ordering::SeqCst,
-            );
-        }
-
-        fn on_batch_end(&self) {}
-    }
-
-    // Every receive buffer points back at itself, and the guest reposts each
-    // one as soon as it comes back. The replies to one transmit notification
-    // share one receive pass, so one queue's worth of buffers goes back, not a
-    // queue's worth per reply.
-    #[test]
-    fn malformed_rx_buffers_go_back_at_most_a_queue_per_notification() {
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x10000)]);
-        let (rx, tx) = (BASE, BASE + 0x8000);
-        let rings = |at: u64| Rings {
-            size: 8,
-            desc_table: at,
-            avail_ring: at + 0x1000,
-            used_ring: at + 0x2000,
-        };
-        let mut net = VirtioNet::new();
-        let queues = vec![
-            Some(testing::ready_queue(QUEUE_MAX_SIZE, rings(rx), &mem)),
-            Some(testing::ready_queue(QUEUE_MAX_SIZE, rings(tx), &mem)),
-        ];
-        let (interrupt, _line) = testing::enabled_interrupt();
-        net.activate(&mem, 0, queues, interrupt).unwrap();
-        net.set_io_sink(Arc::new(RepostingSink {
-            avail: mem.host_ptr(rx + 0x1000 + 2, 2).unwrap() as usize,
-            used: mem.host_ptr(rx + 0x2000 + 2, 2).unwrap() as usize,
-        }));
-        for i in 0..8 {
-            let desc = rx + i * 16;
-            mem.write_u64(desc, rx + 0x3000).unwrap();
-            mem.write_u32(desc + 8, 2048).unwrap();
-            mem.write_u16(desc + 12, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT)
-                .unwrap();
-            mem.write_u16(desc + 14, i as u16).unwrap();
-            mem.write_u16(rx + 0x1000 + 4 + i * 2, i as u16).unwrap();
-        }
-        let mut arp = vec![0u8; 28];
-        arp[0..2].copy_from_slice(&1u16.to_be_bytes());
-        arp[2..4].copy_from_slice(&ETH_IPV4.to_be_bytes());
-        arp[4] = 6;
-        arp[5] = 4;
-        arp[6..8].copy_from_slice(&1u16.to_be_bytes()); // request
-        arp[8..14].copy_from_slice(&GUEST_MAC);
-        arp[14..18].copy_from_slice(&GUEST_IP.octets());
-        arp[24..28].copy_from_slice(&GW_IP.octets());
-        let mut buf = vec![0u8; NET_HDR_LEN];
-        buf.extend_from_slice(&eth_frame([0xff; 6], GUEST_MAC, ETH_ARP, &arp));
-        mem.write(tx + 0x3000, &buf).unwrap();
-        for i in 0..8 {
-            let desc = tx + i * 16;
-            mem.write_u64(desc, tx + 0x3000).unwrap();
-            mem.write_u32(desc + 8, buf.len() as u32).unwrap();
-            mem.write_u16(tx + 0x1000 + 4 + i * 2, i as u16).unwrap();
-        }
-        mem.write_u16(tx + 0x1000 + 2, 8).unwrap();
-
-        net.notify(&mem, TX_QUEUE);
-
-        assert_eq!(mem.read_u16(tx + 0x2000 + 2).unwrap(), 8, "every request");
-        assert_eq!(
-            mem.read_u16(rx + 0x2000 + 2).unwrap(),
-            8,
-            "one queue's worth went back"
-        );
-        assert_eq!(
-            mem.read_u16(rx + 0x1000 + 2).unwrap(),
-            16,
-            "the guest had reposted them"
-        );
-    }
-
-    // Unikraft posts the virtio-net header and the frame as two descriptors
-    // where Linux posts one buffer; filling only the head completes a short
-    // packet the driver rejects.
-    #[test]
-    fn rx_fills_a_split_header_and_frame_chain() {
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x8000)]);
-        let mut net = VirtioNet::new();
-        let (desc, avail, used) = (BASE, BASE + 0x1000, BASE + 0x2000);
-        let (hdr_buf, data_buf) = (BASE + 0x3000, BASE + 0x4000);
-        activate_with_queue(&mut net, &mem, RX_QUEUE, desc, avail, used);
-
-        // desc[0]: NET_HDR_LEN bytes for the header, chained to desc[1].
-        mem.write_u64(desc, hdr_buf).unwrap();
-        mem.write_u32(desc + 8, NET_HDR_LEN as u32).unwrap();
-        mem.write_u16(desc + 12, 2 | 1).unwrap(); // writable, next
-        mem.write_u16(desc + 14, 1).unwrap();
-        // desc[1]: the frame buffer, end of chain.
-        mem.write_u64(desc + 16, data_buf).unwrap();
-        mem.write_u32(desc + 24, 2048).unwrap();
-        mem.write_u16(desc + 28, 2).unwrap(); // writable, no next
-        mem.write_u16(desc + 30, 0).unwrap();
-        mem.write_u16(avail + 2, 1).unwrap(); // avail.idx = 1
-        mem.write_u16(avail + 4, 0).unwrap(); // avail.ring[0] = desc 0
-
-        let udp = udp_datagram(9999, 1234, b"a reply the guest must see");
-        let ip = ipv4_packet(Ipv4Addr::new(1, 2, 3, 4), GUEST_IP, IP_UDP, &udp);
-        let frame = eth_frame(GUEST_MAC, OUR_MAC, ETH_IPV4, &ip);
-        let _ = net.deliver(&mem, &frame);
-
-        // The used ring reports header + frame, not just the head descriptor.
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 1, "one buffer completed");
-        assert_eq!(
-            mem.read_u32(used + 8).unwrap() as usize,
-            NET_HDR_LEN + frame.len(),
-            "used length must cover the whole chain"
-        );
-        // And the frame really landed in the second descriptor.
-        let mut got = vec![0u8; frame.len()];
-        mem.read(data_buf, &mut got).unwrap();
-        assert_eq!(got, frame, "the frame, unmangled, in the data descriptor");
-    }
-
-    // num_buffers is 1, so a frame that does not fit cannot continue into the
-    // next buffer: drop it rather than complete a truncated packet.
-    #[test]
-    fn rx_drops_a_frame_that_does_not_fit() {
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x8000)]);
-        let mut net = VirtioNet::new();
-        let (desc, avail, used) = (BASE, BASE + 0x1000, BASE + 0x2000);
-        activate_with_queue(&mut net, &mem, RX_QUEUE, desc, avail, used);
-
-        // A single writable descriptor with room for the header alone.
-        mem.write_u64(desc, BASE + 0x3000).unwrap();
-        mem.write_u32(desc + 8, NET_HDR_LEN as u32).unwrap();
-        mem.write_u16(desc + 12, 2).unwrap();
-        mem.write_u16(desc + 14, 0).unwrap();
-        mem.write_u16(avail + 2, 1).unwrap();
-        mem.write_u16(avail + 4, 0).unwrap();
-
-        let udp = udp_datagram(9999, 1234, b"too big for one header buffer");
-        let ip = ipv4_packet(Ipv4Addr::new(1, 2, 3, 4), GUEST_IP, IP_UDP, &udp);
-        let _ = net.deliver(&mem, &eth_frame(GUEST_MAC, OUR_MAC, ETH_IPV4, &ip));
-
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 0, "nothing completed");
-    }
-
-    /// One TX frame through the whole device path in tap mode: the tap gets a
-    /// zero `virtio_net_hdr_v1` plus the frame, and the flow ledger still
-    /// records the flow -- attaching a tap must not blind the boundary
-    /// vantage.
-    #[test]
-    fn tap_tx_reaches_the_tap_and_the_ledger() {
-        use std::io::Read;
-
-        // A socketpair stands in for the tap: `with_tap` needs only a File it
-        // can write frames to, and the other end lets the test read exactly
-        // the bytes a real tap device would have received.
-        let (tap_host, tap_dev) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut net = VirtioNet::with_tap(std::fs::File::from(std::os::fd::OwnedFd::from(tap_dev)));
-
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x8000)]);
-        let (desc, avail, used, data) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000);
-        let trigger = activate_with_queue(&mut net, &mem, TX_QUEUE, desc, avail, used);
-
-        // A UDP frame the flow plugin records (10.0.2.15:1234 -> 1.2.3.4:9999).
-        let udp = udp_datagram(1234, 9999, b"payload");
-        let ip = ipv4_packet(GUEST_IP, Ipv4Addr::new(1, 2, 3, 4), IP_UDP, &udp);
-        let frame = eth_frame(OUR_MAC, GUEST_MAC, ETH_IPV4, &ip);
-
-        // The guest's TX buffer carries its own virtio-net header (stripped by
-        // read_tx_frame); the zeros asserted below are the fresh ones the tap
-        // write prepends, not these.
-        let mut buf = vec![0xa5u8; NET_HDR_LEN];
-        buf.extend_from_slice(&frame);
-        mem.write(data, &buf).unwrap();
-        mem.write_u64(desc, data).unwrap();
-        mem.write_u32(desc + 8, buf.len() as u32).unwrap();
-        mem.write_u16(desc + 12, 0).unwrap(); // device-readable, no next
-        mem.write_u16(desc + 14, 0).unwrap();
-        mem.write_u16(avail + 2, 1).unwrap(); // avail.idx = 1
-        mem.write_u16(avail + 4, 0).unwrap(); // avail.ring[0] = desc 0
-
-        net.notify(&mem, TX_QUEUE);
-
-        // (a) The tap saw one write: a zero virtio_net_hdr_v1, then the frame.
-        let mut got = vec![0u8; NET_HDR_LEN + frame.len()];
-        (&tap_host).read_exact(&mut got).unwrap();
-        assert_eq!(&got[..NET_HDR_LEN], &[0u8; NET_HDR_LEN], "zero vnet header");
-        assert_eq!(&got[NET_HDR_LEN..], &frame[..], "the frame, unmangled");
-
-        // (b) The flow plugin still fired on the way out.
-        let events = net.take_events();
-        assert_eq!(events.len(), 1, "one flow recorded");
-        let CapturedEvent::NetFlow {
-            proto,
-            dst,
-            dst_port,
-            ..
-        } = &events[0]
-        else {
-            panic!("expected a NetFlow event");
-        };
-        assert_eq!(*proto, IP_UDP);
-        assert_eq!(*dst, Ipv4Addr::new(1, 2, 3, 4));
-        assert_eq!(*dst_port, 9999);
-        assert_eq!(trigger.count(), 1, "the used buffer was signaled");
-    }
-
-    /// A guest cannot hand the host kernel checksum or segmentation metadata
-    /// through the tap. The device offers no offload, and `read_tx_frame`
-    /// drops whatever header the guest put on the chain: the tap gets the
-    /// all-zero `virtio_net_hdr_v1` from `tap::prepend_vnet_hdr`, so the
-    /// kernel never sees a `VIRTIO_NET_HDR_F_NEEDS_CSUM` with a guest-chosen
-    /// `csum_start`. That is what keeps a host-kernel bug in deferred checksum
-    /// completion (the October 2026 `ip_do_fragment()` disclosure, PwnEscape)
-    /// out of a guest's reach on hvi.
-    #[test]
-    fn a_guest_header_asking_for_offload_never_reaches_the_tap() {
-        use virtio_bindings::virtio_net::{VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4};
-
-        let (tap_host, tap_dev) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut net = VirtioNet::with_tap(std::fs::File::from(std::os::fd::OwnedFd::from(tap_dev)));
-
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x8000)]);
-        let (desc, avail, used, data) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000);
-        activate_with_queue(&mut net, &mem, TX_QUEUE, desc, avail, used);
-
-        // A 20-byte IPv4 header and 8 bytes of UDP: the first-fragment shape
-        // the disclosure used, behind 14 bytes of Ethernet.
-        let udp = udp_datagram(1234, 9999, b"");
-        let ip = ipv4_packet(GUEST_IP, Ipv4Addr::new(1, 2, 3, 4), IP_UDP, &udp);
-        let frame = eth_frame(OUR_MAC, GUEST_MAC, ETH_IPV4, &ip);
-
-        // The header a hostile driver would write, none of it negotiated:
-        // NEEDS_CSUM with csum_start at the IPv4 header (offset 14) and
-        // csum_offset at its checksum field, plus TCPv4 GSO.
-        let mut hdr = [0u8; NET_HDR_LEN];
-        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM as u8; // flags
-        hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4 as u8; // gso_type
-        hdr[2..4].copy_from_slice(&34u16.to_le_bytes()); // hdr_len
-        hdr[4..6].copy_from_slice(&1400u16.to_le_bytes()); // gso_size
-        hdr[6..8].copy_from_slice(&14u16.to_le_bytes()); // csum_start
-        hdr[8..10].copy_from_slice(&10u16.to_le_bytes()); // csum_offset
-        let mut buf = hdr.to_vec();
-        buf.extend_from_slice(&frame);
-        mem.write(data, &buf).unwrap();
-        mem.write_u64(desc, data).unwrap();
-        mem.write_u32(desc + 8, buf.len() as u32).unwrap();
-        mem.write_u16(desc + 12, 0).unwrap(); // device-readable, no next
-        mem.write_u16(desc + 14, 0).unwrap();
-        mem.write_u16(avail + 2, 1).unwrap(); // avail.idx = 1
-        mem.write_u16(avail + 4, 0).unwrap(); // avail.ring[0] = desc 0
-
-        net.notify(&mem, TX_QUEUE);
-
-        let mut got = vec![0u8; NET_HDR_LEN + frame.len()];
-        (&tap_host).read_exact(&mut got).unwrap();
-        assert_eq!(
-            &got[..NET_HDR_LEN],
-            &[0u8; NET_HDR_LEN],
-            "the guest's header was forwarded to the tap"
-        );
-        assert_eq!(&got[NET_HDR_LEN..], &frame[..], "the frame, unmangled");
-        assert!(
-            matches!(try_recv(&tap_host, &mut [0u8; 1]), Err(_) | Ok(0)),
-            "a second write reached the tap"
-        );
-    }
-
-    // Config space alone cannot catch a reply framed to the wrong MAC, so
-    // drive a real DISCOVER through the frame path and check the L2
-    // destination of what comes back.
-    #[test]
-    fn stub_answers_dhcp_to_the_override_mac() {
-        let mac = [0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc];
-        let mut net = VirtioNet::new();
-        net.set_mac(mac);
-
-        let udp = udp_datagram(68, 67, &bootp_discover(mac));
-        let ip = ipv4_packet(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, IP_UDP, &udp);
-        let frame = eth_frame([0xff; 6], mac, ETH_IPV4, &ip);
-
-        let replies = net.stub.handle_frame(&frame, &mut Vec::new());
-        assert_eq!(replies.len(), 1, "the stack answered the DISCOVER");
-        assert_eq!(
-            &replies[0][0..6],
-            &mac,
-            "the OFFER is addressed to the guest's actual MAC, not the default"
-        );
-    }
-
-    /// After `set_mac`, the guest must read the override from config space
-    /// (bytes 0..6) -- and the device must offer VIRTIO_NET_F_MAC, or the
-    /// driver would never look at config space and would invent a random
-    /// address, dropping every redirected reply in tap mode.
+    use crate::devices::virtio::mmio::testing::{self, Rings};
+    use crate::devices::virtio::Device as _;
+
+    // The guest reads the MAC the device was given from config space, and the
+    // device offers `VIRTIO_NET_F_MAC`. Without the feature a driver does not
+    // read config space and makes up an address. A tap's redirect then drops
+    // every reply to the guest.
     #[test]
     fn config_space_reports_the_override_mac() {
-        let mut net = VirtioNet::new();
+        let mut net = VirtioNet::new().unwrap();
         let mac = [0x02, 0x42, 0xac, 0x11, 0x00, 0x02];
         net.set_mac(mac);
         assert_ne!(net.features() & F_MAC, 0, "VIRTIO_NET_F_MAC is offered");
@@ -1468,33 +351,10 @@ mod tests {
             net.read_config(i as u64, &mut byte);
             assert_eq!(byte, [b], "config-space byte {i}");
         }
-        // Past the MAC, config space reads as zero rather than leaking state.
+        // Past the MAC, config space reads as zero and leaks no state.
         let mut past = [0xff];
         net.read_config(6, &mut past);
         assert_eq!(past, [0]);
-    }
-
-    /// A descriptor length is guest-controlled, and the transmit path sized
-    /// an allocation from it directly. A chain that claims more than the
-    /// device could ever send must be refused before anything is allocated.
-    #[test]
-    fn an_oversized_transmit_chain_is_refused() {
-        let mut net = VirtioNet::new();
-        const BASE: u64 = 0x4000_0000;
-        let mem = GuestRam::from_ranges(&[(BASE, 0x20000)]);
-        let (desc, avail, used, data) = (BASE, BASE + 0x1000, BASE + 0x2000, BASE + 0x3000);
-        activate_with_queue(&mut net, &mem, TX_QUEUE, desc, avail, used);
-
-        // One byte past the ceiling, and still inside guest RAM, so only the
-        // ceiling can reject it.
-        let oversized = (MAX_TX_FRAME + 1) as u32;
-        mem.write_u64(desc, data).unwrap();
-        mem.write_u32(desc + 8, oversized).unwrap();
-        mem.write_u16(desc + 12, 0).unwrap();
-        mem.write_u16(desc + 14, 0).unwrap();
-
-        let chain = tx_chain(&mut net, &mem, avail, 0);
-        assert_eq!(VirtioNet::read_tx_frame(&mem, chain), None);
     }
 
     #[test]
@@ -1507,96 +367,38 @@ mod tests {
             avail_ring: BASE + 0x1000,
             used_ring: BASE + 0x2000,
         };
-        testing::assert_common_registers(VirtioNet::new(), &mem, rings);
+        testing::assert_common_registers(VirtioNet::new().unwrap(), &mem, rings);
     }
 
-    // A vCPU acknowledges the interrupt through the transport, without the
-    // device lock, while a reader delivers frames under it. The vCPU handles
-    // each trigger in the order Linux's driver does: it reads the status,
-    // acknowledges what it read, then drains the used ring and reposts each
-    // buffer it drained. A completed buffer that no trigger followed would stop
-    // both: the vCPU waits for a trigger and the reader for a free buffer.
     #[test]
-    fn guest_keeps_receiving_while_acknowledgments_race_deliveries() {
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-        use std::time::{Duration, Instant};
-        const BASE: u64 = 0x4000_0000;
-        const N: u64 = 256;
-        let mem = Arc::new(GuestRam::from_ranges(&[(BASE, 0x100000)]));
-        let (desc, avail, used) = (BASE, BASE + 0x1000, BASE + 0x2000);
-        let driver = Driver::new(VirtioNet::new(), &mem);
-        driver.start(&[Rings {
-            size: N as u32,
-            desc_table: desc,
-            avail_ring: avail,
-            used_ring: used,
-        }]);
-        for i in 0..N {
-            let d = desc + i * 16;
-            mem.write_u64(d, BASE + 0x4000 + i * 0x800).unwrap();
-            mem.write_u32(d + 8, 0x800).unwrap();
-            mem.write_u16(d + 12, 2).unwrap();
-            mem.write_u16(d + 14, 0).unwrap();
-            mem.write_u16(avail + 4 + i * 2, i as u16).unwrap();
-        }
-        mem.write_u16(avail + 2, N as u16).unwrap();
+    fn notification_signals_the_wake_of_its_queue() {
+        use crate::poll::{Interest, Poll};
+        use std::os::fd::AsFd;
+        use std::time::Instant;
 
-        let udp = udp_datagram(9999, 1234, b"x");
-        let ip = ipv4_packet(Ipv4Addr::new(1, 2, 3, 4), GUEST_IP, IP_UDP, &udp);
-        let frame = eth_frame(GUEST_MAC, OUR_MAC, ETH_IPV4, &ip);
-        let done = AtomicBool::new(false);
-        let drained = AtomicU32::new(0);
-        let (mut seen, mut quiet) = (0, 0);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !done.load(Ordering::SeqCst) {
-                    let mut net = driver.device.lock().unwrap();
-                    let free = mem.read_u16(avail + 2).unwrap() != mem.read_u16(used + 2).unwrap();
-                    if free {
-                        let _ = net.deliver(&mem, &frame);
-                    }
-                }
-            });
-            scope.spawn(|| {
-                let (mut handled, mut used_seen) = (0, 0u16);
-                while !done.load(Ordering::SeqCst) {
-                    let triggers = driver.trigger.count();
-                    if triggers == handled {
-                        continue;
-                    }
-                    handled = triggers;
-                    let status = driver.read(INTERRUPT_STATUS);
-                    driver.write(INTERRUPT_ACK, status);
-                    let used_now = mem.read_u16(used + 2).unwrap();
-                    let completed = used_now.wrapping_sub(used_seen);
-                    used_seen = used_now;
-                    let idx = mem.read_u16(avail + 2).unwrap();
-                    mem.write_u16(avail + 2, idx.wrapping_add(completed))
-                        .unwrap();
-                    drained.fetch_add(u32::from(completed), Ordering::SeqCst);
-                }
-            });
-            let start = Instant::now();
-            while drained.load(Ordering::SeqCst) < 20_000
-                && start.elapsed() < Duration::from_secs(5)
-            {
-                std::thread::sleep(Duration::from_millis(10));
-                let now = drained.load(Ordering::SeqCst);
-                quiet = if now == seen { quiet + 1 } else { 0 };
-                seen = now;
-                if quiet >= 20 {
-                    break;
-                }
-            }
-            done.store(true, Ordering::SeqCst);
-        });
-        assert!(
-            quiet < 20,
-            "progress stopped after {} drained buffers: {} triggers over an interrupt status of {}",
-            drained.load(Ordering::SeqCst),
-            driver.trigger.count(),
-            driver.read(INTERRUPT_STATUS)
-        );
+        let mut net = VirtioNet::new().unwrap();
+        let mem = GuestRam::from_ranges(&[(0x4000_0000, 0x1000)]);
+        let signaled = |net: &VirtioNet, queue| {
+            let mut poll = Poll::new();
+            let wake = poll.add(net.shared.wake(queue).as_fd(), Interest::READABLE);
+            poll.wait_deadline(Some(Instant::now()))
+                .unwrap()
+                .is_readable(wake)
+        };
+
+        net.notify(&mem, TX_QUEUE);
+
+        assert!(signaled(&net, TX_QUEUE));
+        assert!(!signaled(&net, RX_QUEUE));
+    }
+
+    #[test]
+    fn worker_is_taken_once() {
+        let mem = Arc::new(GuestRam::from_ranges(&[(0x4000_0000, 0x1000)]));
+        let ledger = Arc::new(Ledger::new(None, "net-test").unwrap());
+        let mut net = VirtioNet::new().unwrap();
+        assert!(net.take_worker(&mem, &ledger).is_some());
+        assert!(net.take_worker(&mem, &ledger).is_none());
     }
 
     /// Returns a socket path under the temporary directory that nothing has
@@ -1642,12 +444,14 @@ mod tests {
             net_mac: Some(mac),
             ..BootConfig::with_no_devices(1)
         };
-        let network = open(&cfg).unwrap().expect("a network");
-        assert_eq!(network.device.lock().unwrap().mac, mac);
+        let device = open(&cfg).unwrap().expect("a network");
+        assert_eq!(device.lock().unwrap().mac, mac);
     }
 
+    // A gateway wins over the stub stack, and its socket is the one the device
+    // names in its log lines.
     #[test]
-    fn reachable_gateway_is_relayed() {
+    fn reachable_gateway_is_the_device_s_link() {
         let socket = socket_path("reachable");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let cfg = BootConfig {
@@ -1655,9 +459,9 @@ mod tests {
             net: true,
             ..BootConfig::with_no_devices(1)
         };
-        let connected = connect(&cfg).unwrap().expect("a network");
+        let (device, outcome) = connect(&cfg).unwrap().expect("a network");
         let _ = std::fs::remove_file(&socket);
-        assert!(matches!(connected.source, Some(NetSource::Gateway(_))));
-        assert!(matches!(connected.outcome, NetOutcome::Gateway(named) if named == socket));
+        assert!(matches!(&device.link, Some(Link::Gateway(_, named)) if *named == socket));
+        assert!(matches!(outcome, NetOutcome::Gateway(named) if named == socket));
     }
 }

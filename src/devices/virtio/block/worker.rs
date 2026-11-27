@@ -190,12 +190,7 @@ impl<F: BackingStore> Worker<F> {
     /// records. The stop may close the ledger before the worker's pass ends, as
     /// when the worker is left running in a slow request.
     pub(crate) fn queue_thread(self, host: &mut HostWork) {
-        let shared = Arc::clone(&self.shared);
-        let ledger = Arc::clone(&self.ledger);
-        host.on_vcpu_stop(move || {
-            shared.stop();
-            shared.record_pending(&ledger);
-        });
+        self.shared.queue_vcpu_stop(host, &self.ledger);
         host.spawn("virtio-blk", Thread::Block, move |stop| {
             self.run(&stop);
         });

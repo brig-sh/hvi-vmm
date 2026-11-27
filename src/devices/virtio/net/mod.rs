@@ -12,41 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! virtio-net over virtio-mmio with a user-space network backend. Being the
-//! device is what lets the VMM record the guest's flows as it serves them.
+//! virtio-net over virtio-mmio, with the frames carried in user space. The VMM
+//! is the device, so it records the guest's flows as it serves them.
 //!
-//! No `vmnet` (and so no entitlement): the backend is a tiny user-space stack.
-//! The guest self-configures a static address (see the initramfs `/init`); this
-//! device answers ARP and ICMP, answers a DNS question with no records
-//! (capturing the queried name), and captures every frame the guest transmits,
-//! logging each IPv4 flow. Because we are the device, that capture is
-//! intrinsic.
+//! The [`VirtioNet`] behind the transport holds what the registers read. One
+//! worker thread serves both queues and the backend, and a notification of a
+//! queue only wakes it. The worker copies a transmit chain out of guest RAM and
+//! fills a receive buffer under a lock it shares with the device. It calls the
+//! backend and a plugin's sink with no lock held. It records the flow of an
+//! IPv4 TCP, UDP or ICMP frame the guest sends. The built-in stack records the
+//! frames it parses. On a gateway or a tap the record of a TLS ClientHello has
+//! its server name.
 //!
-//! Three backends share this device:
+//! One of these backends carries the frames:
 //!
-//! - **Built-in stack** (`new`): the self-contained user-space responder above,
+//! - **The built-in stack** (`new`), a responder inside the VMM with
 //!   slirp-style addressing (guest 10.0.2.15/24, gateway 10.0.2.2, DNS
-//!   10.0.2.3). No egress — TCP attempts are observed but not forwarded.
-//! - **Gateway relay** (`with_gateway`): raw Ethernet frames are shuttled to
-//!   urunc's gvisor-tap-vsock gateway over its QEMU stream socket (4-byte
-//!   big-endian length prefix per frame), giving real TCP/UDP egress with the
-//!   gateway's own DHCP/DNS/NAT (guest 10.87.0.2/24, gateway/DNS 10.87.0.1). We
-//!   still see every frame, so the flow ledger — now including **TLS SNI** from
-//!   ClientHello — is intrinsic.
-//! - **Tap** (`with_tap`): frames go to a tap device urunc has already created
-//!   in the container's network namespace and wired to the veth with a pair of
-//!   tc mirred redirects. The guest then *is* the container on the network,
-//!   with its address, gateway and DNS — which is why `set_mac` is mandatory
-//!   here: the redirect delivers the veth's frames unchanged, so a guest
-//!   answering to any other address drops every reply. The capture is intrinsic
-//!   in this mode too.
+//!   10.0.2.3). It answers ARP, ICMP echo and DHCP, and a DNS question with no
+//!   records. It forwards nothing: a TCP attempt is recorded and goes nowhere.
+//!   It needs no `vmnet` on macOS, and so no entitlement.
+//! - **A gateway** (`with_gateway`): the frames go to a gvisor-tap-vsock
+//!   gateway over its QEMU stream socket, each behind a 4-byte big-endian
+//!   length. The gateway owns DHCP, DNS and NAT (guest 10.87.0.2/24, gateway
+//!   and DNS 10.87.0.1 under urunc).
+//! - **A tap** (`with_tap`, on Linux): the frames go to a tap device its
+//!   creator wired to the container's veth. The guest then is the container on
+//!   the network, with its address, gateway and DNS. `set_mac` matters most
+//!   here: the redirect delivers the veth's frames unchanged, so a guest that
+//!   answers to another address drops every reply.
 
+mod backend;
 mod device;
 mod flow;
 mod gateway;
 mod packet;
-mod relay;
 mod stub;
+mod worker;
 
 pub(crate) use device::open;
 pub use device::{VirtioNet, NET_HDR_LEN};
