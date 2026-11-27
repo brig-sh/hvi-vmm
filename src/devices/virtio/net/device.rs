@@ -12,72 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! virtio-net over virtio-mmio with a user-space network backend. Being the
-//! device is what lets the VMM record the guest's flows as it serves them.
-//!
-//! No `vmnet` (and so no entitlement): the backend is a tiny user-space stack.
-//! The guest self-configures a static address (see the initramfs `/init`); this
-//! device answers ARP and ICMP, answers a DNS question with no records
-//! (capturing the queried name), and captures every frame the guest transmits,
-//! logging each IPv4 flow. Because we are the device, that capture is
-//! intrinsic.
-//!
-//! Three backends share this device:
-//!
-//! - **Built-in stack** (`new`): the self-contained user-space responder above,
-//!   slirp-style addressing (guest 10.0.2.15/24, gateway 10.0.2.2, DNS
-//!   10.0.2.3). No egress — TCP attempts are observed but not forwarded.
-//! - **Gateway relay** (`with_gateway`): raw Ethernet frames are shuttled to
-//!   urunc's gvisor-tap-vsock gateway over its QEMU stream socket (4-byte
-//!   big-endian length prefix per frame), giving real TCP/UDP egress with the
-//!   gateway's own DHCP/DNS/NAT (guest 10.87.0.2/24, gateway/DNS 10.87.0.1). We
-//!   still see every frame, so the flow ledger — now including **TLS SNI** from
-//!   ClientHello — is intrinsic.
-//! - **Tap** (`with_tap`): frames go to a tap device urunc has already created
-//!   in the container's network namespace and wired to the veth with a pair of
-//!   tc mirred redirects. The guest then *is* the container on the network,
-//!   with its address, gateway and DNS — which is why `set_mac` is mandatory
-//!   here: the redirect delivers the veth's frames unchanged, so a guest
-//!   answering to any other address drops every reply. The capture is intrinsic
-//!   in this mode too.
+//! The virtio-net device, and the network the `--net` options open for it.
 
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
-use std::ops::ControlFlow;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
+use super::flow::parse_tls_sni;
+use super::packet::{
+    checksum16, eth_frame, ipv4_packet, udp_datagram, ETH_ARP, ETH_IPV4, IP_ICMP, IP_TCP, IP_UDP,
+};
+use super::relay::GatewayRelay;
+#[cfg(target_os = "linux")]
+use super::relay::TapRelay;
+use super::stub::{
+    dns_query_line, parse_dns_name, stub_stack_line, DNS_IP, GUEST_IP, GUEST_MAC, GW_IP, OUR_MAC,
+};
 use crate::config::BootConfig;
-use crate::memory::GuestRam;
-
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{
     self, read_config_bytes, tap, DescriptorChain, DeviceState, Queue, SinkSlot, QUEUE_MAX_SIZE,
 };
 use crate::events::CapturedEvent;
 use crate::io_threads::HostWork;
+use crate::memory::GuestRam;
 use crate::plugin::IoSink;
 use crate::sandbox::Thread;
 use crate::LOG_PREFIX;
 
 /// `VIRTIO_NET_F_MAC`: the configuration space carries the guest's MAC.
 const F_MAC: u64 = 1 << virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
-
-/// Name the built-in stack goes by on the console.
-///
-/// It answers ARP, ICMP, DNS and DHCP and forwards nothing either way, so a
-/// guest on it looks online and carries no traffic. The name says so.
-pub const STUB_STACK: &str = "built-in stub stack";
-
-/// Returns the description hvi prints when a guest is on the built-in stack.
-///
-/// It is built from the addressing constants the stack itself uses, so the line
-/// cannot drift from them.
-#[must_use]
-pub fn stub_stack_line() -> String {
-    format!("{STUB_STACK} (guest {GUEST_IP}, gw {GW_IP}, DHCP; no egress, no inbound)")
-}
 
 /// virtio-net header length with `VIRTIO_F_VERSION_1`.
 ///
@@ -91,7 +57,7 @@ pub const NET_HDR_LEN: usize =
 ///
 /// It is also the size of the tap and gateway read buffers, and the frame part
 /// of [`MAX_TX_FRAME`].
-const MAX_FRAME_LEN: usize = 65_536;
+pub(super) const MAX_FRAME_LEN: usize = 65_536;
 
 /// Ceiling on the frame a transmit chain may assemble.
 ///
@@ -100,29 +66,8 @@ const MAX_FRAME_LEN: usize = 65_536;
 /// device serves comes near [`MAX_FRAME_LEN`], so a longer chain is rejected.
 const MAX_TX_FRAME: usize = NET_HDR_LEN + MAX_FRAME_LEN;
 
-/// The size of the length prefix on each frame of the gateway stream, a
-/// big-endian `u32`.
-const FRAME_LEN_PREFIX: usize = std::mem::size_of::<u32>();
-
-/// Reads a relay makes after one wakeup before it checks for a stop again.
-///
-/// Bounds how long a stop request waits under continuous traffic.
-const DRAIN_BURST: usize = 256;
-
 const RX_QUEUE: u16 = 0;
 const TX_QUEUE: u16 = 1;
-
-const OUR_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
-const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
-const GW_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
-const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
-
-const ETH_ARP: u16 = 0x0806;
-const ETH_IPV4: u16 = 0x0800;
-const IP_ICMP: u8 = 1;
-const IP_TCP: u8 = 6;
-const IP_UDP: u8 = 17;
 
 /// How the guest's network reaches the host, as [`connect`] set it up.
 #[derive(Debug)]
@@ -277,277 +222,6 @@ fn connect(cfg: &BootConfig) -> Result<Option<Connected>, String> {
         return Ok(None);
     };
     Ok(Some(connected))
-}
-
-/// The frames of the gateway stream, reassembled from whatever each receive
-/// returns.
-///
-/// The stream carries each frame as a 4-byte big-endian length followed by the
-/// frame, as [`VirtioNet::relay_to_gateway`] writes it. A zero length is a
-/// keepalive and is skipped.
-#[derive(Default)]
-struct GatewayFrames {
-    buf: Vec<u8>,
-    /// Offset of the first byte not yet consumed.
-    start: usize,
-}
-
-impl GatewayFrames {
-    /// Appends bytes read from the stream.
-    fn push(&mut self, bytes: &[u8]) {
-        // Compacting once the consumed part reaches half the buffer keeps it
-        // bounded without copying the pending bytes on every push.
-        if self.start >= self.buf.len() - self.start {
-            self.buf.drain(..self.start);
-            self.start = 0;
-        }
-        self.buf.extend_from_slice(bytes);
-    }
-
-    /// Returns the next complete frame, or `None` until more bytes arrive.
-    ///
-    /// A length above [`MAX_FRAME_LEN`] leaves the rest of the stream
-    /// unparsable, so parsing ends on it.
-    ///
-    /// # Errors
-    ///
-    /// Errors when a length exceeds [`MAX_FRAME_LEN`].
-    fn next_frame(&mut self) -> io::Result<Option<&[u8]>> {
-        loop {
-            let pending = &self.buf[self.start..];
-            let Some(len) = pending.get(..FRAME_LEN_PREFIX) else {
-                return Ok(None);
-            };
-            let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
-            if len == 0 {
-                self.start += FRAME_LEN_PREFIX;
-                continue;
-            }
-            if len > MAX_FRAME_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("gateway frame of {len} bytes exceeds {MAX_FRAME_LEN}"),
-                ));
-            }
-            if pending.len() < FRAME_LEN_PREFIX + len {
-                return Ok(None);
-            }
-            let frame = self.start + FRAME_LEN_PREFIX..self.start + FRAME_LEN_PREFIX + len;
-            self.start += FRAME_LEN_PREFIX + len;
-            return Ok(Some(&self.buf[frame]));
-        }
-    }
-}
-
-/// Receives what the socket holds without blocking, whichever mode the socket
-/// is in.
-///
-/// The gateway socket stays blocking, because the device's writes must not
-/// split a frame, so this call passes `MSG_DONTWAIT` per receive.
-///
-/// # Errors
-///
-/// Errors with `WouldBlock` when nothing is queued, and otherwise as `recv`
-/// does.
-fn try_recv(stream: &UnixStream, buf: &mut [u8]) -> io::Result<usize> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: a live socket and a buffer of the stated length.
-    let n = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            libc::MSG_DONTWAIT,
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(n as usize)
-}
-
-/// Runs `drain` over one burst of a relay and returns its result.
-///
-/// `drain` hands each frame to `deliver`, which returns the sink the frame fed.
-/// Once `drain` returns, whatever ended the burst, the batch of the first sink
-/// fed in the burst ends.
-fn relay_burst(
-    deliver: &mut impl FnMut(&[u8]) -> Option<Arc<dyn IoSink>>,
-    drain: impl FnOnce(&mut dyn FnMut(&[u8])) -> io::Result<ControlFlow<()>>,
-) -> io::Result<ControlFlow<()>> {
-    let mut fed = None;
-    let drained = drain(&mut |frame| {
-        let sink = deliver(frame);
-        if fed.is_none() {
-            fed = sink;
-        }
-    });
-    if let Some(sink) = fed {
-        sink.on_batch_end();
-    }
-    drained
-}
-
-/// One relay from the gateway socket to the guest, run on the reader thread.
-///
-/// The relay owns the socket's read side, the frame parser and the receive
-/// buffer for as long as it runs.
-pub(crate) struct GatewayRelay {
-    reader: UnixStream,
-    frames: GatewayFrames,
-    buf: Vec<u8>,
-}
-
-impl GatewayRelay {
-    /// Creates a relay over `reader`, the read side of the gateway socket.
-    #[must_use]
-    pub(crate) fn new(reader: UnixStream) -> Self {
-        Self {
-            reader,
-            frames: GatewayFrames::default(),
-            buf: vec![0u8; MAX_FRAME_LEN],
-        }
-    }
-
-    /// Relays frames to `deliver` until the gateway closes or the stop is
-    /// requested.
-    ///
-    /// After each wakeup it receives what the socket holds without blocking and
-    /// hands every complete frame to `deliver`. At most [`DRAIN_BURST`]
-    /// receives run per wakeup, so a stop request is seen between bursts
-    /// however long the traffic lasts. `deliver` returns the sink a frame fed,
-    /// for [`relay_burst`] to end its batch. The socket is shut down as the
-    /// relay ends, whatever ended it, so the device's next write fails instead
-    /// of blocking on a peer nobody reads anymore. macOS refuses the shutdown
-    /// once the peer has half-closed, so a gateway that stops sending but keeps
-    /// the socket open still accepts the device's writes there until its buffer
-    /// fills.
-    ///
-    /// # Errors
-    ///
-    /// Errors when the gateway sends a frame above [`MAX_FRAME_LEN`] or the
-    /// socket fails. A gateway that closes the connection ends the relay with
-    /// `Ok(())`.
-    pub(crate) fn run(
-        &mut self,
-        stop: &crate::teardown::StopToken,
-        mut deliver: impl FnMut(&[u8]) -> Option<Arc<dyn IoSink>>,
-    ) -> io::Result<()> {
-        use std::os::fd::AsFd;
-        let relayed = loop {
-            match stop.wait(self.reader.as_fd()) {
-                Ok(true) => {}
-                Ok(false) => break Ok(()),
-                Err(e) => break Err(e),
-            }
-            match relay_burst(&mut deliver, |deliver| self.drain_burst(deliver)) {
-                Ok(ControlFlow::Continue(())) => {}
-                Ok(ControlFlow::Break(())) => break Ok(()),
-                Err(e) => break Err(e),
-            }
-        };
-        let _ = self.reader.shutdown(std::net::Shutdown::Both);
-        relayed
-    }
-
-    /// Receives up to [`DRAIN_BURST`] times and hands every complete frame to
-    /// `deliver`.
-    ///
-    /// Returns `Break` when the gateway has closed the connection.
-    ///
-    /// # Errors
-    ///
-    /// Errors when the gateway sends a frame above [`MAX_FRAME_LEN`] or the
-    /// socket fails.
-    fn drain_burst(&mut self, mut deliver: impl FnMut(&[u8])) -> io::Result<ControlFlow<()>> {
-        for _ in 0..DRAIN_BURST {
-            match try_recv(&self.reader, &mut self.buf) {
-                Ok(0) => return Ok(ControlFlow::Break(())),
-                Ok(n) => self.frames.push(&self.buf[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
-            while let Some(frame) = self.frames.next_frame()? {
-                deliver(frame);
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-}
-
-/// One relay from the tap to the guest, run on the reader thread.
-///
-/// One `read` returns exactly one frame, preceded by the `virtio_net_hdr` the
-/// tap was created with, which [`tap::strip_vnet_hdr`] drops before delivery.
-/// The read buffer is [`MAX_FRAME_LEN`] bytes, so the tap accepts `NET_HDR_LEN`
-/// bytes less than the gateway.
-#[cfg(target_os = "linux")]
-pub(crate) struct TapRelay {
-    reader: File,
-    buf: Vec<u8>,
-}
-
-#[cfg(target_os = "linux")]
-impl TapRelay {
-    /// Creates a relay over `reader`, a non-blocking clone of the tap.
-    #[must_use]
-    pub(crate) fn new(reader: File) -> Self {
-        Self {
-            reader,
-            buf: vec![0u8; MAX_FRAME_LEN],
-        }
-    }
-
-    /// Relays frames to `deliver` until the tap is gone or the stop is
-    /// requested.
-    ///
-    /// After each wakeup it reads until the queue is empty or until it has read
-    /// [`DRAIN_BURST`] frames, so a burst costs one `poll` and a stop request
-    /// is still seen while frames keep arriving. `deliver` returns the sink a
-    /// frame fed, for [`relay_burst`] to end its batch.
-    ///
-    /// # Errors
-    ///
-    /// Errors when a read fails with anything but `WouldBlock`. A read of zero
-    /// bytes means the tap is gone and ends the relay with `Ok(())`.
-    pub(crate) fn run(
-        &mut self,
-        stop: &crate::teardown::StopToken,
-        mut deliver: impl FnMut(&[u8]) -> Option<Arc<dyn IoSink>>,
-    ) -> io::Result<()> {
-        use std::os::fd::AsFd;
-        loop {
-            if !stop.wait(self.reader.as_fd())? {
-                return Ok(());
-            }
-            if relay_burst(&mut deliver, |deliver| self.drain_burst(deliver))?.is_break() {
-                return Ok(());
-            }
-        }
-    }
-
-    /// Reads up to [`DRAIN_BURST`] frames and hands each to `deliver`.
-    ///
-    /// Returns `Break` when the tap is gone.
-    ///
-    /// # Errors
-    ///
-    /// Errors when a read fails with anything but `WouldBlock`.
-    fn drain_burst(&mut self, mut deliver: impl FnMut(&[u8])) -> io::Result<ControlFlow<()>> {
-        use std::io::Read;
-        for _ in 0..DRAIN_BURST {
-            let n = match self.reader.read(&mut self.buf) {
-                Ok(0) => return Ok(ControlFlow::Break(())),
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            };
-            if let Some(frame) = tap::strip_vnet_hdr(&self.buf, n) {
-                deliver(frame);
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
 }
 
 /// A virtio-net device with a user-space capture backend.
@@ -1178,153 +852,14 @@ impl virtio::Device for VirtioNet {
     }
 }
 
-// --- packet construction helpers ---------------------------------------------
-
-fn eth_frame(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(14 + payload.len());
-    f.extend_from_slice(&dst);
-    f.extend_from_slice(&src);
-    f.extend_from_slice(&ethertype.to_be_bytes());
-    f.extend_from_slice(payload);
-    f
-}
-
-fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]) -> Vec<u8> {
-    let total = 20 + payload.len();
-    let mut h = vec![0u8; 20];
-    h[0] = 0x45; // version 4, IHL 5
-    h[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-    h[8] = 64; // TTL
-    h[9] = proto;
-    h[12..16].copy_from_slice(&src.octets());
-    h[16..20].copy_from_slice(&dst.octets());
-    let ck = checksum16(&h);
-    h[10..12].copy_from_slice(&ck.to_be_bytes());
-    h.extend_from_slice(payload);
-    h
-}
-
-/// UDP datagram with a zero checksum (permitted for IPv4).
-fn udp_datagram(src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
-    let len = 8 + payload.len();
-    let mut u = vec![0u8; 8];
-    u[0..2].copy_from_slice(&src_port.to_be_bytes());
-    u[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    u[4..6].copy_from_slice(&(len as u16).to_be_bytes());
-    u.extend_from_slice(payload);
-    u
-}
-
-/// One's-complement 16-bit checksum (IPv4 / ICMP).
-fn checksum16(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
-        i += 2;
-    }
-    if i < data.len() {
-        sum += u32::from(data[i]) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-/// The stderr line for a guest's DNS query.
-///
-/// The name is the guest's bytes, and stderr is often the operator's
-/// terminal, where an ESC or BEL in a label would act as an escape sequence.
-/// The name is printed escaped, so the line holds printable ASCII and the
-/// CR LF around it. The ledger and the host lookup take the name as is.
-fn dns_query_line(name: &str) -> String {
-    format!("\r\n[virtio-net] dns query {}\r\n", name.escape_default())
-}
-
-/// Parses a DNS name starting at `off`, returning the dotted name and the
-/// offset just past the question's type+class fields.
-fn parse_dns_name(msg: &[u8], off: usize) -> Option<(String, usize)> {
-    let mut name = String::new();
-    let mut i = off;
-    while i < msg.len() {
-        let len = msg[i] as usize;
-        if len == 0 {
-            i += 1;
-            break;
-        }
-        if len & 0xc0 != 0 {
-            return None; // compression not expected in a question
-        }
-        i += 1;
-        let end = i + len;
-        let label = msg.get(i..end)?;
-        if !name.is_empty() {
-            name.push('.');
-        }
-        name.push_str(&String::from_utf8_lossy(label));
-        i = end;
-    }
-    // A question is the name followed by QTYPE and QCLASS. Report the end
-    // only when those four bytes are really there: the caller slices the
-    // question out of the message with this offset, so a name that runs to
-    // the end of a truncated message would take the slice past it.
-    let qend = i.checked_add(4)?;
-    if qend > msg.len() {
-        return None;
-    }
-    Some((name, qend))
-}
-
-/// Best-effort TLS SNI from a TCP payload that begins with a TLS ClientHello.
-/// Fully bounds-checked: any inconsistency (including a ClientHello split
-/// across TCP segments) returns `None` rather than misreading.
-fn parse_tls_sni(rec: &[u8]) -> Option<String> {
-    // TLS record: content_type(1)=0x16 handshake, version(2), length(2).
-    if rec.len() < 5 || rec[0] != 0x16 {
-        return None;
-    }
-    let body = rec.get(5..)?;
-    // Handshake: msg_type(1)=0x01 ClientHello, length(3).
-    if body.len() < 4 || body[0] != 0x01 {
-        return None;
-    }
-    // Skip: handshake header(4) + client_version(2) + random(32).
-    let mut p = 4usize.checked_add(2 + 32)?;
-    let sid = *body.get(p)? as usize; // session_id
-    p = p.checked_add(1 + sid)?;
-    let cs = u16::from_be_bytes([*body.get(p)?, *body.get(p + 1)?]) as usize; // cipher suites
-    p = p.checked_add(2 + cs)?;
-    let cm = *body.get(p)? as usize; // compression methods
-    p = p.checked_add(1 + cm)?;
-    let ext_total = u16::from_be_bytes([*body.get(p)?, *body.get(p + 1)?]) as usize;
-    p += 2;
-    let ext_end = p.checked_add(ext_total)?.min(body.len());
-    while p + 4 <= ext_end {
-        let etype = u16::from_be_bytes([body[p], body[p + 1]]);
-        let elen = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
-        let data = body.get(p + 4..p + 4 + elen)?;
-        if etype == 0 {
-            // server_name extension: list_len(2), name_type(1), name_len(2),
-            // name.
-            if data.len() >= 5 && data[2] == 0 {
-                let nlen = u16::from_be_bytes([data[3], data[4]]) as usize;
-                let name = data.get(5..5 + nlen)?;
-                if !name.is_empty() && name.iter().all(u8::is_ascii_graphic) {
-                    return Some(String::from_utf8_lossy(name).into_owned());
-                }
-            }
-            return None;
-        }
-        p += 4 + elen;
-    }
-    None
-}
-
 // The tests bind and remove gateway sockets of their own; see clippy.toml.
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use super::super::gateway::{try_recv, GatewayFrames};
+    use super::super::packet::*;
+    use super::super::relay::*;
+    use super::super::stub::*;
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, CountingTrigger, Driver, Rings};
     use crate::devices::virtio::mmio::{INTERRUPT_ACK, INTERRUPT_STATUS};
@@ -2243,46 +1778,6 @@ mod tests {
         );
     }
 
-    /// A guest chooses the bytes of a DNS label, and the query name is
-    /// printed to stderr. Between its CR LF the line must hold printable ASCII
-    /// only, so a label holding an escape sequence cannot reach the operator's
-    /// terminal as one.
-    #[test]
-    fn dns_name_is_printed_escaped() {
-        let labels: [&[u8]; 4] = [
-            b"\x1b]52;c;ZWNobyBwd25lZA==\x07",
-            b"\x1b]0;title\x07",
-            b"\x1bc\x1b[1;37;41m banner \x1b[0m",
-            b"\xc2\x9b6n\x9d",
-        ];
-        for label in labels {
-            let mut m = vec![0u8; 12];
-            m.push(label.len() as u8);
-            m.extend_from_slice(label);
-            m.push(0);
-            m.extend_from_slice(&[0, 1, 0, 1]);
-            let (name, _) = parse_dns_name(&m, 12).unwrap();
-            let line = dns_query_line(&name);
-            let body = line.trim_matches(['\r', '\n']);
-            assert!(body.bytes().all(|b| (0x20..0x7f).contains(&b)), "{line:?}");
-        }
-    }
-
-    #[test]
-    fn dns_name_parse() {
-        // "example.com" question: 7 example 3 com 0, then type(2)+class(2).
-        let mut m = vec![0u8; 12];
-        m.extend_from_slice(&[7]);
-        m.extend_from_slice(b"example");
-        m.push(3);
-        m.extend_from_slice(b"com");
-        m.push(0);
-        m.extend_from_slice(&[0, 1, 0, 1]);
-        let (name, end) = parse_dns_name(&m, 12).unwrap();
-        assert_eq!(name, "example.com");
-        assert_eq!(end, m.len());
-    }
-
     /// A descriptor length is guest-controlled, and the transmit path sized
     /// an allocation from it directly. A chain that claims more than the
     /// device could ever send must be refused before anything is allocated.
@@ -2342,56 +1837,6 @@ mod tests {
 
         let mut net = VirtioNet::new();
         assert_eq!(net.handle_dns(1234, &truncated), None);
-    }
-
-    #[test]
-    fn tls_sni_extracted_from_client_hello() {
-        // Build a minimal ClientHello for "example.com" with only the SNI ext.
-        let host = b"example.com";
-        let mut sni_ext = Vec::new();
-        sni_ext.extend_from_slice(&(host.len() as u16 + 3).to_be_bytes()); // list len
-        sni_ext.push(0); // name type = host_name
-        sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
-        sni_ext.extend_from_slice(host);
-        let mut ext = Vec::new();
-        ext.extend_from_slice(&0u16.to_be_bytes()); // ext type 0 (server_name)
-        ext.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
-        ext.extend_from_slice(&sni_ext);
-
-        let mut hs = Vec::new();
-        hs.extend_from_slice(&[0x03, 0x03]); // client_version
-        hs.extend_from_slice(&[0u8; 32]); // random
-        hs.push(0); // session_id len
-        hs.extend_from_slice(&2u16.to_be_bytes()); // cipher suites len
-        hs.extend_from_slice(&[0x13, 0x01]); // one suite
-        hs.push(1); // compression methods len
-        hs.push(0); // null compression
-        hs.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-        hs.extend_from_slice(&ext);
-
-        let mut body = vec![0x01]; // ClientHello
-        let l = hs.len();
-        body.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8]);
-        body.extend_from_slice(&hs);
-
-        let mut rec = vec![0x16, 0x03, 0x01]; // handshake, TLS 1.0 record
-        rec.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        rec.extend_from_slice(&body);
-
-        assert_eq!(parse_tls_sni(&rec).as_deref(), Some("example.com"));
-        // Not a handshake / truncated -> None, never a panic.
-        assert_eq!(parse_tls_sni(&[0x17, 0x03, 0x03, 0, 0]), None);
-        assert_eq!(parse_tls_sni(&rec[..20]), None);
-    }
-
-    #[test]
-    fn ip_checksum_matches_known() {
-        // A header whose checksum field is zeroed; result is non-zero.
-        let mut h = vec![0u8; 20];
-        h[0] = 0x45;
-        h[2..4].copy_from_slice(&40u16.to_be_bytes());
-        h[9] = 6;
-        assert_ne!(checksum16(&h), 0);
     }
 
     #[test]
