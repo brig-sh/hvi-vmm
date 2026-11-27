@@ -47,6 +47,7 @@ use crate::devices::virtio::{
     self, read_config_bytes, DescriptorChain, DeviceState, Queue, QUEUE_MAX_SIZE,
 };
 use crate::memory::{read_vectored_at_volatile, write_vectored_at_volatile, GuestRam, IOV_MAX};
+use crate::LOG_PREFIX;
 
 /// How many virtio-fs chains a vCPU services in its own exit before handing the
 /// rest to the device's worker thread.
@@ -392,6 +393,28 @@ struct FileHandle {
 }
 
 impl FileHandle {
+    /// Returns a handle on `file` for `node`, with no tmpfile to remove and no
+    /// lock made through it.
+    fn new(
+        file: File,
+        writable: bool,
+        open_flags: u32,
+        attrs: HandleAttrs,
+        path: PathBuf,
+        node: u64,
+    ) -> Self {
+        Self {
+            file,
+            writable,
+            open_flags,
+            attrs,
+            path,
+            temporary_path: None,
+            node,
+            locked: false,
+        }
+    }
+
     /// Returns the host file behind a tmpfile the guest never linked, or
     /// `None` when this handle holds none.
     fn temporary(self) -> Option<PathBuf> {
@@ -554,7 +577,7 @@ const READAHEAD_MAX_DIRS: usize = 256;
 ///
 /// A queued directory holds its parent's descriptor, shared with its siblings,
 /// so this also bounds the descriptors the queue holds. They are not in the
-/// descriptor budget; see [`READAHEAD_DESCRIPTORS`].
+/// descriptor budget; see [`UNBUDGETED_DESCRIPTORS`].
 const READAHEAD_MAX_QUEUED: usize = 64;
 
 /// Subdirectories a worker queues from one directory it prepared, the first
@@ -572,11 +595,14 @@ const READAHEAD_DEPTH: u8 = 3;
 /// three: one falls behind a walk, three take CPU from the vCPUs.
 const READAHEAD_WORKERS: usize = 2;
 
-/// The most descriptors one export's readahead holds outside the descriptor
-/// budget: a parent descriptor for each queued directory, and two for each
-/// worker while it opens a directory. `fdlimit::vmm_reserve` leaves room for
-/// them.
-pub(crate) const READAHEAD_DESCRIPTORS: usize = READAHEAD_MAX_QUEUED + 2 * READAHEAD_WORKERS;
+/// The most descriptors one export holds outside the descriptor budget.
+///
+/// They are its root, the two ends of the pipe that wakes its worker, a parent
+/// for each directory queued for readahead, two for each readahead worker while
+/// it opens a directory, and four for the request being served. A SETATTR that
+/// truncates a file by name holds that many: the directory it walked to, a
+/// duplicate of it, the file, and the file opened for the truncate.
+pub(crate) const UNBUDGETED_DESCRIPTORS: usize = 7 + READAHEAD_MAX_QUEUED + 2 * READAHEAD_WORKERS;
 
 /// How long a thread spins before it parks. A parked thread on macOS wakes
 /// tens of microseconds after it is signaled, which is longer than a small
@@ -1208,32 +1234,38 @@ pub(crate) fn sync_volume(fd: BorrowedFd<'_>) -> io::Result<()> {
     }
 }
 
-/// The descriptors one export keeps only for speed: the parked ones, which
-/// the guest closed and may open again.
+/// The descriptors one export keeps only for speed, which the guest closed and
+/// may open again.
 ///
-/// Kept apart from the device, under a lock of their own, so another export
-/// of the same VM can close them when the VM's budget is spent. That lock is
-/// a leaf: nothing else is locked while it is held, so taking it from another
-/// export's request cannot deadlock against this export's.
+/// The cache is kept apart from the device, under a lock of its own, so another
+/// export of the same VM can close the descriptors when the VM's budget is
+/// spent. That lock is a leaf: nothing else is locked while it is held, so
+/// taking it from another export's request cannot deadlock against this
+/// export's.
+///
+/// The cache closes no descriptor itself. It returns each one it gives up, and
+/// the caller drops it after it has released the lock, so a slow `close` holds
+/// up no other export.
 struct ParkedCache {
     /// The parked descriptors, by node.
     map: HashMap<u64, ParkedFd>,
-    /// Park order, oldest first, so eviction has something to pick. Each entry
-    /// carries the stamp it was pushed at, as `DirCache::lru` does.
+    /// The park order, oldest first, which eviction takes from.
     ///
+    /// Each entry carries the stamp it was pushed at, as `DirCache::lru` does.
     /// Entries are left behind when a descriptor is taken or dropped, because
-    /// removing one by value is a scan of the whole queue, and this is the path
-    /// a build spends its requests on. Most of a build's opens are served from
-    /// here, and a scan of every parked entry on each of them costs more than
-    /// the host open it replaces. The stamp is what separates a live entry
-    /// from one the node has been parked past, so eviction drops the stale
-    /// ones rather than closing a descriptor that has since been re-parked.
+    /// removing one by value is a scan of the whole queue. Most of a build's
+    /// opens are served from here, and a scan of every parked entry on each of
+    /// them costs more than the host open it replaces. The stamp is what
+    /// separates a live entry from one the node has been parked past, so
+    /// eviction drops the stale ones rather than closing a descriptor that has
+    /// since been re-parked.
     order: VecDeque<(u64, u64)>,
     /// Stamp counter for `order`.
     ticks: u64,
-    /// How many descriptors may sit parked at once. They are host descriptors
-    /// like any other, so they count against the same budget as the guest's
-    /// own handles rather than adding to it.
+    /// How many descriptors may sit parked at once.
+    ///
+    /// They are host descriptors like any other, so they count against the same
+    /// budget as the guest's own handles rather than adding to it.
     limit: usize,
 }
 
@@ -1251,15 +1283,19 @@ impl ParkedCache {
         self.map.len()
     }
 
-    /// Parks `file` for `node`, evicting the oldest while the cache is full.
-    fn insert(&mut self, node: u64, flags: u32, attrs: HandleAttrs, file: File) {
-        self.map.remove(&node);
-        if self.limit == 0 {
-            return;
-        }
-        while self.map.len() >= self.limit {
-            if !self.evict_one() {
-                return;
+    /// Parks `file` for `node`.
+    ///
+    /// Returns the descriptor that had to go: the one `node` had parked before,
+    /// or else the oldest when the cache is full. A cache with a limit of zero
+    /// returns `file` itself. The cache never holds more than its limit, so
+    /// taking out `node`'s own descriptor or one eviction always makes room.
+    #[must_use]
+    fn insert(&mut self, node: u64, flags: u32, attrs: HandleAttrs, file: File) -> Option<File> {
+        let mut evicted = self.remove(node);
+        if evicted.is_none() && self.map.len() >= self.limit {
+            evicted = self.evict_one();
+            if evicted.is_none() {
+                return Some(file);
             }
         }
         self.ticks += 1;
@@ -1275,30 +1311,50 @@ impl ParkedCache {
         );
         self.order.push_back((node, tick));
         self.compact();
+        evicted
     }
 
-    /// Drops the oldest parked descriptor. Returns whether one went.
-    fn evict_one(&mut self) -> bool {
+    /// Takes the descriptor parked for `node` out of the cache.
+    #[must_use]
+    fn remove(&mut self, node: u64) -> Option<File> {
+        self.map.remove(&node).map(|parked| parked.file)
+    }
+
+    /// Takes the descriptor parked for `node` out of the cache, but only if
+    /// `predicate` returns `true` for it.
+    #[must_use]
+    fn take_if(
+        &mut self,
+        node: u64,
+        predicate: impl FnOnce(&ParkedFd) -> bool,
+    ) -> Option<ParkedFd> {
+        if !predicate(self.map.get(&node)?) {
+            return None;
+        }
+        self.map.remove(&node)
+    }
+
+    /// Takes the oldest parked descriptor out of the cache.
+    #[must_use]
+    fn evict_one(&mut self) -> Option<File> {
         while let Some((node, tick)) = self.order.pop_front() {
             // An appearance the node has since been parked past is not its
             // place in the order, so it says nothing about what to evict.
             if self.map.get(&node).map(|p| p.tick) != Some(tick) {
                 continue;
             }
-            drop(self.map.remove(&node));
-            return true;
+            return self.remove(node);
         }
-        false
+        None
     }
 
-    /// Drops the older half, and one at least when there is one. Returns
-    /// whether any went.
-    fn evict_half(&mut self) -> bool {
-        let mut closed = false;
-        for _ in 0..self.map.len().div_ceil(2) {
-            closed |= self.evict_one();
-        }
-        closed
+    /// Takes the older half of the parked descriptors out of the cache, rounded
+    /// up.
+    #[must_use]
+    fn evict_half(&mut self) -> Vec<File> {
+        (0..self.map.len().div_ceil(2))
+            .map_while(|_| self.evict_one())
+            .collect()
     }
 
     /// Drops the appearances nodes have been parked past, once they outnumber
@@ -1318,22 +1374,59 @@ impl ParkedCache {
             .collect();
     }
 
-    fn clear(&mut self) {
-        self.map.clear();
+    /// Takes every parked descriptor out of the cache.
+    #[must_use]
+    fn clear(&mut self) -> Vec<File> {
         self.order.clear();
+        self.map.drain().map(|(_, parked)| parked.file).collect()
+    }
+}
+
+/// An export's parked cache, locked. It stores the cache's length in the export
+/// when it unlocks, so that length can be read without the lock.
+struct ParkedGuard<'a> {
+    cache: MutexGuard<'a, ParkedCache>,
+    len: &'a AtomicUsize,
+}
+
+impl std::ops::Deref for ParkedGuard<'_> {
+    type Target = ParkedCache;
+
+    fn deref(&self) -> &ParkedCache {
+        &self.cache
+    }
+}
+
+impl std::ops::DerefMut for ParkedGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ParkedCache {
+        &mut self.cache
+    }
+}
+
+impl Drop for ParkedGuard<'_> {
+    fn drop(&mut self) {
+        self.len.store(self.cache.len(), Ordering::Relaxed);
     }
 }
 
 /// What one export holds, as the other exports of its VM see it.
 struct ExportDescriptors {
-    /// The descriptors the export holds that only it can close: open file
-    /// and directory handles and cached directories. Published by the export
-    /// after each request, so another export reading it sees a count at most
-    /// one request old.
+    /// The number of descriptors only this export can close.
+    ///
+    /// They are its open file and directory handles, its cached directories,
+    /// and one that a request has made room for or taken out of `parked`, until
+    /// the request ends. The export stores it during each request, so another
+    /// export reads a count at most one request old.
     exclusive: AtomicUsize,
     /// The descriptors the export keeps for speed, which any export of the VM
     /// may close.
     parked: Mutex<ParkedCache>,
+    /// The number of descriptors in `parked`, stored each time its lock is
+    /// released.
+    ///
+    /// The budget is summed from it, so an open that the budget gates takes no
+    /// export's parked lock to count.
+    parked_len: AtomicUsize,
 }
 
 impl ExportDescriptors {
@@ -1341,66 +1434,84 @@ impl ExportDescriptors {
         Self {
             exclusive: AtomicUsize::new(0),
             parked: Mutex::new(ParkedCache::new(parked_limit)),
+            parked_len: AtomicUsize::new(0),
         }
     }
 
-    /// The parked cache. A panic while it was held left a cache of open
-    /// descriptors and nothing half-written that matters, so poison is
-    /// ignored.
-    fn lock_parked(&self) -> MutexGuard<'_, ParkedCache> {
-        self.parked.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Locks the parked cache.
+    ///
+    /// A guard taken inside an expression lives to the end of that statement,
+    /// so a descriptor the cache gives up there closes under the lock. Code
+    /// that takes descriptors out uses [`with_parked`](Self::with_parked).
+    ///
+    /// A panic while it was locked left a cache of open descriptors and nothing
+    /// half-written that matters, so poison is ignored.
+    fn lock_parked(&self) -> ParkedGuard<'_> {
+        ParkedGuard {
+            cache: self.parked.lock().unwrap_or_else(PoisonError::into_inner),
+            len: &self.parked_len,
+        }
     }
 
+    /// Runs `f` on the locked parked cache.
+    ///
+    /// The lock is released before `f`'s result is returned, so the descriptors
+    /// `f` gives up close outside the lock.
+    fn with_parked<R>(&self, f: impl FnOnce(&mut ParkedCache) -> R) -> R {
+        f(&mut self.lock_parked())
+    }
+
+    /// Returns how many descriptors the export holds, as last stored.
     fn held_count(&self) -> usize {
-        self.exclusive.load(Ordering::Relaxed) + self.lock_parked().len()
+        self.exclusive.load(Ordering::Relaxed) + self.parked_len.load(Ordering::Relaxed)
     }
 }
 
 /// The host descriptors one VM's exports may hold between them.
 ///
 /// The descriptor table is the process's, and one hvi process is one VM. A
-/// budget per export would let a VM with a root filesystem export and a
-/// project export ask for twice what the process can hold, and the export
-/// that met the host's limit could not make the other give anything back. So
-/// every export counts against one limit, and an export that needs room can
-/// close what another keeps only for speed.
+/// budget per export would let a VM with a root filesystem export and a project
+/// export ask for twice what the process can hold, and the export that met the
+/// host's limit could not make the other close anything. So every export counts
+/// against one limit, and an export that needs room can close what another
+/// keeps only for speed.
 pub(crate) struct DescriptorBudget {
     /// The most descriptors the exports may hold together, fixed when the VM
-    /// starts. An atomic only so a test can set a small one on a device it
-    /// has already built.
-    limit: AtomicUsize,
-    /// Every export drawing on this budget. Locked before an export's parked
-    /// cache and never after one, so the order is always the same.
+    /// starts.
+    limit: usize,
+    /// Every export that draws on this budget.
+    ///
+    /// It is locked before an export's parked cache and never after one, so the
+    /// order is always the same.
     exports: Mutex<Vec<Arc<ExportDescriptors>>>,
     /// Whether the budget has refused a request, so that is logged once.
     refused: AtomicBool,
 }
 
 impl DescriptorBudget {
-    pub(crate) fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit: AtomicUsize::new(limit),
+    /// Returns a budget of `limit` descriptors that no export draws on yet.
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
             exports: Mutex::new(Vec::new()),
             refused: AtomicBool::new(false),
-        })
+        }
     }
 
-    /// Logs the first refusal, so the operator of a guest that sees ENFILE
-    /// can tell which limit it met and what raises it.
+    /// Logs the first refusal, so the operator of a guest that sees ENFILE can
+    /// tell which limit it met and what raises it.
     fn log_refusal(&self) {
         if !self.refused.swap(true, Ordering::Relaxed) {
-            // stderrln!, not eprintln!: a failed write to stderr must not
-            // abort the VM.
             stderrln!(
-                "{} virtio-fs: the VM's exports hold their whole descriptor budget of {}, \
-                 so the guest's opens get ENFILE until it closes some; a higher open-file \
-                 limit or kern.maxfilesperproc raises it",
-                crate::LOG_PREFIX,
-                self.limit()
+                "{LOG_PREFIX} virtio-fs: the VM's exports reached their budget of {} open \
+                 files, and an open got ENFILE; a higher open-file limit or \
+                 kern.maxfilesperproc raises the budget",
+                self.limit
             );
         }
     }
 
+    /// Locks the list of exports.
     fn exports(&self) -> MutexGuard<'_, Vec<Arc<ExportDescriptors>>> {
         self.exports.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1409,16 +1520,12 @@ impl DescriptorBudget {
         self.exports().push(export);
     }
 
+    /// Returns the most descriptors the VM's exports may hold together.
     pub(crate) fn limit(&self) -> usize {
-        self.limit.load(Ordering::Relaxed)
+        self.limit
     }
 
-    #[cfg(test)]
-    fn set_limit(&self, limit: usize) {
-        self.limit.store(limit, Ordering::Relaxed);
-    }
-
-    /// The descriptors every export of the VM holds together.
+    /// Returns how many descriptors the VM's exports hold together.
     fn held_count(&self) -> usize {
         self.exports()
             .iter()
@@ -1426,24 +1533,65 @@ impl DescriptorBudget {
             .sum()
     }
 
-    /// Closes the oldest parked descriptor of some export other than `own`.
-    /// Returns whether one went.
-    fn evict_other(&self, own: &Arc<ExportDescriptors>) -> bool {
-        self.exports()
-            .iter()
-            .filter(|export| !Arc::ptr_eq(export, own))
-            .any(|export| export.lock_parked().evict_one())
-    }
-
-    /// Closes the older half of every other export's parked descriptors.
-    /// Returns whether any went.
-    fn shrink_others(&self, own: &Arc<ExportDescriptors>) -> bool {
-        let mut closed = false;
-        for export in self.exports().iter() {
-            if !Arc::ptr_eq(export, own) {
-                closed |= export.lock_parked().evict_half();
+    /// Closes parked descriptors until the budget has room for one more.
+    ///
+    /// Returns whether the budget has room. `own` holds `exclusive` descriptors
+    /// that only it can close. Its own parked descriptors are closed first,
+    /// then the other exports', one at a time and only while the budget is
+    /// spent.
+    fn reclaim(&self, own: &Arc<ExportDescriptors>, exclusive: usize) -> bool {
+        own.exclusive.store(exclusive, Ordering::Relaxed);
+        while self.held_count() >= self.limit {
+            let evicted = own.with_parked(ParkedCache::evict_one);
+            if evicted.is_none() && !self.evict_other(own) {
+                return false;
             }
         }
+        true
+    }
+
+    /// Closes the oldest parked descriptor of an export other than `own`.
+    ///
+    /// Returns whether it closed one. The export with the most parked gives one
+    /// up first, so no export loses its whole cache before another has lost
+    /// any.
+    fn evict_other(&self, own: &Arc<ExportDescriptors>) -> bool {
+        let evicted = {
+            let exports = self.exports();
+            let others = || exports.iter().filter(|export| !Arc::ptr_eq(export, own));
+            // When no other export has anything parked, none of their locks is
+            // taken.
+            let Some(most) = others()
+                .max_by_key(|export| export.parked_len.load(Ordering::Relaxed))
+                .filter(|export| export.parked_len.load(Ordering::Relaxed) > 0)
+            else {
+                return false;
+            };
+            most.with_parked(ParkedCache::evict_one)
+                // The count is read without the lock, so the export it names
+                // can have nothing parked while another still has.
+                .or_else(|| others().find_map(|export| export.with_parked(ParkedCache::evict_one)))
+        };
+        // Closed here, after both locks are released.
+        evicted.is_some()
+    }
+
+    /// Closes the older half of every export's parked descriptors, rounded up.
+    ///
+    /// Returns whether it closed any.
+    fn shrink_parked(&self) -> bool {
+        let evicted: Vec<File> = {
+            let exports = self.exports();
+            exports
+                .iter()
+                .flat_map(|export| export.with_parked(ParkedCache::evict_half))
+                .collect()
+        };
+        let closed = !evicted.is_empty();
+        // Closed here, after the locks are released: half a cache can be
+        // thousands of descriptors, and every other export's opens would wait
+        // on the lock meanwhile.
+        drop(evicted);
         closed
     }
 }
@@ -1532,14 +1680,20 @@ pub struct VirtioFs {
     own: Arc<ExportDescriptors>,
     /// The budget this export draws on with the VM's other exports.
     ///
-    /// Each OPEN, CREATE and TMPFILE pins a host `File` in `handles`,
-    /// released only when the guest sends RELEASE, and each OPENDIR one in
+    /// Each OPEN, CREATE and TMPFILE holds a host `File` in `handles`, released
+    /// only when the guest sends RELEASE, and each OPENDIR one in
     /// `dir_handles`, released by RELEASEDIR. Without a limit the guest alone
-    /// would decide how much of the process's descriptor table it spends.
-    /// See [`fdlimit::guest_handle_budget`] for why the number is derived
-    /// rather than written down, and [`DescriptorBudget`] for why it is
-    /// shared.
+    /// would decide how many of the process's descriptors it takes. See
+    /// [`fdlimit::process_budget`] for why the number is derived and not
+    /// written down, and [`DescriptorBudget`] for why it is shared.
     budget: Arc<DescriptorBudget>,
+    /// Whether the request holds a descriptor that no handle or cache counts.
+    ///
+    /// The descriptor is one the request made room for, or a parked one it took
+    /// out to check. The flag stays set until the request ends, also after the
+    /// descriptor has become a handle; a parked one that fails its check clears
+    /// it. A directory the same request resolves is not cached into that room.
+    claimed: bool,
     /// The most handles this export has held at once, for the report when the
     /// VM stops. The issue asks for this before any limit is tightened: a
     /// number chosen without knowing what a real build needs is a number that
@@ -1657,13 +1811,11 @@ impl VirtioFs {
         );
         let mut inode_ids = HashMap::new();
         inode_ids.insert((root_meta.dev(), root_meta.ino()), FUSE_ROOT_ID);
-        // A budget of its own until `join_budget` gives it the VM's. The
-        // parked cache is a quarter of it: enough for the working set of
-        // headers a compiler reopens, small enough that the guest can still
-        // hold the handles it is entitled to.
-        let limit = fdlimit::guest_handle_budget(fdlimit::vmm_reserve(1, false));
-        let own = Arc::new(ExportDescriptors::new(limit / 4));
-        let budget = DescriptorBudget::new(limit);
+        // A budget of its own until `join_budget` gives it the VM's.
+        let limit =
+            fdlimit::process_budget(fdlimit::usable_limit(), fdlimit::vmm_reserve(0, 1, false));
+        let own = Arc::new(ExportDescriptors::new(parked_limit(limit)));
+        let budget = Arc::new(DescriptorBudget::new(limit));
         budget.register(Arc::clone(&own));
         Ok(Self {
             root,
@@ -1690,6 +1842,7 @@ impl VirtioFs {
             next_handle: 1,
             own,
             budget,
+            claimed: false,
             parked_hits: 0,
             parked_misses: 0,
             peak_handles: 0,
@@ -1831,8 +1984,8 @@ impl VirtioFs {
         self.state = DeviceState::Inactive;
         self.pending_wake = None;
         self.notified.store(0, Ordering::Release);
-        // Drained first: removing each tmpfile resolves through the
-        // descriptor cache, which is this device's to borrow.
+        // The handles are drained first, because removing a tmpfile borrows the
+        // whole device to resolve its directory.
         let handles: Vec<FileHandle> = self.handles.drain().map(|(_, handle)| handle).collect();
         for handle in handles {
             let _ = self.remove_temporary(handle);
@@ -2227,6 +2380,9 @@ impl VirtioFs {
             self.note_op_time(opcode, op_start);
             return Vec::new();
         }
+        // The guest can rename a path between two requests, so a walk left in
+        // `scratch` is not reused across them.
+        self.dirs.clear_scratch();
         let result = match opcode {
             INIT => self.init(payload),
             LOOKUP => self.lookup(nodeid, payload),
@@ -2300,6 +2456,7 @@ impl VirtioFs {
         if matches!(result, Err(EMFILE | ENFILE)) {
             self.shrink_caches();
         }
+        self.claimed = false;
         self.publish_exclusive();
         self.note_op_time(opcode, op_start);
         if self.lock_to_park.is_some() {
@@ -2313,17 +2470,20 @@ impl VirtioFs {
         }
     }
 
-    /// Closes half this export's parked descriptors and cached directories and
-    /// half the parked descriptors of the VM's other exports, oldest first, and
-    /// at least one of each where there is one. The device calls it after the
-    /// host refused a descriptor, and the guest gets that refusal either way.
+    /// Closes half this export's parked descriptors and half the parked
+    /// descriptors of the VM's other exports, oldest first, and at least one of
+    /// each where there is one. When no export has a descriptor parked, it
+    /// closes half this export's cached directories instead: a cached
+    /// directory saves a walk on every later request under it, where a parked
+    /// descriptor saves one host open. The device calls it after the host
+    /// refused a descriptor, and the guest gets that refusal either way.
     ///
-    /// The host refuses below the budget only when something the budget does
-    /// not count has taken the room: the rest of the VMM, another process
-    /// filling the system-wide table, or the descriptors of a program that
-    /// embeds hvi. The parked descriptors and cached directories are kept only
-    /// for speed, so closing them takes nothing the guest holds, and the
-    /// requests after the refusal find room.
+    /// The host refuses below the budget only for a cause that
+    /// [`fdlimit::vmm_reserve`] does not cover: another process has filled the
+    /// system-wide table, or a program that embeds hvi holds the room. The
+    /// parked descriptors and cached directories are kept only for speed, so
+    /// closing them takes nothing the guest holds, and the requests after the
+    /// refusal find room.
     ///
     /// Only half is closed, because the refusal says the table is full now, not
     /// how much room the next requests need. Closing all of both caches would
@@ -2334,12 +2494,9 @@ impl VirtioFs {
     /// [`READAHEAD_MAX_QUEUED`], few next to what the caches hold, and closing
     /// them would drop directories queued for the guest's walk.
     fn shrink_caches(&mut self) {
-        self.own.lock_parked().evict_half();
-        for _ in 0..self.dirs.held_count().div_ceil(2) {
-            self.dirs.evict_one();
+        if !self.budget.shrink_parked() {
+            self.dirs.evict_half();
         }
-        self.budget.shrink_others(&self.own);
-        self.publish_exclusive();
     }
 
     fn init(&self, input: &[u8]) -> Result<Vec<u8>, i32> {
@@ -2615,7 +2772,7 @@ impl VirtioFs {
                 let name = CString::new(relative.file_name().ok_or(EINVAL)?.as_bytes())
                     .map_err(|_| EINVAL)?;
                 let parent = relative.parent().unwrap_or(Path::new("")).to_owned();
-                Some((self.dirs.dir_fd_owned(&parent)?, name))
+                Some((self.dir_fd_owned(&parent)?, name))
             }
             None => None,
         };
@@ -3108,7 +3265,7 @@ impl VirtioFs {
         let open_flags = get_u32(input, 12).ok_or(EINVAL)?;
         let name = nul_name(input, 16)?;
         let path = self.child_path(parent, name)?;
-        // The handle pins a descriptor as an OPEN's does. Checked before the
+        // The handle holds a descriptor as an OPEN's does. Checked before the
         // file is made, so a refusal leaves nothing behind.
         self.try_reserve_descriptor()?;
         let host_mode = host_creation_mode(mode, false);
@@ -3127,14 +3284,9 @@ impl VirtioFs {
         let node = self.node_for(path.clone(), &meta);
         self.remember_lookup(node);
         let mut out = self.entry_out(node, &path, &meta);
-        let fh = self.insert_handle(
-            file,
-            flags & LINUX_O_ACCMODE != 0,
-            flags,
-            HandleAttrs::of(&meta),
-            path,
-            node,
-        );
+        let attrs = HandleAttrs::of(&meta);
+        let writable = flags & LINUX_O_ACCMODE != 0;
+        let fh = self.insert_handle(FileHandle::new(file, writable, flags, attrs, path, node));
         put_open_out(&mut out, fh, self.cache_policy != CachePolicy::None);
         Ok(out)
     }
@@ -3185,29 +3337,21 @@ impl VirtioFs {
         } else {
             None
         };
-        // Before anything is opened. A reused descriptor is already counted.
-        if reused.is_none() {
-            self.try_reserve_descriptor()?;
-        }
         let fh = if directory {
+            // Marked as used, so making room does not close the directory about
+            // to be opened.
+            let relative = self.relative_of_path(&path)?;
+            self.dirs.touch(&relative);
+            self.try_reserve_descriptor()?;
             self.insert_dir_handle(&path)?
         } else {
-            // Only a regular file may be opened here. The type is checked
-            // twice on the path that reaches the host: once by name before the
-            // open, so nothing that is not a regular file is opened at all,
-            // and once on the descriptor after it, which is what the handle is
-            // built from and cannot be swapped under it. What went away is the
-            // `lstat` of the whole path, which resolved every component again
-            // for 1.95 us of the 10.6 us this handler spent on a tree eight
-            // directories deep. The check before the open is one `fstatat` on
-            // the directory descriptor the walk had already resolved.
-            //
-            // The type is still refused before the open. Opening first has
-            // effects of its own on anything that is not a regular file: it
-            // wakes a host writer blocked on a FIFO, and it runs a device's own
-            // open handler. This is one `fstatat` on the directory descriptor
-            // the walk already resolved, so the path is not walked again, and
-            // only an open that reaches the host pays for it.
+            // Only a regular file may be opened here. Opening anything else has
+            // effects of its own: it wakes a host writer blocked on a FIFO, and
+            // it runs a device's own open handler. So one `fstatat` checks the
+            // type by name before the open, on the directory descriptor the
+            // walk resolved. A second check after the open reads the descriptor
+            // itself. The handle is built from that descriptor, and the file it
+            // refers to cannot be swapped.
             //
             // `host_open_flags` also passes O_NONBLOCK, so a FIFO that does get
             // here comes back at once rather than stopping the VM.
@@ -3216,21 +3360,27 @@ impl VirtioFs {
                     // Parked descriptors are only ever taken from a successful
                     // open of a regular file, and the file it refers to cannot
                     // change under it, so the type checks below have already
-                    // been made about this descriptor.
+                    // been made about this descriptor. It is counted in the
+                    // budget already.
                     self.parked_hits += 1;
                     reused
                 }
                 None => {
+                    let relative = self.relative_of(node)?;
+                    let (parent, name) = split_entry(&relative)?;
+                    // Making room for the open, or for its directory in the
+                    // cache, can close a descriptor kept for speed, which can
+                    // be another export's. So an open that the type check would
+                    // refuse is refused first, with its directory resolved
+                    // without taking room in the budget.
+                    Stat::at(self.dirs.dir_fd_uncached(parent)?, &name)?.check_regular_file()?;
+                    // Marked as used, so making room does not close the
+                    // directory the open is about to use.
+                    self.dirs.touch(parent);
+                    self.try_reserve_descriptor()?;
                     self.parked_misses += 1;
                     let file = {
-                        let (dirfd, name) = self.entry_at(node)?;
-                        let entry = Stat::at(dirfd, &name)?;
-                        if entry.is_dir() {
-                            return Err(EISDIR);
-                        }
-                        if !entry.is_file() {
-                            return Err(EPERM);
-                        }
+                        let dirfd = self.dir_fd(parent)?;
                         match open_host_file_at(dirfd, &name, flags, false, 0) {
                             Ok(file) => file,
                             // O_NOFOLLOW turns a symlink into ELOOP, and a
@@ -3242,12 +3392,7 @@ impl VirtioFs {
                         }
                     };
                     let meta = Stat::of_file(&file)?;
-                    if meta.is_dir() {
-                        return Err(EISDIR);
-                    }
-                    if !meta.is_file() {
-                        return Err(EPERM);
-                    }
+                    meta.check_regular_file()?;
                     (file, HandleAttrs::of(&meta))
                 }
             };
@@ -3261,7 +3406,14 @@ impl VirtioFs {
             // flagged writable -- so a read-only handle marked this way is
             // chosen over a genuinely writable one and then fails at the host
             // descriptor.
-            self.insert_handle(file, flags & LINUX_O_ACCMODE != 0, flags, attrs, path, node)
+            self.insert_handle(FileHandle::new(
+                file,
+                flags & LINUX_O_ACCMODE != 0,
+                flags,
+                attrs,
+                path,
+                node,
+            ))
         };
         let mut out = Vec::with_capacity(16);
         put_open_out(&mut out, fh, self.cache_policy != CachePolicy::None);
@@ -3296,14 +3448,15 @@ impl VirtioFs {
         let writable = flags & LINUX_O_ACCMODE != 0;
         let wants_write =
             writable || flags & LINUX_O_TRUNC != 0 || open_flags & FUSE_OPEN_KILL_SUIDGID != 0;
-        let (_, handle) = self.handle_of_node(node).ok_or(ENOENT)?;
+        let (fh, handle) = self.handle_of_node(node).ok_or(ENOENT)?;
         if wants_write && !handle.writable {
             return Err(EACCES);
         }
-        // Once the request is known to be served, so one that fails anyway
-        // costs the caches nothing.
+        // Room is made once the request is known to be served, so one that
+        // fails anyway costs the caches nothing. Making room leaves the handles
+        // as they are, so `fh` still names the one found above.
         self.try_reserve_descriptor()?;
-        let (_, handle) = self.handle_of_node(node).ok_or(ENOENT)?;
+        let handle = self.handles.get(&fh).ok_or(ENOENT)?;
         let path = handle.path.clone();
         // SAFETY: a descriptor this call owns and hands over.
         let file = File::from(dup_cloexec(handle.file.as_fd())?);
@@ -3323,7 +3476,7 @@ impl VirtioFs {
         // requested, so the handle's own flag is the only thing standing
         // between an O_RDONLY open and a later FUSE_WRITE. O_TRUNC and
         // KILL_SUIDGID need write access to proceed without granting it.
-        let fh = self.insert_handle(file, writable, flags, attrs, path, node);
+        let fh = self.insert_handle(FileHandle::new(file, writable, flags, attrs, path, node));
         let mut out = Vec::with_capacity(16);
         put_open_out(&mut out, fh, self.cache_policy != CachePolicy::None);
         Ok(out)
@@ -3530,21 +3683,18 @@ impl VirtioFs {
         self.handles.len() + self.dir_handles.len()
     }
 
-    /// Returns how many host descriptors this export is holding, the guest's
-    /// and its own. The budget counts the same descriptors across the VM;
-    /// see [`DescriptorBudget::held`].
-    #[cfg(test)]
-    fn descriptors_held(&self) -> usize {
-        self.open_handle_count() + self.own.lock_parked().len() + self.dirs.held_count()
+    /// Returns the number of descriptors only this export can close; see
+    /// [`ExportDescriptors::exclusive`].
+    fn exclusive_count(&self) -> usize {
+        self.open_handle_count() + self.dirs.held_count() + usize::from(self.claimed)
     }
 
-    /// Tells the VM's other exports what this one holds that they cannot
-    /// close.
+    /// Stores the number of descriptors only this export can close, for the
+    /// VM's other exports to count.
     fn publish_exclusive(&self) {
-        self.own.exclusive.store(
-            self.open_handle_count() + self.dirs.held_count(),
-            Ordering::Relaxed,
-        );
+        self.own
+            .exclusive
+            .store(self.exclusive_count(), Ordering::Relaxed);
     }
 
     /// Makes this export draw on `budget` with the VM's other exports.
@@ -3553,40 +3703,59 @@ impl VirtioFs {
         self.budget = Arc::clone(budget);
     }
 
-    /// Makes room under the VM's budget for one more descriptor, or answers
-    /// ENFILE.
+    /// Makes room under the VM's budget for one more descriptor of this export.
     ///
-    /// Each handle pins a host descriptor until the guest releases it, and
-    /// the descriptor table is the process's rather than this device's, so a
-    /// guest that spends the last one breaks the block device, the ledger and
-    /// the control socket, none of which can tell the guest anything.
-    /// ENFILE is the errno for "the host is out", as distinct from the EMFILE
-    /// the host itself would raise.
+    /// While the budget is spent, descriptors kept only for speed are closed
+    /// one at a time: this export's parked descriptors, then the other exports'
+    /// parked descriptors, then this export's cached directories. A cached
+    /// directory goes last because it saves a walk on every later request under
+    /// it, where a parked descriptor saves one host open.
     ///
-    /// The caches are given back first, so the guest reaches the limit no
-    /// sooner than it did before they existed: this export's parked
-    /// descriptors, then its cached directories, then the parked descriptors
-    /// of the VM's other exports. One descriptor at a time, and only while
-    /// the budget is spent: emptying them whole let the next open refill the
-    /// directory cache and empty it again, so neither cache held anything and
-    /// every open paid the host for a walk it had already made.
+    /// The cached directories of the VM's other exports count against the
+    /// budget as well, and only the export that owns them can close them. An
+    /// export can therefore be refused while another export holds directories
+    /// kept only for speed, up to the bound of that export's directory cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns ENFILE when the budget is spent and nothing is left to close.
+    /// ENFILE is the errno for "the host is out", and the host itself would
+    /// answer EMFILE.
     fn try_reserve_descriptor(&mut self) -> Result<(), i32> {
-        self.publish_exclusive();
-        while self.budget.held_count() >= self.budget.limit() {
-            if self.evict_one_parked() {
-                continue;
+        self.claimed = false;
+        while !self.budget.reclaim(&self.own, self.exclusive_count()) {
+            if !self.dirs.evict_one() {
+                self.budget.log_refusal();
+                return Err(ENFILE);
             }
-            if self.dirs.evict_one() {
-                self.publish_exclusive();
-                continue;
-            }
-            if self.budget.evict_other(&self.own) {
-                continue;
-            }
-            self.budget.log_refusal();
-            return Err(ENFILE);
         }
+        self.claimed = true;
+        self.publish_exclusive();
         Ok(())
+    }
+
+    /// Returns the descriptor of the directory at `relative`, a path below the
+    /// export root.
+    ///
+    /// The cache grows by a directory only while the VM's budget has room for
+    /// it, after closing a parked descriptor if the budget is spent. A request
+    /// that resolves a path must not take more than the budget allows, and a
+    /// walk needs no cache to work. Without room the directory replaces the
+    /// least recently used one. With none cached, it is resolved for this
+    /// request alone.
+    fn dir_fd(&mut self, relative: &Path) -> Result<BorrowedFd<'_>, i32> {
+        let held = self.exclusive_count();
+        let (budget, own) = (&self.budget, &self.own);
+        self.dirs.dir_fd(relative, || budget.reclaim(own, held))
+    }
+
+    /// Returns a descriptor of the directory at `relative` that the caller
+    /// owns.
+    ///
+    /// Unlike [`dir_fd`](Self::dir_fd), the result does not borrow `self`, so a
+    /// request can hold two at once or hand one to a call that takes it over.
+    fn dir_fd_owned(&mut self, relative: &Path) -> Result<OwnedFd, i32> {
+        dup_cloexec(self.dir_fd(relative)?)
     }
 
     /// Records the high-water mark, so the stop report can name it. The issue
@@ -3602,7 +3771,8 @@ impl VirtioFs {
         self.peak_handles
     }
 
-    /// The ceiling those handles are counted against.
+    /// Returns the most descriptors the VM's exports may hold together; see
+    /// `DescriptorBudget`.
     #[must_use]
     pub fn descriptor_budget(&self) -> usize {
         self.budget.limit()
@@ -3640,36 +3810,35 @@ impl VirtioFs {
     /// mode, owner and group must be unchanged, so an open the host would now
     /// refuse is not answered from a descriptor it granted earlier.
     fn take_parked(&mut self, node: u64, flags: u32) -> Option<(File, HandleAttrs)> {
-        let wanted = Self::parked_flag_key(flags);
-        let attrs = {
-            let parked = self.own.lock_parked();
-            let entry = parked.map.get(&node)?;
-            if entry.flags != wanted {
-                return None;
-            }
-            entry.attrs
-        };
+        // The descriptor leaves the cache before the check and counts as this
+        // request's claim meanwhile. Resolving the file's directory can make
+        // room in the budget, which closes the oldest parked descriptor, and
+        // that must not be this one.
+        let key = Self::parked_flag_key(flags);
+        let parked = self
+            .own
+            .with_parked(|cache| cache.take_if(node, |parked| parked.flags == key))?;
+        self.claimed = true;
+        self.publish_exclusive();
         // A node whose name no longer resolves, or whose entry the host has
-        // removed, will never match again: the descriptor goes now rather than
-        // waiting for an eviction that only a busy cache performs.
-        let meta = match self
-            .entry_at(node)
-            .and_then(|(dirfd, name)| Stat::at(dirfd, &name))
-        {
-            Ok(meta) => meta,
-            Err(_) => {
-                self.drop_parked(node);
-                return None;
+        // removed, will never match again, so a descriptor that fails the check
+        // is closed rather than parked again. As for the type check in `open`,
+        // the directory is resolved without taking room in the budget. It is
+        // cached only for an open that is served, from the walk the check made.
+        let matched = self.relative_of(node).and_then(|relative| {
+            let (parent, name) = split_entry(&relative)?;
+            let meta = Stat::at(self.dirs.dir_fd_uncached(parent)?, &name)?;
+            if HandleAttrs::of(&meta) != parked.attrs {
+                return Ok(false);
             }
-        };
-        if HandleAttrs::of(&meta) != attrs {
-            self.drop_parked(node);
-            return None;
+            let _ = self.dir_fd(parent);
+            Ok(true)
+        });
+        if matched == Ok(true) {
+            return Some((parked.file, parked.attrs));
         }
-        // Another export may have closed it since it was looked at above,
-        // and then the open reaches the host like any other.
-        let parked = self.own.lock_parked().map.remove(&node)?;
-        Some((parked.file, parked.attrs))
+        self.claimed = false;
+        None
     }
 
     /// Keeps a descriptor the guest has finished with, for its next open.
@@ -3681,25 +3850,32 @@ impl VirtioFs {
         if !self.nodes.contains_key(&node) || self.is_orphan(node) {
             return;
         }
-        self.own
-            .lock_parked()
-            .insert(node, Self::parked_flag_key(flags), attrs, file);
+        // The caller has already removed the handle the descriptor came from.
+        // The count is stored before the descriptor is parked, so the other
+        // exports never count it twice.
+        self.publish_exclusive();
+        let key = Self::parked_flag_key(flags);
+        drop(
+            self.own
+                .with_parked(|cache| cache.insert(node, key, attrs, file)),
+        );
     }
 
     /// Closes any descriptor parked for `node`.
     fn drop_parked(&mut self, node: u64) {
-        self.own.lock_parked().map.remove(&node);
-    }
-
-    /// Drops the oldest parked descriptor. Returns whether one went.
-    fn evict_one_parked(&mut self) -> bool {
-        self.own.lock_parked().evict_one()
+        // Only this export parks into its cache, so a count of zero is current
+        // and the lock can be skipped. Under `cache=none` nothing is parked,
+        // and a FORGET of thousands of nodes then takes no lock.
+        if self.own.parked_len.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        drop(self.own.with_parked(|cache| cache.remove(node)));
     }
 
     /// Closes every parked descriptor, for the paths that need the host
     /// descriptor table back rather than the speed.
     fn drain_parked(&mut self) {
-        self.own.lock_parked().clear();
+        drop(self.own.with_parked(ParkedCache::clear));
     }
 
     /// Opens served from a parked descriptor, and opens that reached the host.
@@ -3708,33 +3884,14 @@ impl VirtioFs {
         (
             self.parked_hits,
             self.parked_misses,
-            self.own.lock_parked().len(),
+            self.own.parked_len.load(Ordering::Relaxed),
         )
     }
 
-    fn insert_handle(
-        &mut self,
-        file: File,
-        writable: bool,
-        open_flags: u32,
-        attrs: HandleAttrs,
-        path: PathBuf,
-        node: u64,
-    ) -> u64 {
+    fn insert_handle(&mut self, handle: FileHandle) -> u64 {
         let fh = self.next_handle();
-        self.handles.insert(
-            fh,
-            FileHandle {
-                file,
-                writable,
-                open_flags,
-                attrs,
-                path,
-                temporary_path: None,
-                node,
-                locked: false,
-            },
-        );
+        let node = handle.node;
+        self.handles.insert(fh, handle);
         self.hold_node(node);
         self.note_handle_peak();
         fh
@@ -3752,7 +3909,7 @@ impl VirtioFs {
     /// entries afterwards.
     fn dir_entries(&mut self, path: &Path) -> Result<Vec<DirEntryInfo>, i32> {
         let relative = self.relative_of_path(path)?;
-        let entries = read_dir_at(self.dirs.dir_fd_owned(&relative)?)?;
+        let entries = read_dir_at(self.dir_fd_owned(&relative)?)?;
         Ok(self.assemble_entries(path, entries))
     }
 
@@ -3838,7 +3995,7 @@ impl VirtioFs {
                 // `readdir` left the directory's descriptor cached, so this is
                 // an fstat and no walk from the root.
                 let relative = self.relative_of_path(dir)?;
-                let dir_meta = Stat::of_fd(self.dirs.dir_fd(&relative)?)?;
+                let dir_meta = Stat::of_fd(self.dir_fd(&relative)?)?;
                 if (dir_meta.ctime(), dir_meta.ctime_nsec()) == prepared.ctime {
                     // The names hold for as long as the change time does. A
                     // stale listing keeps them, which saves reading the
@@ -3880,7 +4037,7 @@ impl VirtioFs {
         let relative = self.relative_of_path(path)?;
         // A second descriptor, because `fdopendir` takes the one it lists
         // over and this handle keeps its own for FSYNCDIR.
-        let file = File::from(self.dirs.dir_fd_owned(&relative)?);
+        let file = File::from(self.dir_fd_owned(&relative)?);
         let entries = self.dir_entries(path)?;
         let fh = self.next_handle();
         self.dir_handles.insert(fh, DirHandle { file, entries });
@@ -3937,6 +4094,10 @@ impl VirtioFs {
 
     /// Removes the tmpfile a released handle owned, through the descriptor of
     /// the directory it was created in.
+    ///
+    /// The directory is resolved without taking room in the budget, because the
+    /// handle's own descriptor is about to close. Making room would close a
+    /// descriptor kept for speed, possibly another export's.
     fn remove_temporary(&mut self, handle: FileHandle) -> Result<(), i32> {
         let Some(path) = handle.temporary() else {
             return Ok(());
@@ -3945,7 +4106,7 @@ impl VirtioFs {
         // The name can have moved out from under the handle, which is the
         // guest's own doing and not something it can act on: RELEASE answers
         // for the descriptor, and the removal is this device's tidying.
-        let (dirfd, name) = match self.at_relative(&relative) {
+        let (dirfd, name) = match self.at_relative_uncached(&relative) {
             Ok(entry) => entry,
             Err(ENOENT) | Err(ENOTDIR) => return Ok(()),
             Err(err) => return Err(err),
@@ -3995,7 +4156,7 @@ impl VirtioFs {
         // directory's cached descriptor is what gets synced.
         let dir = self.node_path(node)?.to_owned();
         let relative = self.relative_of_path(&dir)?;
-        let file = File::from(self.dirs.dir_fd_owned(&relative)?);
+        let file = File::from(self.dir_fd_owned(&relative)?);
         sync_file(&file, flags)?;
         Ok(Vec::new())
     }
@@ -4305,7 +4466,7 @@ impl VirtioFs {
         let flags = get_u32(input, 0).ok_or(EINVAL)?;
         let mode = get_u32(input, 4).ok_or(EINVAL)?;
         let parent_path = self.node_path(parent)?.to_owned();
-        // As CREATE: the handle pins a descriptor.
+        // As CREATE: the handle holds a descriptor.
         self.try_reserve_descriptor()?;
         let id = self.next_tmpfile;
         self.next_tmpfile = self.next_tmpfile.saturating_add(1).max(1);
@@ -4328,21 +4489,12 @@ impl VirtioFs {
         let node = self.node_for(path.clone(), &meta);
         self.remember_lookup(node);
         let mut out = self.entry_out(node, &path, &meta);
-        let fh = self.next_handle();
-        self.handles.insert(
-            fh,
-            FileHandle {
-                file,
-                writable: true,
-                open_flags: flags,
-                attrs: HandleAttrs::of(&meta),
-                path: path.clone(),
-                temporary_path: Some(path),
-                node,
-                locked: false,
-            },
-        );
-        self.hold_node(node);
+        let attrs = HandleAttrs::of(&meta);
+        let handle = FileHandle {
+            temporary_path: Some(path.clone()),
+            ..FileHandle::new(file, true, flags, attrs, path, node)
+        };
+        let fh = self.insert_handle(handle);
         put_open_out(&mut out, fh, false);
         Ok(out)
     }
@@ -4389,18 +4541,6 @@ impl VirtioFs {
         if fh != 0 && !self.dir_handles.contains_key(&fh) {
             return Err(EBADF);
         }
-        // Resolving the directory is what OPENDIR used to do, and everything
-        // the guest does with the entries afterwards -- a lookup, an open, a
-        // create -- goes through the descriptor it leaves cached. Nothing
-        // populates that cache once OPENDIR stops arriving, so the first of
-        // those requests paid to walk the path instead. Doing it here keeps
-        // the cost where a listing already is, and it is a hash lookup once
-        // the directory is resident.
-        if let Ok(relative) = dir.strip_prefix(&self.root) {
-            let relative = relative.to_owned();
-            let _ = self.dirs.dir_fd(&relative);
-        }
-
         let parent_path = if dir == self.root {
             self.root.clone()
         } else {
@@ -4415,6 +4555,21 @@ impl VirtioFs {
         } else {
             None
         };
+        // A caching share answers OPENDIR with ENOSYS, so the guest stops
+        // sending it, and everything the guest does with the entries
+        // afterwards, such as a lookup, an open or a create, resolves through
+        // the directory's descriptor. Resolving it here caches it where a
+        // listing already is, so the first of those requests does not walk the
+        // path. Once the directory is cached, this is a hash lookup.
+        //
+        // It comes after the parent's stat, which resolves another directory:
+        // without room in the cache, only the directory resolved last is kept
+        // for the rest of the request, and an fh 0 listing below reads this
+        // one.
+        if let Ok(relative) = dir.strip_prefix(&self.root) {
+            let relative = relative.to_owned();
+            let _ = self.dir_fd(&relative);
+        }
         let parent_node = match &parent_meta {
             Some(meta) if plus => self.node_for(parent_path.clone(), meta),
             Some(meta) => meta.ino(),
@@ -4498,7 +4653,7 @@ impl VirtioFs {
         {
             if fh == 0 {
                 let relative = self.relative_of_path(&dir)?;
-                Some(self.dirs.dir_fd_owned(&relative)?)
+                Some(self.dir_fd_owned(&relative)?)
             } else {
                 let handle = self.dir_handles.get(&fh).ok_or(EBADF)?;
                 Some(OwnedFd::from(handle.file.try_clone().map_err(io_errno)?))
@@ -4852,10 +5007,18 @@ impl VirtioFs {
     /// LOOKUP needs this rather than the node form: the entry it is asked
     /// about has no node yet, which is the whole point of the request.
     fn at_relative(&mut self, relative: &Path) -> Result<(BorrowedFd<'_>, CString), i32> {
-        let name = relative.file_name().ok_or(EINVAL)?;
-        let name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
-        let parent = relative.parent().unwrap_or(Path::new("")).to_owned();
-        let dirfd = self.dirs.dir_fd(&parent)?;
+        let (parent, name) = split_entry(relative)?;
+        let dirfd = self.dir_fd(parent)?;
+        Ok((dirfd, name))
+    }
+
+    /// Returns the same pair as [`at_relative`](Self::at_relative), with the
+    /// parent resolved without changing the directory cache.
+    ///
+    /// Nothing is closed to make room for the parent.
+    fn at_relative_uncached(&mut self, relative: &Path) -> Result<(BorrowedFd<'_>, CString), i32> {
+        let (parent, name) = split_entry(relative)?;
+        let dirfd = self.dirs.dir_fd_uncached(parent)?;
         Ok((dirfd, name))
     }
 
@@ -4914,8 +5077,8 @@ impl VirtioFs {
             CString::new(new_rel.file_name().ok_or(EINVAL)?.as_bytes()).map_err(|_| EINVAL)?;
         let old_parent = old_rel.parent().unwrap_or(Path::new("")).to_owned();
         let new_parent = new_rel.parent().unwrap_or(Path::new("")).to_owned();
-        let old_fd = self.dirs.dir_fd_owned(&old_parent)?;
-        let new_fd = self.dirs.dir_fd_owned(&new_parent)?;
+        let old_fd = self.dir_fd_owned(&old_parent)?;
+        let new_fd = self.dir_fd_owned(&new_parent)?;
         Ok((old_fd, old_name, new_fd, new_name))
     }
 
@@ -5454,8 +5617,19 @@ fn sync_file(file: &File, flags: u32) -> Result<(), i32> {
 /// budget on a 256-descriptor soft limit, which would let the cache meet the
 /// handle limit with no guest handle open at all.
 fn dir_cache_limit() -> usize {
-    let budget = fdlimit::guest_handle_budget(fdlimit::vmm_reserve(1, false));
+    let budget =
+        fdlimit::process_budget(fdlimit::usable_limit(), fdlimit::vmm_reserve(0, 1, false));
     (budget / 16).clamp(128, 4096).min(budget / 4)
+}
+
+/// Returns how many descriptors an export parks at most under a descriptor
+/// budget of `budget`.
+///
+/// A quarter of the budget is enough for the working set of headers a compiler
+/// reopens, and small enough that the guest can still hold the handles it is
+/// entitled to.
+fn parked_limit(budget: usize) -> usize {
+    budget / 4
 }
 
 /// Seconds a writable share's attribute and entry replies stay valid in the
@@ -5512,12 +5686,7 @@ const NEGATIVE_CACHE_SECS: u64 = WRITABLE_CACHE_SECS;
 /// cheap.
 const MAX_NODE_ALIASES: usize = 16;
 
-/// Directory descriptors for the export, keyed by node.
-///
-/// This is the resolver Option B is built on (#30). Nothing
-/// calls it yet: it lands first, with its tests, so the 120-odd call sites
-/// that follow are mechanical against a primitive that has already been
-/// argued about.
+/// Directory descriptors for the export, keyed by path below the export root.
 ///
 /// # Why descriptors rather than paths
 ///
@@ -5537,7 +5706,6 @@ const MAX_NODE_ALIASES: usize = 16;
 /// It also closes a race the old check documented and could not fix: that one
 /// resolved a path and then let the syscall resolve it again, so anything
 /// host-side could swap a component in between.
-#[allow(dead_code)]
 struct DirCache {
     /// The export root. Pinned: never evicted, and the origin of every walk.
     root: OwnedFd,
@@ -5551,9 +5719,9 @@ struct DirCache {
     /// every resolution re-walks, so a host-side replacement is picked up on
     /// the next request, which is what that policy promises.
     caching: bool,
-    /// Where a walk's result lives when it is not being cached, so a borrowed
-    /// descriptor can still be handed out. Replaced on every miss.
-    scratch: Option<OwnedFd>,
+    /// The descriptor of the last directory resolved without caching, with its
+    /// path, so a borrowed descriptor can still be handed out.
+    scratch: Option<(PathBuf, OwnedFd)>,
     /// Least-recently-used first, stamped with the order the entry was last
     /// used at.
     ///
@@ -5570,7 +5738,6 @@ struct DirCache {
     limit: usize,
 }
 
-#[allow(dead_code)]
 impl DirCache {
     fn new(root: &Path, limit: usize, caching: bool) -> io::Result<Self> {
         let root = open_dir_nofollow_at(None, root.as_os_str().as_bytes())
@@ -5586,33 +5753,73 @@ impl DirCache {
         })
     }
 
-    /// A descriptor for the directory at `relative`, a path below the export
-    /// root.
+    /// Returns a descriptor for the directory at `relative`, a path below the
+    /// export root.
     ///
     /// Keyed by that path rather than by node id, which is what the first
     /// caller wanted: a lookup needs its *parent's* descriptor, and a child
     /// node does not know its parent's id. Paths also invalidate naturally,
     /// since a rename is exactly what changes them.
     ///
-    /// The borrow is what makes this safe to hand out: it holds `&mut self`
-    /// for as long as the descriptor is alive, so nothing can evict the entry
+    /// A full cache replaces its least recently used entry, so it holds no more
+    /// than before. Below its bound a new entry is one more descriptor, and
+    /// `room` says whether the cache may hold it. Without room the new entry
+    /// replaces the least recently used one too, and an empty cache leaves the
+    /// directory in `scratch`, as under `CachePolicy::None`.
+    ///
+    /// The borrow is what makes this safe to hand out: it holds `&mut self` for
+    /// as long as the descriptor is alive, so nothing can evict the entry
     /// underneath the caller.
-    fn dir_fd(&mut self, relative: &Path) -> Result<BorrowedFd<'_>, i32> {
+    fn dir_fd(
+        &mut self,
+        relative: &Path,
+        room: impl FnOnce() -> bool,
+    ) -> Result<BorrowedFd<'_>, i32> {
         if relative.as_os_str().is_empty() {
             return Ok(self.root.as_fd());
         }
-        if !self.caching {
-            let fd = self.walk(relative)?;
-            self.scratch = Some(fd);
-            return Ok(self.scratch.as_ref().expect("just set").as_fd());
-        }
-        if self.open.contains_key(relative) {
+        if self.caching && self.open.contains_key(relative) {
             self.touch(relative);
-        } else {
-            let fd = self.walk(relative)?;
-            self.admit(relative.to_path_buf(), fd);
+            return Ok(self.open.get(relative).expect("just touched").0.as_fd());
         }
+        let fd = self.take_walked(relative)?;
+        let grows = self.open.len() < self.limit;
+        if !self.caching || (grows && !room() && !self.evict_one()) {
+            return Ok(self.keep_walked(relative, fd));
+        }
+        self.admit(relative.to_path_buf(), fd);
         Ok(self.open.get(relative).expect("just inserted").0.as_fd())
+    }
+
+    /// Returns a descriptor for the directory at `relative` without changing
+    /// what the cache holds: its own, or one walked for this request alone and
+    /// left in `scratch`.
+    fn dir_fd_uncached(&mut self, relative: &Path) -> Result<BorrowedFd<'_>, i32> {
+        if relative.as_os_str().is_empty() {
+            return Ok(self.root.as_fd());
+        }
+        if self.caching && self.open.contains_key(relative) {
+            return Ok(self.open.get(relative).expect("just checked").0.as_fd());
+        }
+        let fd = self.take_walked(relative)?;
+        Ok(self.keep_walked(relative, fd))
+    }
+
+    /// Keeps `fd`, walked to the directory at `relative`, in `scratch` for the
+    /// rest of the request.
+    ///
+    /// Returns a borrow of it.
+    fn keep_walked(&mut self, relative: &Path, fd: OwnedFd) -> BorrowedFd<'_> {
+        self.scratch.insert((relative.to_path_buf(), fd)).1.as_fd()
+    }
+
+    /// Takes the descriptor this request left in `scratch` for the directory at
+    /// `relative`, or walks to the directory when there is none.
+    fn take_walked(&mut self, relative: &Path) -> Result<OwnedFd, i32> {
+        match self.scratch.take() {
+            Some((walked, fd)) if walked == relative => Ok(fd),
+            _ => self.walk(relative),
+        }
     }
 
     /// Opens each component in turn, resolving symlinks inside the export's
@@ -5755,6 +5962,14 @@ impl DirCache {
         false
     }
 
+    /// Closes the less recently used half of the cached descriptors, rounded
+    /// up.
+    fn evict_half(&mut self) {
+        for _ in 0..self.open.len().div_ceil(2) {
+            self.evict_one();
+        }
+    }
+
     /// Drops the appearances entries have been used past, once they outnumber
     /// the live ones. Amortised: each compaction is paid for by the pushes
     /// that made it necessary.
@@ -5786,38 +6001,26 @@ impl DirCache {
         for path in doomed {
             self.forget(&path);
         }
+        if self
+            .scratch
+            .as_ref()
+            .is_some_and(|(walked, _)| walked.starts_with(relative))
+        {
+            self.scratch = None;
+        }
     }
 
-    /// Drops a descriptor, for the mutations that invalidate a path (rename,
-    /// unlink, rmdir) once those call sites move over.
+    /// Closes the descriptor left in `scratch`, so no later request reuses it.
+    fn clear_scratch(&mut self) {
+        self.scratch = None;
+    }
+
+    /// Drops the descriptor cached for `relative`, for a rename, unlink or
+    /// rmdir that invalidates the path.
     fn forget(&mut self, relative: &Path) {
         // Whatever it has left in `lru` no longer matches an entry, so it is
         // skipped at eviction and dropped at the next compaction.
         self.open.remove(relative);
-    }
-
-    /// An owned descriptor for `relative`.
-    ///
-    /// LINK and RENAME name two paths and need both descriptors at once,
-    /// which the borrowed form cannot give: it holds `&mut self` for as long
-    /// as the descriptor lives, so a second call cannot be made while the
-    /// first result is alive. Duplicating costs one syscall at the only two
-    /// call sites that need it, rather than threading a second lifetime
-    /// through the whole path layer.
-    ///
-    /// `F_DUPFD_CLOEXEC` rather than `dup`, so the close-on-exec discipline
-    /// every other descriptor here carries is not quietly dropped at the one
-    /// place two of them meet.
-    fn dir_fd_owned(&mut self, relative: &Path) -> Result<OwnedFd, i32> {
-        let fd = self.dir_fd(relative)?;
-        // SAFETY: `fd` is open for the call; the result is a fresh descriptor
-        // this call owns and hands straight to `OwnedFd`.
-        let duplicated = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if duplicated < 0 {
-            return Err(io_errno(io::Error::last_os_error()));
-        }
-        // SAFETY: a fresh descriptor, not shared with anything else.
-        Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
     }
 
     fn root_fd(&self) -> BorrowedFd<'_> {
@@ -5833,13 +6036,19 @@ impl DirCache {
     fn held_count(&self) -> usize {
         self.open.len()
     }
+}
 
-    /// Closes all of them, for when the descriptors are worth more than the
-    /// resolutions they save.
-    fn release_all(&mut self) {
-        self.open.clear();
-        self.lru.clear();
-    }
+/// Splits `relative`, a path below the export root, into its parent and its
+/// final component.
+///
+/// # Errors
+///
+/// Returns EINVAL for the export root, which has no final component, and for a
+/// name with a NUL byte.
+fn split_entry(relative: &Path) -> Result<(&Path, CString), i32> {
+    let name = relative.file_name().ok_or(EINVAL)?;
+    let name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
+    Ok((relative.parent().unwrap_or(Path::new("")), name))
 }
 
 /// Creates a directory relative to a directory descriptor.
@@ -6301,6 +6510,21 @@ impl Stat {
     fn is_symlink(&self) -> bool {
         self.file_kind() == S_IFLNK
     }
+
+    /// Checks that this describes a regular file.
+    ///
+    /// # Errors
+    ///
+    /// Returns EISDIR for a directory and EPERM for any other kind.
+    fn check_regular_file(&self) -> Result<(), i32> {
+        if self.is_dir() {
+            Err(EISDIR)
+        } else if self.is_file() {
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
+    }
 }
 
 fn read_link_at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Vec<u8>, i32> {
@@ -6541,11 +6765,10 @@ fn host_open_flags(flags: u32, create: bool) -> io::Result<i32> {
 /// and only when it fails is the entry asked what it was, through the same
 /// descriptor the open used. Only a failed open pays for it.
 fn open_failure_errno_at(dirfd: BorrowedFd<'_>, name: &CStr, err: i32) -> i32 {
-    match Stat::at(dirfd, name) {
-        Ok(meta) if meta.is_dir() => EISDIR,
-        Ok(meta) if !meta.is_file() => EPERM,
-        _ => err,
-    }
+    Stat::at(dirfd, name)
+        .ok()
+        .and_then(|meta| meta.check_regular_file().err())
+        .unwrap_or(err)
 }
 
 /// Opens a file relative to a directory descriptor.
@@ -11167,7 +11390,7 @@ mod tests {
 
         let cache_root = fs::canonicalize(&dir).unwrap();
         let mut cache = DirCache::new(&cache_root, 4, true).unwrap();
-        let dirfd = cache.dir_fd(Path::new("")).unwrap();
+        let dirfd = cache.dir_fd(Path::new(""), || true).unwrap();
         let by_at = Stat::at(dirfd, &CString::new("f").unwrap()).unwrap();
         assert_eq!((by_at.dev(), by_at.ino()), (ours.dev(), ours.ino()));
         assert_eq!(by_at.mode(), ours.mode());
@@ -11270,7 +11493,7 @@ mod tests {
     #[test]
     fn dircache_serves_the_root_without_walking() {
         let (dir, mut cache) = dircache_fixture();
-        let fd = cache.dir_fd(Path::new("")).unwrap();
+        let fd = cache.dir_fd(Path::new(""), || true).unwrap();
         assert!(fd.as_raw_fd() >= 0);
         assert_eq!(cache.resident(), 0, "the root is pinned, not cached");
         let _ = fs::remove_dir_all(dir);
@@ -11280,9 +11503,15 @@ mod tests {
     #[test]
     fn dircache_walks_then_reuses() {
         let (dir, mut cache) = dircache_fixture();
-        let first = cache.dir_fd(Path::new("usr/lib/ssl")).unwrap().as_raw_fd();
+        let first = cache
+            .dir_fd(Path::new("usr/lib/ssl"), || true)
+            .unwrap()
+            .as_raw_fd();
         assert_eq!(cache.resident(), 1);
-        let second = cache.dir_fd(Path::new("usr/lib/ssl")).unwrap().as_raw_fd();
+        let second = cache
+            .dir_fd(Path::new("usr/lib/ssl"), || true)
+            .unwrap()
+            .as_raw_fd();
         assert_eq!(
             first, second,
             "a hit must hand back the descriptor already open, not walk again"
@@ -11312,7 +11541,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
 
         // Rooted at the export, the host path names nothing.
-        let err = cache.dir_fd(Path::new("out")).unwrap_err();
+        let err = cache.dir_fd(Path::new("out"), || true).unwrap_err();
         assert_eq!(
             err, ENOENT,
             "an absolute target must resolve inside the export, where it is absent"
@@ -11321,14 +11550,17 @@ mod tests {
 
         // And it stays absent for a component in the middle of a path.
         fs::create_dir_all(outside.join("deeper")).unwrap();
-        assert_eq!(cache.dir_fd(Path::new("out/deeper")).unwrap_err(), ENOENT);
+        assert_eq!(
+            cache.dir_fd(Path::new("out/deeper"), || true).unwrap_err(),
+            ENOENT
+        );
 
         // The escape is what must not happen, whatever the errno: making the
         // same path inside the export is what the target actually names.
         let inside = dir.join(outside.strip_prefix("/").unwrap());
         fs::create_dir_all(&inside).unwrap();
         assert!(
-            cache.dir_fd(Path::new("out")).is_ok(),
+            cache.dir_fd(Path::new("out"), || true).is_ok(),
             "with the target present inside the export, the walk lands there"
         );
 
@@ -11341,8 +11573,14 @@ mod tests {
     #[test]
     fn dircache_refuses_a_parent_component() {
         let (dir, mut cache) = dircache_fixture();
-        assert_eq!(cache.dir_fd(Path::new("usr/../etc")).unwrap_err(), EINVAL);
-        assert_eq!(cache.dir_fd(Path::new("/etc")).unwrap_err(), EINVAL);
+        assert_eq!(
+            cache.dir_fd(Path::new("usr/../etc"), || true).unwrap_err(),
+            EINVAL
+        );
+        assert_eq!(
+            cache.dir_fd(Path::new("/etc"), || true).unwrap_err(),
+            EINVAL
+        );
         assert_eq!(cache.resident(), 0);
         let _ = fs::remove_dir_all(dir);
     }
@@ -11358,7 +11596,7 @@ mod tests {
         let dir = fs::canonicalize(&dir).unwrap();
         let mut cache = DirCache::new(&dir, 3, true).unwrap();
         for i in 0..8u64 {
-            cache.dir_fd(Path::new(&format!("d{i}"))).unwrap();
+            cache.dir_fd(Path::new(&format!("d{i}")), || true).unwrap();
             assert!(
                 cache.resident() <= 3,
                 "cache grew past its limit at {i}: {}",
@@ -11380,11 +11618,11 @@ mod tests {
         let dir = fs::canonicalize(&dir).unwrap();
         let mut cache = DirCache::new(&dir, 2, true).unwrap();
 
-        let hot = cache.dir_fd(Path::new("hot")).unwrap().as_raw_fd();
+        let hot = cache.dir_fd(Path::new("hot"), || true).unwrap().as_raw_fd();
         for name in ["a", "b", "c"] {
-            cache.dir_fd(Path::new(name)).unwrap();
+            cache.dir_fd(Path::new(name), || true).unwrap();
             // Keep `hot` warm across each admission.
-            let again = cache.dir_fd(Path::new("hot")).unwrap().as_raw_fd();
+            let again = cache.dir_fd(Path::new("hot"), || true).unwrap().as_raw_fd();
             assert_eq!(again, hot, "the warm entry was evicted after {name}");
         }
         let _ = fs::remove_dir_all(dir);
@@ -11394,7 +11632,7 @@ mod tests {
     #[test]
     fn dircache_forget_releases_the_descriptor() {
         let (dir, mut cache) = dircache_fixture();
-        cache.dir_fd(Path::new("etc")).unwrap();
+        cache.dir_fd(Path::new("etc"), || true).unwrap();
         assert_eq!(cache.resident(), 1);
         cache.forget(Path::new("etc"));
         assert_eq!(cache.resident(), 0);
@@ -13388,13 +13626,13 @@ mod tests {
             fs::create_dir(&sub).unwrap();
             fs::write(sub.join("f"), b"x").unwrap();
         }
+        // What the two caches hold together once they are full, so every open
+        // below finds the budget spent.
+        let budget = set_budget(&mut dev, FILES + 2);
         // Set before the lookups below, so the directory cache is never larger
         // than its bound.
         dev.own.lock_parked().limit = FILES;
         dev.dirs.limit = 2;
-        // What the two caches hold together once they are full, so every open
-        // below finds the budget spent.
-        dev.budget.set_limit(FILES + 2);
 
         let mut nodes = Vec::new();
         for d in 0..FILES {
@@ -13409,7 +13647,7 @@ mod tests {
         }
         assert_eq!(dev.descriptor_cache_stats().2, FILES, "all four are parked");
         assert!(
-            dev.descriptors_held() >= dev.descriptor_budget(),
+            budget.held_count() >= dev.descriptor_budget(),
             "the budget is spent, so the gate runs"
         );
 
@@ -13441,7 +13679,7 @@ mod tests {
         for i in 0..8 {
             fs::write(dir.join(format!("f{i}")), b"x").unwrap();
         }
-        dev.budget.set_limit(4);
+        set_budget(&mut dev, 4);
         dev.own.lock_parked().limit = 4;
 
         // Fill the parked set: open and release four different files.
@@ -13464,9 +13702,17 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The exports of one VM draw on one budget; see `DescriptorBudget` for
-    // why. An export that needs room takes it from what another keeps only
-    // for speed, and the VM as a whole never holds more than the budget.
+    /// Gives `dev` a budget of `limit` descriptors of its own, small enough for
+    /// a test to spend, and returns it.
+    fn set_budget(dev: &mut VirtioFs, limit: usize) -> Arc<DescriptorBudget> {
+        let budget = Arc::new(DescriptorBudget::new(limit));
+        dev.join_budget(&budget);
+        budget
+    }
+
+    // The exports of one VM draw on one budget; see `DescriptorBudget` for why.
+    // An export that needs room takes it from what another keeps only for
+    // speed, and the VM as a whole never holds more than the budget.
     #[test]
     fn exports_draw_on_one_budget() {
         const LIMIT: usize = 8;
@@ -13476,7 +13722,7 @@ mod tests {
             fs::write(dir_a.join(format!("f{i}")), b"x").unwrap();
             fs::write(dir_b.join(format!("f{i}")), b"x").unwrap();
         }
-        let budget = DescriptorBudget::new(LIMIT);
+        let budget = Arc::new(DescriptorBudget::new(LIMIT));
         a.join_budget(&budget);
         b.join_budget(&budget);
         a.own.lock_parked().limit = LIMIT;
@@ -13498,7 +13744,7 @@ mod tests {
         assert_eq!(
             a.descriptor_cache_stats().2,
             LIMIT - 1,
-            "A gave back exactly one"
+            "exactly one of A's was closed"
         );
         for i in 1..LIMIT {
             let node = lookup_node(&mut b, FUSE_ROOT_ID, format!("f{i}").as_bytes());
@@ -13511,7 +13757,7 @@ mod tests {
                 budget.held_count()
             );
         }
-        assert_eq!(a.descriptor_cache_stats().2, 0, "A gave back its cache");
+        assert_eq!(a.descriptor_cache_stats().2, 0, "A kept parked descriptors");
 
         // One more is refused by the budget, not by the host.
         let node = lookup_node(&mut b, FUSE_ROOT_ID, format!("f{LIMIT}").as_bytes());
@@ -13527,13 +13773,13 @@ mod tests {
         let _ = fs::remove_dir_all(dir_b);
     }
 
-    // CREATE pins a descriptor as OPEN does, so it is counted against the
+    // CREATE holds a descriptor as OPEN does, so it is counted against the
     // budget too. Otherwise a guest could hold any number of files it had
     // created.
     #[test]
     fn creates_stop_at_the_handle_limit() {
         let (dir, mut dev) = fixture_with_access(true);
-        dev.budget.set_limit(4);
+        set_budget(&mut dev, 4);
         let mut created = 0;
         for i in 0..8 {
             let mut input = vec![0u8; 16];
@@ -13554,11 +13800,11 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // TMPFILE pins a descriptor as CREATE does, and is counted the same way.
+    // TMPFILE holds a descriptor as CREATE does, and is counted the same way.
     #[test]
     fn tmpfiles_stop_at_the_handle_limit() {
         let (dir, mut dev) = fixture_with_access(true);
-        dev.budget.set_limit(4);
+        set_budget(&mut dev, 4);
         let mut made = 0;
         for _ in 0..8 {
             let mut input = vec![0u8; 16];
@@ -13575,23 +13821,479 @@ mod tests {
             }
         }
         assert_eq!(made, 4, "exactly the limit was served");
+        assert_eq!(dev.peak_handles(), 4, "the peak did not count them");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A request that resolves a path caches the directory it walked. With the
+    // budget spent the walk is still served, and the cache grows only into room
+    // that a parked descriptor gives up.
+    #[test]
+    fn spent_budget_stops_the_directory_cache_growing() {
+        const LIMIT: usize = 4;
+        let (dir, mut dev) = fixture_with_access(true);
+        for d in 0..3 {
+            let sub = dir.join(format!("d{d}"));
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("f"), b"x").unwrap();
+        }
+        for i in 0..LIMIT {
+            fs::write(dir.join(format!("top{i}")), b"x").unwrap();
+        }
+        let budget = set_budget(&mut dev, LIMIT);
+        dev.own.lock_parked().limit = LIMIT;
+        dev.dirs.limit = 8;
+
+        // The guest holds the whole budget as open handles.
+        let mut held: Vec<(u64, u64)> = (0..LIMIT)
+            .map(|i| {
+                let node = lookup_node(&mut dev, FUSE_ROOT_ID, format!("top{i}").as_bytes());
+                (node, try_open(&mut dev, node, 0).unwrap())
+            })
+            .collect();
+        assert_eq!(budget.held_count(), LIMIT);
+
+        // A lookup below each directory resolves the directory.
+        for d in 0..3 {
+            let sub = lookup_node(&mut dev, FUSE_ROOT_ID, format!("d{d}").as_bytes());
+            lookup_node(&mut dev, sub, b"f");
+        }
+        assert_eq!(dev.dirs.held_count(), 0, "the cache grew at a spent budget");
+        assert_eq!(budget.held_count(), LIMIT);
+
+        // The guest closes a file, which parks its descriptor. The next walk
+        // closes that descriptor and caches the directory in its place.
+        let (node, fh) = held.pop().unwrap();
+        release_handle(&mut dev, node, fh);
+        assert_eq!(dev.descriptor_cache_stats().2, 1);
+        let sub = lookup_node(&mut dev, FUSE_ROOT_ID, b"d0");
+        lookup_node(&mut dev, sub, b"f");
+        assert_eq!(dev.dirs.held_count(), 1, "the walk was not cached");
+        assert_eq!(dev.descriptor_cache_stats().2, 0);
+        assert_eq!(budget.held_count(), LIMIT);
+
+        for (node, fh) in held {
+            release_handle(&mut dev, node, fh);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A cached directory saves a walk on every later request under it, and a
+    // parked descriptor saves one host open. So an export that needs room
+    // closes what the other exports have parked before its own directories, and
+    // takes from the export that has the most parked.
+    #[test]
+    fn other_exports_parked_descriptors_go_before_cached_directories() {
+        const LIMIT: usize = 6;
+        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let mut exports: Vec<(PathBuf, VirtioFs)> = (0..3)
+            .map(|_| {
+                let (dir, mut dev) = fixture_with_access(true);
+                dev.join_budget(&budget);
+                dev.own.lock_parked().limit = LIMIT;
+                dev.dirs.limit = LIMIT;
+                (dir, dev)
+            })
+            .collect();
+        // The first export caches two directories.
+        {
+            let (dir, dev) = &mut exports[0];
+            for d in 0..2 {
+                let sub = dir.join(format!("d{d}"));
+                fs::create_dir(&sub).unwrap();
+                fs::write(sub.join("f"), b"x").unwrap();
+                let sub = lookup_node(dev, FUSE_ROOT_ID, format!("d{d}").as_bytes());
+                lookup_node(dev, sub, b"f");
+            }
+            fs::write(dir.join("a"), b"x").unwrap();
+            assert_eq!(dev.dirs.held_count(), 2);
+        }
+        // The second parks one descriptor and the third parks three, which
+        // spends the budget.
+        for (export, parks) in [(1, 1), (2, 3)] {
+            let (dir, dev) = &mut exports[export];
+            for i in 0..parks {
+                fs::write(dir.join(format!("f{i}")), b"x").unwrap();
+                let node = lookup_node(dev, FUSE_ROOT_ID, format!("f{i}").as_bytes());
+                let fh = try_open(dev, node, 0).unwrap();
+                release_handle(dev, node, fh);
+            }
+        }
+        assert_eq!(budget.held_count(), LIMIT);
+
+        let (_, dev) = &mut exports[0];
+        let node = lookup_node(dev, FUSE_ROOT_ID, b"a");
+        let fh = try_open(dev, node, 0).unwrap();
+        assert_eq!(dev.dirs.held_count(), 2, "a cached directory was closed");
+        assert_eq!(exports[1].1.descriptor_cache_stats().2, 1);
+        assert_eq!(
+            exports[2].1.descriptor_cache_stats().2,
+            2,
+            "the export with the most parked did not give one up"
+        );
+        assert_eq!(budget.held_count(), LIMIT);
+
+        release_handle(&mut exports[0].1, node, fh);
+        for (dir, _) in exports {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Returns an export on a budget of `limit` descriptors with `parked` files
+    /// parked, and the node of the directory `sub/inner`.
+    ///
+    /// An OPEN of `sub/inner` as a file is refused. `sub` is cached while the
+    /// budget has room, then dropped from the cache, so the open resolves it
+    /// again.
+    fn refused_open_fixture(limit: usize, parked: usize) -> (PathBuf, VirtioFs, u64) {
+        let (dir, mut dev) = fixture_with_access(true);
+        let budget = set_budget(&mut dev, limit);
+        fs::create_dir_all(dir.join("sub/inner")).unwrap();
+        for i in 0..=limit {
+            fs::write(dir.join(format!("f{i}")), b"x").unwrap();
+        }
+        dev.own.lock_parked().limit = limit;
+        let sub = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
+        let inner = lookup_node(&mut dev, sub, b"inner");
+        dev.dirs.evict_half();
+        assert_eq!(dev.dirs.held_count(), 0);
+        for i in 0..parked {
+            let node = lookup_node(&mut dev, FUSE_ROOT_ID, format!("f{i}").as_bytes());
+            let fh = try_open(&mut dev, node, 0).unwrap();
+            release_handle(&mut dev, node, fh);
+        }
+        assert_eq!(budget.held_count(), parked);
+        (dir, dev, inner)
+    }
+
+    // At a spent budget an OPEN closes a descriptor kept for speed to make
+    // room. An OPEN refused for its type makes no room, neither for itself nor
+    // to cache the directory it is in.
+    #[test]
+    fn open_refused_for_its_type_closes_nothing() {
+        const LIMIT: usize = 4;
+        let (dir, mut dev, inner) = refused_open_fixture(LIMIT, LIMIT);
+        assert_eq!(try_open(&mut dev, inner, 0), Err(EISDIR));
+        assert_eq!(
+            dev.descriptor_cache_stats().2,
+            LIMIT,
+            "the refused open closed a parked descriptor"
+        );
+
+        // An open that is served does make room.
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, format!("f{LIMIT}").as_bytes());
+        let fh = try_open(&mut dev, node, 0).unwrap();
+        assert_eq!(dev.descriptor_cache_stats().2, LIMIT - 1);
+        release_handle(&mut dev, node, fh);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // With the budget one short of spent, the open takes the last place, and
+    // caching its directory then needs room. An OPEN refused for its type makes
+    // no room for that either.
+    #[test]
+    fn open_refused_for_its_type_below_the_budget_closes_nothing() {
+        const LIMIT: usize = 4;
+        let (dir, mut dev, inner) = refused_open_fixture(LIMIT, LIMIT - 1);
+        assert_eq!(try_open(&mut dev, inner, 0), Err(EISDIR));
+        assert_eq!(
+            dev.descriptor_cache_stats().2,
+            LIMIT - 1,
+            "the refused open closed a parked descriptor"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // An OPEN that finds the file's descriptor parked checks that the name
+    // still leads to it. When the host has replaced the file, the open is
+    // refused, and the check made no room: only the stale descriptor closes.
+    #[test]
+    fn parked_descriptor_of_a_replaced_file_closes_only_itself() {
+        const LIMIT: usize = 4;
+        let (dir, mut dev) = fixture_with_access(true);
+        let budget = set_budget(&mut dev, LIMIT);
+        dev.own.lock_parked().limit = LIMIT;
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/f"), b"x").unwrap();
+        for i in 0..LIMIT - 1 {
+            fs::write(dir.join(format!("g{i}")), b"x").unwrap();
+        }
+        let sub = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
+        let f = lookup_node(&mut dev, sub, b"f");
+        let fh = try_open(&mut dev, f, 0).unwrap();
+        release_handle(&mut dev, f, fh);
+        // `sub` leaves the cache before the budget is spent, so nothing makes
+        // room for it before the open below.
+        dev.dirs.evict_half();
+        assert_eq!(dev.dirs.held_count(), 0);
+        for i in 0..LIMIT - 1 {
+            let node = lookup_node(&mut dev, FUSE_ROOT_ID, format!("g{i}").as_bytes());
+            let fh = try_open(&mut dev, node, 0).unwrap();
+            release_handle(&mut dev, node, fh);
+        }
+        assert_eq!(budget.held_count(), LIMIT);
+        fs::remove_file(dir.join("sub/f")).unwrap();
+        fs::create_dir(dir.join("sub/f")).unwrap();
+
+        assert_eq!(try_open(&mut dev, f, 0), Err(EISDIR));
+        assert_eq!(
+            dev.descriptor_cache_stats().2,
+            LIMIT - 1,
+            "the refused open closed another parked descriptor"
+        );
+        assert_eq!(
+            dev.dirs.held_count(),
+            0,
+            "the refused open cached its directory"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A spent budget leaves no room for a new directory in the cache, so the
+    // directory takes the place of the least recently used one. If it were left
+    // out, every request under it would walk it again.
+    #[test]
+    fn directory_without_room_replaces_the_least_recently_used() {
+        const LIMIT: usize = 3;
+        let (dir, mut dev) = fixture_with_access(true);
+        let budget = set_budget(&mut dev, LIMIT);
+        // The cache's bound is the whole budget, so only the budget stops it.
+        dev.dirs.limit = LIMIT;
+        for name in ["a", "b"] {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("f"), b"x").unwrap();
+        }
+        for i in 0..LIMIT - 1 {
+            fs::write(dir.join(format!("top{i}")), b"x").unwrap();
+        }
+        let a = lookup_node(&mut dev, FUSE_ROOT_ID, b"a");
+        lookup_node(&mut dev, a, b"f");
+        assert_eq!(dev.dirs.held_count(), 1);
+        // The guest holds the rest of the budget, so nothing parked can make
+        // room.
+        let held: Vec<(u64, u64)> = (0..LIMIT - 1)
+            .map(|i| {
+                let node = lookup_node(&mut dev, FUSE_ROOT_ID, format!("top{i}").as_bytes());
+                (node, try_open(&mut dev, node, 0).unwrap())
+            })
+            .collect();
+        assert_eq!(budget.held_count(), LIMIT);
+
+        let b = lookup_node(&mut dev, FUSE_ROOT_ID, b"b");
+        lookup_node(&mut dev, b, b"f");
+        assert_eq!(dev.dirs.held_count(), 1, "the cache grew past the budget");
+        assert!(
+            dev.dirs.open.contains_key(Path::new("b")),
+            "the directory was not cached"
+        );
+        for (node, fh) in held {
+            release_handle(&mut dev, node, fh);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Removing a tmpfile is this device's tidying, and resolving its directory
+    // takes no room in the budget. A reset at a spent budget caches nothing,
+    // and closes nothing another export keeps.
+    #[test]
+    fn tmpfile_removal_takes_no_room_in_the_budget() {
+        const LIMIT: usize = 3;
+        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let (dir, mut dev) = fixture_with_access(true);
+        let (other_dir, mut other) = fixture_with_access(true);
+        dev.join_budget(&budget);
+        other.join_budget(&budget);
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::write(dir.join("top"), b"x").unwrap();
+        fs::write(other_dir.join("f"), b"x").unwrap();
+        other.own.lock_parked().limit = 1;
+        let f = lookup_node(&mut other, FUSE_ROOT_ID, b"f");
+        let fh = try_open(&mut other, f, 0).unwrap();
+        release_handle(&mut other, f, fh);
+        let d = lookup_node(&mut dev, FUSE_ROOT_ID, b"d");
+        let mut input = vec![0u8; 16];
+        input[0..4].copy_from_slice(&LINUX_O_RDWR.to_le_bytes());
+        input[4..8].copy_from_slice(&(S_IFREG | 0o600).to_le_bytes());
+        let out = dev.handle_fuse(&request(TMPFILE, d, &input), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "TMPFILE");
+        let fh = get_u64(&out, OUT_HEADER_LEN + 128).unwrap();
+        let temporary = dev.handles[&fh].temporary_path.clone().unwrap();
+        dev.dirs.evict_half();
+        let top = lookup_node(&mut dev, FUSE_ROOT_ID, b"top");
+        try_open(&mut dev, top, 0).unwrap();
+        assert_eq!(budget.held_count(), LIMIT);
+
+        dev.reset();
+        assert!(!temporary.exists(), "the tmpfile was not removed");
+        assert_eq!(
+            dev.dirs.held_count(),
+            0,
+            "the reset cached the tmpfile's directory"
+        );
+        assert_eq!(
+            budget.held_count(),
+            1,
+            "the reset closed another export's parked descriptor"
+        );
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(other_dir);
+    }
+
+    // After a host refusal, half of what is parked closes, and the cached
+    // directories close only once nothing is parked: a directory saves a walk
+    // on every later request under it, where a parked descriptor saves one
+    // open.
+    #[test]
+    fn host_refusal_closes_directories_once_nothing_is_parked() {
+        const LIMIT: usize = 16;
+        let (dir, mut dev) = fixture_with_access(true);
+        set_budget(&mut dev, LIMIT);
+        dev.dirs.limit = LIMIT;
+        dev.own.lock_parked().limit = LIMIT;
+        for name in ["a", "b"] {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("f"), b"x").unwrap();
+            let d = lookup_node(&mut dev, FUSE_ROOT_ID, name.as_bytes());
+            let f = lookup_node(&mut dev, d, b"f");
+            let fh = try_open(&mut dev, f, 0).unwrap();
+            release_handle(&mut dev, f, fh);
+        }
+        assert_eq!(dev.dirs.held_count(), 2);
+
+        for parked in [1, 0] {
+            dev.shrink_caches();
+            assert_eq!(dev.descriptor_cache_stats().2, parked);
+            assert_eq!(
+                dev.dirs.held_count(),
+                2,
+                "a directory closed while a descriptor was parked"
+            );
+        }
+        dev.shrink_caches();
+        assert_eq!(dev.dirs.held_count(), 1, "no directory closed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // At a spent budget a walk is not cached, and the request that made it can
+    // take it again rather than walk twice. The next request walks anew: the
+    // directory may have been replaced on the host in between.
+    #[test]
+    fn uncached_walk_is_not_reused_by_a_later_request() {
+        const LIMIT: usize = 2;
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::write(dir.join("d/f"), b"x").unwrap();
+        for i in 0..LIMIT {
+            fs::write(dir.join(format!("top{i}")), b"x").unwrap();
+        }
+        set_budget(&mut dev, LIMIT);
+        // The guest holds the whole budget, so nothing parked can make room and
+        // `d` is resolved without being cached.
+        let held: Vec<(u64, u64)> = (0..LIMIT)
+            .map(|i| {
+                let node = lookup_node(&mut dev, FUSE_ROOT_ID, format!("top{i}").as_bytes());
+                (node, try_open(&mut dev, node, 0).unwrap())
+            })
+            .collect();
+        let d = lookup_node(&mut dev, FUSE_ROOT_ID, b"d");
+        lookup_node(&mut dev, d, b"f");
+        assert_eq!(dev.dirs.held_count(), 0, "the walk was cached");
+
+        fs::rename(dir.join("d"), dir.join("old")).unwrap();
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::write(dir.join("d/g"), b"x").unwrap();
+        let mut payload = b"g".to_vec();
+        payload.push(0);
+        let out = dev.handle_fuse(&request(LOOKUP, d, &payload), 4096);
+        // A name that is not found comes back as a negative entry, node 0.
+        assert_eq!(get_u32(&out, 4), Some(0));
+        assert_ne!(
+            get_u64(&out, OUT_HEADER_LEN),
+            Some(0),
+            "the lookup went to the directory the host replaced"
+        );
+
+        for (node, fh) in held {
+            release_handle(&mut dev, node, fh);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Resolving the directory of a parked descriptor's file can need room in
+    // the budget, which closes the export's oldest parked descriptor. That is
+    // not the one being reused.
+    #[test]
+    fn oldest_parked_descriptor_is_reused_at_a_spent_budget() {
+        const LIMIT: usize = 2;
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/f"), b"x").unwrap();
+        fs::write(dir.join("top"), b"x").unwrap();
+        let budget = set_budget(&mut dev, LIMIT);
+        dev.own.lock_parked().limit = LIMIT;
+        let sub = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
+        let oldest = lookup_node(&mut dev, sub, b"f");
+        let top = lookup_node(&mut dev, FUSE_ROOT_ID, b"top");
+        let fh = try_open(&mut dev, oldest, 0).unwrap();
+        release_handle(&mut dev, oldest, fh);
+        // `sub` leaves the cache, so reopening `sub/f` resolves it again.
+        dev.dirs.evict_half();
+        let fh = try_open(&mut dev, top, 0).unwrap();
+        release_handle(&mut dev, top, fh);
+        assert_eq!(dev.dirs.held_count(), 0);
+        assert_eq!(budget.held_count(), LIMIT);
+
+        let hits = dev.descriptor_cache_stats().0;
+        let fh = try_open(&mut dev, oldest, 0).unwrap();
+        assert_eq!(
+            dev.descriptor_cache_stats().0,
+            hits + 1,
+            "the parked descriptor was closed rather than reused"
+        );
+        release_handle(&mut dev, oldest, fh);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Another export reads this export's count while RELEASE runs on this
+    // export's thread.
+    #[test]
+    fn released_descriptor_is_counted_once_when_parked() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"x").unwrap();
+        let budget = set_budget(&mut dev, 8);
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = try_open(&mut dev, node, 0).unwrap();
+        assert_eq!(budget.held_count(), 1);
+        // The end of a request stores the count again, so the handler is called
+        // alone.
+        let mut input = vec![0u8; 24];
+        input[0..8].copy_from_slice(&fh.to_le_bytes());
+        dev.release(&input).unwrap();
+        assert_eq!(
+            dev.descriptor_cache_stats().2,
+            1,
+            "the descriptor was not parked"
+        );
+        assert_eq!(
+            budget.held_count(),
+            1,
+            "the parked descriptor is counted twice"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
     // Each export has its own worker thread, so one export closes another's
-    // parked descriptors while that export is serving requests of its own.
-    // Two threads open, hold and release against one small budget. Nothing
-    // deadlocks, and the VM never holds more than the limit plus one
-    // descriptor per export, which is how far a count published once per
-    // request can lag when, as here, every file is at the export's root. A
-    // request that walks a path can also admit a directory to the cache
-    // before its open.
+    // parked descriptors while that export serves requests of its own. Two
+    // threads open, hold and release against one small budget, and nothing
+    // deadlocks. An export reads the other's count without a lock, and that
+    // count can be one request old, so the VM holds at most the limit plus one
+    // descriptor for each export.
     #[test]
     fn exports_share_a_budget_across_their_threads() {
         const LIMIT: usize = 16;
         const FILES: usize = 32;
         const ROUNDS: usize = 3000;
-        let budget = DescriptorBudget::new(LIMIT);
+        let budget = Arc::new(DescriptorBudget::new(LIMIT));
         let mut dirs = Vec::new();
         let mut workers = Vec::new();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -13656,11 +14358,10 @@ mod tests {
     /// [`host_refusal_child`] runs in.
     const HOST_REFUSAL_CHILD: &str = "HVI_VIRTIO_FS_HOST_REFUSAL_CHILD";
 
-    // The budget leaves the rest of the process a reserve, but something it
-    // does not count can still take the room: the rest of the VMM or another
-    // process. Then the host refuses first, and the device closes half of what
-    // the VM's exports keep only for speed, so the guest's next request is
-    // served.
+    // The budget leaves the rest of the VMM a reserve, but another process can
+    // fill the system-wide table, and a program that embeds hvi can hold the
+    // room. Then the host refuses first, and the device closes half of what the
+    // VM's exports keep only for speed, so the guest's next request is served.
     //
     // Run in a process of its own, because it lowers the open-file limit.
     #[test]
@@ -13717,7 +14418,7 @@ mod tests {
         // A budget far above what the host will give, so the host refuses
         // before the budget does. Two exports of one VM, as a root filesystem
         // and a project share are.
-        let budget = DescriptorBudget::new(1_000_000);
+        let budget = Arc::new(DescriptorBudget::new(1_000_000));
         dev.join_budget(&budget);
         other.join_budget(&budget);
         dev.own.lock_parked().limit = 1_000_000;
@@ -13762,8 +14463,7 @@ mod tests {
         // open, and keep it from parking, so it has nothing of its own to
         // close. The refusal closes half of the first export's cache, so the
         // guest's next open on the other export is served: the guest's root
-        // filesystem keeps working while a project share holds the
-        // descriptors.
+        // filesystem keeps working while a project share holds the descriptors.
         let mut ballast = Vec::new();
         while let Ok(file) = File::open("/dev/null") {
             ballast.push(file);
@@ -13820,7 +14520,7 @@ mod tests {
         for i in 0..8 {
             fs::write(dir.join(format!("f{i}")), b"x").unwrap();
         }
-        dev.budget.set_limit(4);
+        set_budget(&mut dev, 4);
 
         let mut opened = 0;
         for i in 0..8 {
