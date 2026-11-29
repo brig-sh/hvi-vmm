@@ -41,7 +41,7 @@ use std::task::Waker;
 use vm_memory::VolatileSlice;
 
 use crate::config::CachePolicy;
-use crate::devices::virtio::fs::fdlimit;
+use crate::devices::virtio::fs::budget::{self, Bound, VmOpenFiles};
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{
     self, read_config_bytes, DescriptorChain, DeviceState, Queue, QUEUE_MAX_SIZE,
@@ -1487,36 +1487,25 @@ pub(crate) struct DescriptorBudget {
     exports: Mutex<Vec<Arc<ExportDescriptors>>>,
     /// Whether the budget has refused a request, so that is logged once.
     refused: AtomicBool,
-    /// What the log of that refusal says raises the budget.
-    remedy: &'static str,
+    /// The limit that bounds the budget.
+    bound: Bound,
 }
-
-/// What the log of a refusal says raises a budget that the process's open-file
-/// limit bounds.
-pub(crate) const RAISE_PROCESS_LIMIT: &str =
-    "a higher open-file limit or kern.maxfilesperproc raises the budget";
-
-/// What the log of a refusal says raises a budget that the VM's open-file limit
-/// bounds. It names the limit in words that fit a program that embeds hvi as
-/// well as the flag.
-pub(crate) const RAISE_VM_LIMIT: &str =
-    "a higher open-file limit for the VM (--max-open-files) raises the budget";
 
 impl DescriptorBudget {
     /// Returns a budget of `limit` descriptors that no export draws on yet, and
     /// that the process's open-file limit bounds.
     pub(crate) fn new(limit: usize) -> Self {
-        Self::with_remedy(limit, RAISE_PROCESS_LIMIT)
+        Self::with_bound(limit, Bound::Process)
     }
 
     /// Returns a budget of `limit` descriptors that no export draws on yet, and
-    /// whose refusal says that `remedy` raises it.
-    pub(crate) fn with_remedy(limit: usize, remedy: &'static str) -> Self {
+    /// that `bound` bounds.
+    pub(crate) fn with_bound(limit: usize, bound: Bound) -> Self {
         Self {
             limit,
             exports: Mutex::new(Vec::new()),
             refused: AtomicBool::new(false),
-            remedy,
+            bound,
         }
     }
 
@@ -1528,7 +1517,7 @@ impl DescriptorBudget {
                 "{LOG_PREFIX} virtio-fs: the VM's exports reached their budget of {} open \
                  files, and an open got ENFILE; {}",
                 self.limit,
-                self.remedy
+                self.bound.remedy()
             );
         }
     }
@@ -1706,7 +1695,7 @@ pub struct VirtioFs {
     /// only when the guest sends RELEASE, and each OPENDIR one in
     /// `dir_handles`, released by RELEASEDIR. Without a limit the guest alone
     /// would decide how many of the process's descriptors it takes. See
-    /// [`fdlimit::process_budget`] for why the number is derived and not
+    /// [`VmOpenFiles::budget`] for why the number is derived and not
     /// written down, and [`DescriptorBudget`] for why it is shared.
     budget: Arc<DescriptorBudget>,
     /// Whether the request holds a descriptor that no handle or cache counts.
@@ -1819,10 +1808,12 @@ impl VirtioFs {
         // swap of the path cannot leave the key on one inode and the walks on
         // another.
         // A budget of its own until `join_budget` gives it the VM's.
-        let limit = fdlimit::process_budget(
-            limits::usable_open_files(),
-            fdlimit::vmm_reserve(0, 1, false),
-        );
+        let limit = VmOpenFiles {
+            limit: limits::usable_open_files(),
+            reserve: budget::vmm_reserve(0, 1, false),
+            bound: Bound::Process,
+        }
+        .budget();
         let dirs = DirCache::new(
             &root,
             dir_cache_limit(limit),
@@ -2507,7 +2498,7 @@ impl VirtioFs {
     /// refused a descriptor, and the guest gets that refusal either way.
     ///
     /// The host refuses below the budget only for a cause that
-    /// [`fdlimit::vmm_reserve`] does not cover: another process has filled the
+    /// [`budget::vmm_reserve`] does not cover: another process has filled the
     /// system-wide table, or a program that embeds hvi holds the room. The
     /// parked descriptors and cached directories are kept only for speed, so
     /// closing them takes nothing the guest holds, and the requests after the

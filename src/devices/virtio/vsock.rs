@@ -82,7 +82,10 @@ pub(crate) const MAX_HOST_CONNECTIONS: usize = 1023;
 
 /// The descriptors one relayed connection holds until it ends: the host stream
 /// the device writes, and a clone for each of its two relay threads.
-pub(crate) const DESCRIPTORS_PER_CONNECTION: usize = 3;
+const DESCRIPTORS_PER_CONNECTION: usize = 3;
+
+/// The descriptors the bridge holds at its bound.
+pub(crate) const BRIDGE_DESCRIPTORS: usize = MAX_HOST_CONNECTIONS * DESCRIPTORS_PER_CONNECTION;
 
 /// How long the bridge waits before it accepts again after the host refused it
 /// a descriptor or a thread.
@@ -1365,7 +1368,7 @@ pub(crate) fn open(path: Option<&str>, ram: &Arc<GuestRam>) -> std::io::Result<O
     // bridge's descriptors are therefore added to the limit in force, as far as
     // it can rise.
     RAISED.call_once(|| {
-        let needed = MAX_HOST_CONNECTIONS * DESCRIPTORS_PER_CONNECTION;
+        let needed = BRIDGE_DESCRIPTORS;
         if let Err(e) = crate::limits::reserve_open_files(needed) {
             eprintln!(
                 "{LOG_PREFIX} virtio-vsock: could not raise the open-file limit by {needed} \
