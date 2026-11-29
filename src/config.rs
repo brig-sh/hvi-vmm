@@ -669,10 +669,10 @@ pub struct BootConfig {
     /// device each. Only the Linux backends serve these, and only these.
     pub fs: Vec<FsConfig>,
     /// The most host descriptors hvi holds for the VM, or `None` for
-    /// `devices::virtio::fs::fdlimit::DEFAULT_MAX_OPEN_FILES`. The `fs_shares`
-    /// exports share what is left of it after hvi's own descriptors; see
-    /// `docs/embedding.md`. Only the macOS backend uses it: on Linux the
-    /// daemons hold the exports' descriptors.
+    /// [`DEFAULT_MAX_OPEN_FILES`]. The `fs_shares` exports share what is left
+    /// of it after hvi's own descriptors; see `docs/embedding.md`. Only the
+    /// macOS backend uses it: on Linux the daemons hold the exports'
+    /// descriptors.
     pub max_open_files: Option<usize>,
     pub net: bool,
     /// When set, virtio-net relays frames to this gvisor-tap-vsock gateway QEMU
@@ -736,7 +736,25 @@ pub struct BootConfig {
 /// [`BootConfig::max_open_files`] may be: a guest cannot run a shell on fewer.
 pub(crate) const MIN_EXPORT_OPEN_FILES: usize = 64;
 
+/// The open-file limit of a VM whose caller sets none.
+///
+/// A host runs several VMs, and the descriptor table that matters to it is the
+/// system-wide one, `kern.maxfiles`. A VM that may take everything its process
+/// can hold takes a large part of that table, and a few such VMs can exhaust
+/// it. Only the host can keep the sum of its VMs' limits under the table,
+/// because one hvi process does not know how many others run. So the limit is
+/// the caller's to set. The default is modest: several times the working set of
+/// a compiler build.
+pub const DEFAULT_MAX_OPEN_FILES: usize = 16_384;
+
 impl BootConfig {
+    /// Returns [`max_open_files`](Self::max_open_files), or
+    /// [`DEFAULT_MAX_OPEN_FILES`] when it is `None`.
+    #[must_use]
+    pub fn open_file_limit(&self) -> usize {
+        self.max_open_files.unwrap_or(DEFAULT_MAX_OPEN_FILES)
+    }
+
     /// Refuses a configuration the host's backend cannot boot.
     ///
     /// # Errors

@@ -269,7 +269,7 @@ impl<C: irq::Chip> DeviceManager<C> {
             &cfg.fs_shares,
             cfg.disks.len(),
             cfg.agent_sock.is_some(),
-            cfg.max_open_files,
+            cfg.open_file_limit(),
         )?;
         Ok(())
     }
@@ -375,7 +375,7 @@ impl<C: irq::Chip> DeviceManager<C> {
 
     /// Attaches an export for each of `shares`, served in this process, for a
     /// VM that has `disks` disks, an agent bridge if `agent`, and the open-file
-    /// limit `max_open_files`.
+    /// limit `open_file_limit`.
     ///
     /// # Errors
     ///
@@ -387,10 +387,10 @@ impl<C: irq::Chip> DeviceManager<C> {
         shares: &[FsShare],
         disks: usize,
         agent: bool,
-        max_open_files: Option<usize>,
+        open_file_limit: usize,
     ) -> Result<(), Error> {
         let slots = self.export_slots(shares.len())?;
-        for (export, slot) in worker::attach(shares, disks, agent, max_open_files)?
+        for (export, slot) in worker::attach(shares, disks, agent, open_file_limit)?
             .into_iter()
             .zip(slots)
         {

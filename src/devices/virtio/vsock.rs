@@ -1359,9 +1359,14 @@ pub(crate) fn open(path: Option<&str>, ram: &Arc<GuestRam>) -> std::io::Result<O
     let device = Arc::new(Mutex::new(VirtioVsock::new()));
     let bridge = VsockBridge::bind(path, Arc::clone(&device), Arc::clone(ram))?;
     static RAISED: Once = Once::new();
+    // A shell on Linux starts a process with a soft limit of 1024, and macOS
+    // starts one outside a terminal with 256. Each is fewer descriptors than
+    // the bridge holds at its bound, so the host would refuse the bridge a
+    // descriptor before it reached the bound, and the rest of the VMM with it.
+    // The bridge's descriptors are therefore added to the limit in force.
     RAISED.call_once(|| {
         let needed = MAX_HOST_CONNECTIONS * DESCRIPTORS_PER_CONNECTION;
-        if let Err(e) = raise_open_file_limit_by(needed) {
+        if let Err(e) = crate::limits::reserve_open_files(needed) {
             eprintln!(
                 "{LOG_PREFIX} virtio-vsock: could not raise the open-file limit by {needed} \
                  ({e}); the host may refuse a connection before the agent bridge reaches \
@@ -1373,49 +1378,6 @@ pub(crate) fn open(path: Option<&str>, ram: &Arc<GuestRam>) -> std::io::Result<O
         "{LOG_PREFIX} virtio-vsock: agent bridge on {path} (guest cid {GUEST_CID}, port {AGENT_PORT})"
     );
     Ok(Some(Agent { device, bridge }))
-}
-
-/// The descriptors the rest of the process has run on at the least: the soft
-/// limit macOS gives a process started outside a terminal.
-const DESCRIPTORS_BESIDE_BRIDGE: libc::rlim_t = 256;
-
-/// Raises the soft open-file limit by `needed`, or as far as the hard limit
-/// allows.
-///
-/// A shell on Linux starts a process with a soft limit of 1024, and macOS
-/// starts one outside a terminal with 256. Each is fewer descriptors than the
-/// bridge holds at its bound, so the host would refuse the bridge a descriptor
-/// before it reached the bound, and refuse the rest of the VMM with it. The
-/// bridge's descriptors are added to the limit in force, so the bridge takes
-/// none of the room the process had.
-///
-/// # Errors
-///
-/// Errors if the limit that results is less than `needed` and
-/// [`DESCRIPTORS_BESIDE_BRIDGE`] together. A limit that could not rise, or not
-/// all the way, is enough while it holds both.
-fn raise_open_file_limit_by(needed: usize) -> std::io::Result<()> {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes into a struct we own and fully initialized.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let needed = libc::rlim_t::try_from(needed).unwrap_or(libc::rlim_t::MAX);
-    let soft = limit.rlim_cur;
-    limit.rlim_cur = soft.saturating_add(needed).min(limit.rlim_max);
-    let mut cause = std::io::Error::other(format!("the hard limit is {}", limit.rlim_max));
-    // SAFETY: setrlimit reads a struct we own and fully initialized.
-    if limit.rlim_cur > soft && unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        cause = std::io::Error::last_os_error();
-        limit.rlim_cur = soft;
-    }
-    if limit.rlim_cur < needed.saturating_add(DESCRIPTORS_BESIDE_BRIDGE) {
-        return Err(cause);
-    }
-    Ok(())
 }
 
 /// Logs that the bridge closed a connection it could not relay, once for each
@@ -1933,35 +1895,6 @@ mod tests {
         running.join().unwrap();
         let _ = std::fs::remove_file(&path);
         drop(kept);
-    }
-
-    // The bridge's descriptors at its bound are more than the soft limit a
-    // process starts with on Linux or macOS, so the bridge adds them to it.
-    #[test]
-    fn open_file_limit_rises_by_what_the_bridge_holds() {
-        let limit = || {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: getrlimit writes into a struct we own and fully
-            // initialized.
-            assert_eq!(
-                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-                0
-            );
-            limit
-        };
-        let before = limit();
-        let raised = raise_open_file_limit_by(8);
-        let wanted = before.rlim_cur.saturating_add(8);
-        // Another test may have raised the limit in between, so it is at least
-        // what this raise asked for.
-        let after = limit().rlim_cur;
-        assert!(after >= wanted.min(before.rlim_max));
-        // A limit the hard limit cut short is refused only when it cannot hold
-        // the bridge's descriptors beside the rest of the process's.
-        assert_eq!(raised.is_ok(), after >= 8 + DESCRIPTORS_BESIDE_BRIDGE);
     }
 }
 

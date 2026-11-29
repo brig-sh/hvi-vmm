@@ -12,33 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The open-file limit hvi runs under, raised for the descriptors virtio-fs
-//! holds.
+//! How many host descriptors a VM's exports may hold between them.
 //!
 //! virtio-fs pins one host file descriptor per open guest handle: a `File` in
 //! `handles` for every OPEN, another in `dir_handles` for every OPENDIR,
 //! released only when the guest sends RELEASE or RELEASEDIR. That is the right
 //! design -- the guest's fd is a host fd -- but it means the guest's
-//! concurrency is spent out of hvi's own descriptor table.
-//!
-//! macOS gives a process launched outside a terminal a soft `RLIMIT_NOFILE` of
-//! 256. A build inside the guest goes through that without trying: an idle
-//! guest running only bash already holds ~30, a tree walk holds one per open
-//! directory, and a compiler holds its inputs, its output and every mapped
-//! shared library at once.
-//!
-//! What the guest saw when that happened was not "too many open files". It was
-//! `Input/output error`, on random unrelated files, because virtio-fs reported
-//! every unmapped host errno as EIO -- a Go build failing to open package
-//! archives it had just written, gcc unable to execute its own cc1. Booting the
-//! same image twice, at `ulimit -n 256` the guest fails all over and hvi peaks
-//! at 258 descriptors; at 8192 the identical workload is clean and peaks at
-//! 2134.
-//!
-//! So: ask for as much as the kernel will give, once, at startup. virtiofsd
-//! does the same thing and exposes it as `--rlimit-nofile`.
-
-use std::sync::OnceLock;
+//! concurrency is spent out of hvi's own descriptor table, whose limit
+//! `crate::limits` reads and raises. This module derives from that limit what
+//! the exports may hold, after what the rest of the VMM holds.
 
 /// The descriptors held back for the parts of the VMM that hold a fixed number
 /// whatever devices the VM has: the kernel and the initramfs while they load,
@@ -84,9 +66,6 @@ pub(crate) fn vmm_reserve(disks: usize, exports: usize, agent: bool) -> u64 {
 /// The fewest descriptors a VM's exports are given, whatever the reserve.
 pub(crate) const MIN_BUDGET: usize = crate::config::MIN_EXPORT_OPEN_FILES;
 
-/// The most this module asks the kernel for.
-const CEILING: u64 = 65_536;
-
 /// Returns how many host descriptors a VM's exports may hold between them, when
 /// the process can hold `usable` and the rest of the VMM holds `reserve`.
 ///
@@ -109,281 +88,28 @@ pub(crate) fn is_floored(usable: u64, reserve: u64) -> bool {
     usable < reserve.saturating_add(MIN_BUDGET as u64)
 }
 
-/// Returns how many descriptors the process can hold now; see
-/// `clamp_soft_limit`.
-#[must_use]
-pub(crate) fn usable_limit() -> u64 {
-    let soft = current_open_file_limit().unwrap_or(256);
-    clamp_soft_limit(soft, per_process_cap())
-}
-
-/// The open-file limit of a VM whose caller sets none.
-///
-/// A host runs several VMs, and the descriptor table that matters to it is the
-/// system-wide one, `kern.maxfiles`. A VM that may take everything its process
-/// can hold takes a large part of that table, and a few such VMs can exhaust
-/// it. Only the host can keep the sum of its VMs' limits under the table,
-/// because one hvi process does not know how many others run. So the limit is
-/// the caller's to set. The default is modest: several times the working set of
-/// a compiler build.
-pub const DEFAULT_MAX_OPEN_FILES: usize = 16_384;
-
-/// Returns the open-file limit of a VM whose caller asked for `max_open_files`,
-/// or for [`DEFAULT_MAX_OPEN_FILES`] when it is `None`, in a process that can
-/// hold `usable`: the lower of the two.
+/// Returns the open-file limit of a VM whose caller asked for `limit`, in a
+/// process that can hold `usable`: the lower of the two.
 ///
 /// The limit is the most descriptors hvi holds for the VM, which is
 /// `vmm_reserve` and the exports' budget together. The limits of the VMs on a
 /// host therefore add up to what the VMs can take of the system-wide table.
 #[must_use]
-pub(crate) fn vm_limit(max_open_files: Option<usize>, usable: u64) -> u64 {
-    let wanted = max_open_files.unwrap_or(DEFAULT_MAX_OPEN_FILES);
-    u64::try_from(wanted).unwrap_or(u64::MAX).min(usable)
-}
-
-/// Sets the soft and the hard open-file limit of the process to `limit`, or to
-/// the hard limit in force when that is lower.
-///
-/// `hvi boot` calls it with the VM's open-file limit before it boots. The
-/// process is the VM's alone there, so the kernel then refuses it a descriptor
-/// past the limit. A program that embeds hvi does not call it: the limit is its
-/// process's, and the program holds descriptors of its own.
-///
-/// The hard limit comes down with the soft one, because setting up the exports
-/// and the agent bridge raises the soft limit toward the hard one.
-///
-/// A limit below `MIN_BUDGET` is left alone, for `boot` to refuse.
-///
-/// # Errors
-///
-/// Errors if the limit cannot be read or set.
-pub fn limit_open_files(limit: usize) -> Result<(), String> {
-    if limit < MIN_BUDGET {
-        return Ok(());
-    }
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes into a struct we own and fully initialized.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
-        return Err(format!(
-            "could not read the open-file limit: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let limit = libc::rlim_t::try_from(limit)
-        .unwrap_or(libc::rlim_t::MAX)
-        .min(lim.rlim_max);
-    lim.rlim_cur = limit;
-    lim.rlim_max = limit;
-    // SAFETY: setrlimit reads a struct we own and fully initialized.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } != 0 {
-        return Err(format!(
-            "could not set the open-file limit to {limit}: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
-}
-
-/// Returns how many descriptors a process with the soft limit `soft` can hold
-/// when the kernel's per-process cap is `cap`: the lower of the two.
-///
-/// A soft limit inherited from a shell can be far above the cap, and macOS
-/// accepts it. A budget taken from the soft limit alone is then never reached:
-/// the kernel answers EMFILE first, before any limit or eviction in the device
-/// has run.
-///
-/// When the cap cannot be read, the soft limit is trusted only up to
-/// [`CEILING`], because a soft limit can be above what the kernel lets one
-/// process open.
-fn clamp_soft_limit(soft: u64, cap: Option<u64>) -> u64 {
-    match cap {
-        Some(cap) => soft.min(cap),
-        None => soft.min(CEILING),
-    }
-}
-
-/// Returns `kern.maxfilesperproc`, which is read once.
-///
-/// First read by `raise_open_file_limit`, before the Seatbelt sandbox is
-/// entered: the deny-default profile does not list `sysctl-read`. Exports are
-/// built before the sandbox too, but caching it means a later caller does not
-/// depend on that order.
-fn per_process_cap() -> Option<u64> {
-    static CAP: OnceLock<Option<u64>> = OnceLock::new();
-    *CAP.get_or_init(read_per_process_cap)
-}
-
-fn read_per_process_cap() -> Option<u64> {
-    let mut value: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>();
-    // SAFETY: the name is NUL-terminated and the output is a c_int we own, with
-    // its size passed alongside.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.maxfilesperproc".as_ptr(),
-            (&raw mut value).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    u64::try_from(value).ok().filter(|&cap| cap > 0)
-}
-
-/// The soft `RLIMIT_NOFILE` in force right now.
-fn current_open_file_limit() -> Option<u64> {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes into a struct we own and fully initialized.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
-        return None;
-    }
-    Some(lim.rlim_cur)
-}
-
-/// Raises the soft open-file limit to the hard limit, and reports what was
-/// obtained.
-///
-/// Returns how many descriptors the process can now hold, whether or not the
-/// limit was raised, so the caller can log it; see `clamp_soft_limit`. A
-/// failure to raise is not fatal: hvi still works, it simply cannot serve as
-/// many open files at once, and saying so is more useful than refusing to
-/// start.
-pub fn raise_open_file_limit() -> Result<u64, String> {
-    let cap = per_process_cap();
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes into a struct we own and fully initialized.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
-        return Err(format!(
-            "could not read the open-file limit: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let current: u64 = lim.rlim_cur;
-    let wanted = desired_limit(lim.rlim_max);
-    if current >= wanted {
-        return Ok(clamp_soft_limit(current, cap));
-    }
-
-    let mut next = lim;
-    next.rlim_cur = wanted;
-    // SAFETY: setrlimit reads a struct we own and fully initialized.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
-        return Ok(clamp_soft_limit(wanted, cap));
-    }
-    // Raising to the hard limit can still be refused. Try the largest value
-    // that is accepted rather than giving up on the first refusal: a partial
-    // raise is worth having, and on macOS the hard limit is reported as
-    // unlimited while the kernel enforces kern.maxfilesperproc.
-    let mut best = current;
-    let mut candidate = wanted;
-    while candidate > current {
-        let mut attempt = lim;
-        attempt.rlim_cur = candidate;
-        // SAFETY: as above.
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &attempt) } == 0 {
-            best = candidate;
-            break;
-        }
-        candidate /= 2;
-    }
-    if best > current {
-        Ok(clamp_soft_limit(best, cap))
-    } else {
-        Err(format!(
-            "could not raise the open-file limit above {current}: {}",
-            std::io::Error::last_os_error()
-        ))
-    }
-}
-
-/// The limit to ask for.
-///
-/// `RLIM_INFINITY` is not a number of descriptors, and asking for it on macOS
-/// is refused: the kernel caps a process at `kern.maxfilesperproc` regardless
-/// of what the hard limit claims. Clamp to something large but real, and let
-/// the halving loop above find the ceiling if even that is refused.
-fn desired_limit(hard: u64) -> u64 {
-    if hard == u64::MAX || hard == libc::RLIM_INFINITY {
-        return CEILING;
-    }
-    hard.min(CEILING)
+pub(crate) fn vm_limit(limit: usize, usable: u64) -> u64 {
+    u64::try_from(limit).unwrap_or(u64::MAX).min(usable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_unlimited_hard_limit_is_clamped_to_something_real() {
-        // RLIM_INFINITY is not a descriptor count. Asking the kernel for it is
-        // how the first version of this failed on macOS.
-        assert_eq!(desired_limit(u64::MAX), 65_536);
-        assert_eq!(desired_limit(libc::RLIM_INFINITY), 65_536);
-    }
-
-    #[test]
-    fn a_finite_hard_limit_is_respected() {
-        assert_eq!(desired_limit(1024), 1024);
-        assert_eq!(desired_limit(200_000), 65_536);
-    }
-
-    #[test]
-    fn usable_limit_is_the_lower_of_soft_and_cap() {
-        assert_eq!(clamp_soft_limit(1_048_576, Some(92_160)), 92_160);
-        assert_eq!(clamp_soft_limit(256, Some(92_160)), 256);
-    }
-
-    #[test]
-    fn unreadable_cap_trusts_the_soft_limit_only_up_to_the_ceiling() {
-        assert_eq!(clamp_soft_limit(1_048_576, None), CEILING);
-        assert_eq!(clamp_soft_limit(1024, None), 1024);
-    }
-
-    #[test]
-    fn raising_gives_at_least_what_we_started_with() {
-        // The point of the exercise: after this call the process can hold more
-        // open files than the macOS default of 256, or we learn why not.
-        let before = {
-            let mut lim = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: as in raise_open_file_limit.
-            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
-            lim.rlim_cur
-        };
-        // `raise_open_file_limit` reports the usable limit, so compare it with
-        // the usable limit before the raise.
-        let before = clamp_soft_limit(before, per_process_cap());
-        match raise_open_file_limit() {
-            Ok(now) => assert!(now >= before, "the limit went down: {before} -> {now}"),
-            Err(e) => panic!("could not raise the open-file limit: {e}"),
-        }
-    }
-
-    // The VM's limit is what its caller asked for, the default when it asked
-    // for nothing, and never more than the process can hold.
+    // The VM's limit is what its caller asked for, and never more than the
+    // process can hold.
     #[test]
     fn vm_limit_is_what_the_caller_set_up_to_what_the_process_can_hold() {
-        assert_eq!(vm_limit(Some(512), 92_160), 512);
-        assert_eq!(
-            vm_limit(None, 92_160),
-            u64::try_from(DEFAULT_MAX_OPEN_FILES).unwrap()
-        );
-        assert_eq!(vm_limit(Some(usize::MAX), 92_160), 92_160);
-        assert_eq!(vm_limit(None, 256), 256);
+        assert_eq!(vm_limit(512, 92_160), 512);
+        assert_eq!(vm_limit(usize::MAX, 92_160), 92_160);
+        assert_eq!(vm_limit(16_384, 256), 256);
     }
 
     // The reserve grows with what the VM holds beside its exports' budget, so

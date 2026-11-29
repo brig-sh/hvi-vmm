@@ -628,7 +628,7 @@ how it works.
 | Area | Files |
 | --- | --- |
 | Crate root and backend selection | `lib.rs`, `arch/<arch>/mod.rs` |
-| CLI and configuration | `main.rs`, `config.rs` |
+| CLI and configuration | `main.rs`, `config.rs`, `limits.rs` |
 | Backends | `arch/aarch64/hvf/`, `arch/aarch64/kvm/`, `arch/x86_64/kvm/`, `arch/aarch64/smoke.rs` |
 | arm64 guest support | `arch/aarch64/`: `loader.rs`, `layout.rs`, `fdt.rs`, `esr.rs`, `psci.rs` |
 | x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs` |
