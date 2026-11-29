@@ -396,14 +396,15 @@ mod tests {
         assert_eq!(unsafe { libc::raise(signal) }, 0);
     }
 
-    /// Runs [`stop_signal_child`] for `case` in a process of its own, so no
-    /// other test has touched the signals' actions, and returns how it ended
-    /// and what it wrote to stdout and to stderr.
+    /// Returns how [`stop_signal_child`] ended for `case`, run in a process of
+    /// its own, and what it wrote to stdout and to stderr.
+    ///
+    /// No other test has touched the signals' actions in that process.
     ///
     /// A child that hangs fails the test rather than holding it up.
     fn run_child(case: &str) -> (ExitStatus, String, String) {
-        // `--nocapture`, since the case can end the process before the test
-        // harness prints what it captured.
+        // The child runs with `--nocapture`, since the case can end the process
+        // before the test harness prints what it captured.
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "signal::tests::stop_signal_child", "--nocapture"])
             .env(CHILD, case)
@@ -412,6 +413,11 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // Both pipes are read while the child runs. A child that writes more
+        // than a pipe holds, as a panic with a backtrace can, would otherwise
+        // block on the write and be reported as hung.
+        let out = spawn_reader(child.stdout.take().unwrap());
+        let err = spawn_reader(child.stderr.take().unwrap());
         let deadline = Instant::now() + Duration::from_secs(20);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -424,21 +430,12 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let mut out = String::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut out)
-            .unwrap();
-        let mut err = String::new();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut err)
-            .unwrap();
-        (status, out, err)
+        (status, out.join().unwrap(), err.join().unwrap())
+    }
+
+    /// Returns a thread that reads `pipe` to its end and yields what it read.
+    fn spawn_reader(pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || std::io::read_to_string(pipe).unwrap())
     }
 
     /// Whether the handler a test installs before [`stop_on_signals`] ran.
@@ -561,9 +558,19 @@ mod tests {
                     _ => Ok(Stop::Requested),
                 });
             }
+            // The case writes more than a pipe holds, so `run_child` must read
+            // the pipe while the child runs.
+            "noisy" => {
+                std::io::stdout().write_all(&[b'x'; NOISY_LEN]).unwrap();
+                std::io::stdout().flush().unwrap();
+                std::process::exit(15);
+            }
             other => unreachable!("unknown case {other}"),
         }
     }
+
+    /// The number of bytes the `noisy` case writes to stdout.
+    const NOISY_LEN: usize = 1 << 20;
 
     /// Blocks `signals` on the calling thread.
     fn block(signals: &[libc::c_int]) {
@@ -576,6 +583,13 @@ mod tests {
             }
             libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn child_writing_more_than_a_pipe_holds_ends() {
+        let (status, out, _) = run_child("noisy");
+        assert_eq!(status.code(), Some(15), "child ended with {status:?}");
+        assert_eq!(out.matches('x').count(), NOISY_LEN);
     }
 
     #[test]
