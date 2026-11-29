@@ -46,6 +46,7 @@ use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{
     self, read_config_bytes, DescriptorChain, DeviceState, Queue, QUEUE_MAX_SIZE,
 };
+use crate::limits;
 use crate::memory::{read_vectored_at_volatile, write_vectored_at_volatile, GuestRam, IOV_MAX};
 use crate::LOG_PREFIX;
 
@@ -1818,8 +1819,10 @@ impl VirtioFs {
         // swap of the path cannot leave the key on one inode and the walks on
         // another.
         // A budget of its own until `join_budget` gives it the VM's.
-        let limit =
-            fdlimit::process_budget(fdlimit::usable_limit(), fdlimit::vmm_reserve(0, 1, false));
+        let limit = fdlimit::process_budget(
+            limits::usable_open_files(),
+            fdlimit::vmm_reserve(0, 1, false),
+        );
         let dirs = DirCache::new(
             &root,
             dir_cache_limit(limit),
@@ -14526,15 +14529,10 @@ mod tests {
         let other_nodes: Vec<u64> = (0..FILES)
             .map(|i| lookup_node(&mut other, FUSE_ROOT_ID, format!("f{i}").as_bytes()))
             .collect();
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit writes into a struct we own and fully initialized.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
-        lim.rlim_cur = 128;
-        // SAFETY: setrlimit reads a struct we own and fully initialized.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0);
+        let limit = crate::limits::OpenFileLimit::current().unwrap();
+        crate::limits::OpenFileLimit { soft: 128, ..limit }
+            .set()
+            .unwrap();
 
         // The guest gets the host's refusal, as a program would, and tries
         // again once, as one that handles it would.

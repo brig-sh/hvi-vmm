@@ -28,6 +28,7 @@ use super::server::{self, VirtioFs};
 use crate::config::FsShare;
 use crate::devices::virtio::wake::WorkerWake;
 use crate::io_threads::HostWork;
+use crate::limits;
 use crate::memory::GuestRam;
 use crate::sandbox::Thread;
 use crate::teardown::StopToken;
@@ -46,8 +47,8 @@ pub(crate) struct Export {
 }
 
 /// Builds an export for each of `shares`, in order, for a VM that has `disks`
-/// disks, an agent bridge if `agent`, and the open-file limit `max_open_files`
-/// or the default when that is `None`.
+/// disks, an agent bridge if `agent`, and the open-file limit
+/// `open_file_limit`.
 ///
 /// The open-file limit is raised before the first export, since an export holds
 /// a host descriptor for each handle the guest has open. macOS gives a process
@@ -66,14 +67,14 @@ pub(crate) fn attach(
     shares: &[FsShare],
     disks: usize,
     agent: bool,
-    max_open_files: Option<usize>,
+    open_file_limit: usize,
 ) -> io::Result<Vec<Export>> {
     let reserve = fdlimit::vmm_reserve(disks, shares.len(), agent);
     let floor = fdlimit::MIN_BUDGET;
     if !shares.is_empty() {
         // Refused, where a process limit that is too small only gets a warning
         // below: the caller set this one and can set another.
-        let wanted = fdlimit::vm_limit(max_open_files, u64::MAX);
+        let wanted = fdlimit::vm_limit(open_file_limit, u64::MAX);
         let least = reserve.saturating_add(floor as u64);
         if wanted < least {
             return Err(io::Error::new(
@@ -85,17 +86,14 @@ pub(crate) fn attach(
                 ),
             ));
         }
-        match fdlimit::raise_open_file_limit() {
+        match limits::raise_open_files() {
             Ok(limit) => eprintln!("{LOG_PREFIX} open-file limit: {limit}"),
-            Err(e) => eprintln!(
-                "{LOG_PREFIX} open-file limit: could not raise it ({e}); \
-                 a busy guest may see EMFILE as I/O errors"
-            ),
+            Err(e) => eprintln!("{LOG_PREFIX} {e}; a busy guest may see EMFILE as I/O errors"),
         }
     }
     // Read after the raise whether or not it worked: a process that could not
     // raise its limit is the one most likely to be short.
-    let usable = fdlimit::usable_limit();
+    let usable = limits::usable_open_files();
     if !shares.is_empty() && fdlimit::is_floored(usable, reserve) {
         eprintln!(
             "{LOG_PREFIX} open-file limit: {usable} is less than the {reserve} descriptors \
@@ -105,10 +103,10 @@ pub(crate) fn attach(
     }
     // One budget for every export; see `server::DescriptorBudget`. It is what
     // the VM's limit leaves after the reserve; see `fdlimit::vm_limit`.
-    let limit = fdlimit::vm_limit(max_open_files, usable);
+    let limit = fdlimit::vm_limit(open_file_limit, usable);
     let budget = Arc::new(server::DescriptorBudget::with_remedy(
         fdlimit::process_budget(limit, reserve),
-        remedy(fdlimit::vm_limit(max_open_files, u64::MAX), usable),
+        remedy(fdlimit::vm_limit(open_file_limit, u64::MAX), usable),
     ));
     if !shares.is_empty() {
         eprintln!(

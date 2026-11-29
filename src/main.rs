@@ -277,11 +277,6 @@ fn boot_guest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--disk" => push_disk(&mut disks, it.next())?,
             "--max-open-files" => {
                 let limit = it.next().ok_or("--max-open-files needs a value")?.parse()?;
-                #[cfg(target_os = "linux")]
-                eprintln!(
-                    "[hvi] note: --max-open-files has no effect on Linux; the vhost-user \
-                     daemon holds the descriptors (virtiofsd: --rlimit-nofile)"
-                );
                 max_open_files = Some(limit);
             }
             // The old names of `uid=` and `gid=` on an `--fs path=` export.
@@ -485,18 +480,8 @@ fn boot_guest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         },
         stop: Some(stop_registration),
     };
-    // This process is the VM's alone, so the kernel holds it to the VM's
-    // open-file limit.
-    #[cfg(target_os = "macos")]
-    {
-        use hvi::devices::virtio::fs::fdlimit;
-
-        let limit = cfg
-            .max_open_files
-            .unwrap_or(fdlimit::DEFAULT_MAX_OPEN_FILES);
-        if let Err(e) = fdlimit::limit_open_files(limit) {
-            eprintln!("[hvi] note: {e}");
-        }
+    if let Err(e) = hvi::limits::apply_open_file_limit(&cfg) {
+        eprintln!("[hvi] note: {e}");
     }
     eprintln!("booting {kernel_path} with {mem_mib} MiB ...");
     signals.finish(hvi::boot(cfg))
