@@ -762,20 +762,16 @@ impl BootConfig {
     /// any.
     ///
     /// The reserve grows with the VM's disks, exports and agent bridge; see
-    /// `fdlimit::vmm_reserve`.
+    /// `budget::vmm_reserve`.
     ///
     /// # Errors
     ///
     /// Errors with the least limit the VM can run with.
     #[cfg(target_os = "macos")]
     pub(crate) fn check_open_file_limit(&self) -> Result<(), String> {
-        let reserve = crate::devices::virtio::fs::fdlimit::vmm_reserve(
-            self.disks.len(),
-            self.fs_shares.len(),
-            self.agent_sock.is_some(),
-        );
-        let reserve = usize::try_from(reserve).unwrap_or(usize::MAX);
-        let limit = self.open_file_limit();
+        // The check is on the limit asked for, whatever the process can hold.
+        let open_files = crate::devices::virtio::fs::budget::VmOpenFiles::new(self, usize::MAX);
+        let (limit, reserve) = (open_files.limit, open_files.reserve);
         if self.fs_shares.is_empty() {
             if limit < reserve {
                 return Err(format!(
@@ -783,11 +779,11 @@ impl BootConfig {
                      reserves for itself"
                 ));
             }
-        } else if limit < reserve.saturating_add(MIN_EXPORT_OPEN_FILES) {
+        } else if open_files.is_floored() {
             return Err(format!(
                 "--max-open-files {limit}: this VM needs at least {}, {reserve} that hvi \
                  reserves for itself and {MIN_EXPORT_OPEN_FILES} for the exports",
-                reserve.saturating_add(MIN_EXPORT_OPEN_FILES)
+                open_files.least_limit()
             ));
         }
         Ok(())
@@ -1527,8 +1523,7 @@ mod tests {
     /// and an agent bridge if `agent`.
     #[cfg(target_os = "macos")]
     fn reserve(disks: usize, exports: usize, agent: bool) -> usize {
-        let reserve = crate::devices::virtio::fs::fdlimit::vmm_reserve(disks, exports, agent);
-        usize::try_from(reserve).unwrap()
+        crate::devices::virtio::fs::budget::vmm_reserve(disks, exports, agent)
     }
 
     // The agent bridge reserves descriptors of its own, so a VM with one and no

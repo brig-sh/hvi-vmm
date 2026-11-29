@@ -40,7 +40,7 @@ const MACOS_SOFT_LIMIT: u64 = 256;
 /// A guest that took the process's last descriptor would break parts of the VMM
 /// it never talks to. Only virtio-fs turns that failure into an errno the guest
 /// understands, and every other part fails with no clear cause.
-pub(crate) const BASE_RESERVE: u64 = 128;
+pub(crate) const BASE_RESERVE: usize = 128;
 
 /// The most [`raise_open_files`] asks the kernel for.
 #[cfg(target_os = "macos")]
@@ -161,27 +161,26 @@ pub fn apply_open_file_limit(cfg: &BootConfig) -> io::Result<()> {
 /// [`clamp_soft_limit`].
 #[cfg(target_os = "macos")]
 #[must_use]
-pub(crate) fn usable_open_files() -> u64 {
+pub(crate) fn usable_open_files() -> usize {
     let soft = OpenFileLimit::current().map_or(MACOS_SOFT_LIMIT, |limit| limit.soft);
     clamp_soft_limit(soft, per_process_cap())
 }
 
 /// Raises the soft open-file limit toward the hard limit, up to [`CEILING`].
 ///
-/// Returns how many descriptors the process can then hold, bounded by
-/// [`clamp_soft_limit`], also when the limit was already that high.
+/// A soft limit already that high stays as it is. [`usable_open_files`] then
+/// says how many descriptors the process can hold.
 ///
 /// # Errors
 ///
 /// Errors if the limit cannot be read, or cannot be raised at all.
 #[cfg(target_os = "macos")]
-pub(crate) fn raise_open_files() -> io::Result<u64> {
-    let cap = per_process_cap();
+pub(crate) fn raise_open_files() -> io::Result<()> {
     let limit = OpenFileLimit::current()?;
     let current = limit.soft;
     let wanted = desired_limit(limit.hard);
     if current >= wanted {
-        return Ok(clamp_soft_limit(current, cap));
+        return Ok(());
     }
     // The kernel can refuse `wanted` below the hard limit, since macOS enforces
     // kern.maxfilesperproc. Halving finds a value it accepts.
@@ -193,7 +192,7 @@ pub(crate) fn raise_open_files() -> io::Result<u64> {
         })
         .set()
         {
-            Ok(()) => return Ok(clamp_soft_limit(candidate, cap)),
+            Ok(()) => return Ok(()),
             Err(e) => e,
         };
         candidate /= 2;
@@ -211,14 +210,14 @@ pub(crate) fn raise_open_files() -> io::Result<u64> {
 /// On macOS `BootConfig::check` has already required the VM's whole reserve, so
 /// [`BASE_RESERVE`] is enough.
 #[cfg(target_os = "macos")]
-const BRIDGE_MARGIN: u64 = BASE_RESERVE;
+const BRIDGE_MARGIN: usize = BASE_RESERVE;
 
 /// The descriptors [`reserve_open_files`] leaves for the rest of the VMM.
 ///
 /// On Linux nothing else counts the disks, the vCPUs or KVM's eventfds, so the
 /// margin is twice [`BASE_RESERVE`].
 #[cfg(target_os = "linux")]
-const BRIDGE_MARGIN: u64 = 2 * BASE_RESERVE;
+const BRIDGE_MARGIN: usize = 2 * BASE_RESERVE;
 
 /// Raises the soft open-file limit by `needed`, or as far as the hard limit
 /// allows.
@@ -230,6 +229,7 @@ const BRIDGE_MARGIN: u64 = 2 * BASE_RESERVE;
 /// or not all the way, is enough while it holds both.
 pub(crate) fn reserve_open_files(needed: usize) -> io::Result<()> {
     let limit = OpenFileLimit::current()?;
+    let least = u64::try_from(needed.saturating_add(BRIDGE_MARGIN)).unwrap_or(u64::MAX);
     let needed = u64::try_from(needed).unwrap_or(u64::MAX);
     let raised = OpenFileLimit {
         soft: limit.soft.saturating_add(needed).min(limit.hard),
@@ -237,14 +237,10 @@ pub(crate) fn reserve_open_files(needed: usize) -> io::Result<()> {
     };
     if raised.soft > limit.soft {
         if let Err(e) = raised.set() {
-            return if limit.soft >= needed.saturating_add(BRIDGE_MARGIN) {
-                Ok(())
-            } else {
-                Err(e)
-            };
+            return if limit.soft >= least { Ok(()) } else { Err(e) };
         }
     }
-    if raised.soft < needed.saturating_add(BRIDGE_MARGIN) {
+    if raised.soft < least {
         return Err(io::Error::other(format!(
             "the hard limit is {}",
             limit.hard
@@ -262,8 +258,8 @@ pub(crate) fn reserve_open_files(needed: usize) -> io::Result<()> {
 /// When the cap cannot be read, the soft limit is trusted only up to
 /// [`CEILING`].
 #[cfg(target_os = "macos")]
-fn clamp_soft_limit(soft: u64, cap: Option<u64>) -> u64 {
-    soft.min(cap.unwrap_or(CEILING))
+fn clamp_soft_limit(soft: u64, cap: Option<u64>) -> usize {
+    usize::try_from(soft.min(cap.unwrap_or(CEILING))).unwrap_or(usize::MAX)
 }
 
 /// Returns `kern.maxfilesperproc`, or `None` when it cannot be read.
@@ -342,20 +338,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn unreadable_cap_trusts_the_soft_limit_only_up_to_the_ceiling() {
-        assert_eq!(clamp_soft_limit(1_048_576, None), CEILING);
+        assert_eq!(clamp_soft_limit(1_048_576, None), 65_536);
         assert_eq!(clamp_soft_limit(1024, None), 1024);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn raising_gives_at_least_what_we_started_with() {
-        // `raise_open_files` returns the usable limit, so it is compared with
-        // the usable limit before the raise.
-        let before = clamp_soft_limit(OpenFileLimit::current().unwrap().soft, per_process_cap());
-        match raise_open_files() {
-            Ok(now) => assert!(now >= before, "the limit went down: {before} -> {now}"),
-            Err(e) => panic!("could not raise the open-file limit: {e}"),
+        let before = usable_open_files();
+        if let Err(e) = raise_open_files() {
+            panic!("could not raise the open-file limit: {e}");
         }
+        let now = usable_open_files();
+        assert!(now >= before, "the limit went down: {before} -> {now}");
     }
 
     #[test]
@@ -369,6 +364,6 @@ mod tests {
         assert!(after >= wanted.min(before.hard));
         // A limit the hard limit cut short is refused only when it cannot hold
         // the added descriptors beside the rest of the VMM's.
-        assert_eq!(raised.is_ok(), after >= 8 + BRIDGE_MARGIN);
+        assert_eq!(raised.is_ok(), after >= 8 + BRIDGE_MARGIN as u64);
     }
 }

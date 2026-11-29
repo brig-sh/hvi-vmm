@@ -23,9 +23,9 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::task::Waker;
 use std::time::Duration;
 
-use super::fdlimit;
+use super::budget::VmOpenFiles;
 use super::server::{self, VirtioFs};
-use crate::config::FsShare;
+use crate::config::{BootConfig, MIN_EXPORT_OPEN_FILES};
 use crate::devices::virtio::wake::WorkerWake;
 use crate::io_threads::HostWork;
 use crate::limits;
@@ -46,9 +46,8 @@ pub(crate) struct Export {
     pub(crate) writable: bool,
 }
 
-/// Builds an export for each of `shares`, in order, for a VM that has `disks`
-/// disks, an agent bridge if `agent`, and the open-file limit
-/// `open_file_limit`.
+/// Builds an export for each share `cfg` names, in order, all drawing on one
+/// budget of the VM's open files.
 ///
 /// The open-file limit is raised before the first export, since an export holds
 /// a host descriptor for each handle the guest has open. macOS gives a process
@@ -61,48 +60,43 @@ pub(crate) struct Export {
 /// made.
 // An export's root is resolved once, before any guest request; see clippy.toml.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn attach(
-    shares: &[FsShare],
-    disks: usize,
-    agent: bool,
-    open_file_limit: usize,
-) -> io::Result<Vec<Export>> {
-    let reserve = fdlimit::vmm_reserve(disks, shares.len(), agent);
-    let floor = fdlimit::MIN_BUDGET;
+pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
+    let shares = &cfg.fs_shares;
+    if shares.is_empty() {
+        return Ok(Vec::new());
+    }
     // `BootConfig::check` has refused a VM limit too small for the reserve and
     // the exports' floor by the time `boot` gets here. A process limit that is
     // too small only gets a warning below, since whoever started the process
     // set it.
-    if !shares.is_empty() {
-        match limits::raise_open_files() {
-            Ok(limit) => eprintln!("{LOG_PREFIX} open-file limit: {limit}"),
-            Err(e) => eprintln!("{LOG_PREFIX} {e}; a busy guest may see EMFILE as I/O errors"),
-        }
-    }
+    let raised = limits::raise_open_files();
     // Read after the raise whether or not it worked: a process that could not
     // raise its limit is the one most likely to be short.
     let usable = limits::usable_open_files();
-    if !shares.is_empty() && fdlimit::is_floored(usable, reserve) {
+    match raised {
+        Ok(()) => eprintln!("{LOG_PREFIX} open-file limit: {usable}"),
+        Err(e) => eprintln!("{LOG_PREFIX} {e}; a busy guest may see EMFILE as I/O errors"),
+    }
+    let open_files = VmOpenFiles::new(cfg, usable);
+    let (reserve, floor) = (open_files.reserve, MIN_EXPORT_OPEN_FILES);
+    if open_files.is_floored() {
         eprintln!(
             "{LOG_PREFIX} open-file limit: {usable} is less than the {reserve} descriptors \
              hvi reserves for itself and {floor} for the exports; the exports get {floor} \
              anyway"
         );
     }
-    // One budget for every export; see `server::DescriptorBudget`. It is what
-    // the VM's limit leaves after the reserve; see `fdlimit::vm_limit`.
-    let limit = fdlimit::vm_limit(open_file_limit, usable);
-    let budget = Arc::new(server::DescriptorBudget::with_remedy(
-        fdlimit::process_budget(limit, reserve),
-        remedy(fdlimit::vm_limit(open_file_limit, u64::MAX), usable),
+    // One budget for every export; see `server::DescriptorBudget`.
+    let budget = Arc::new(server::DescriptorBudget::with_bound(
+        open_files.budget(),
+        open_files.bound,
     ));
-    if !shares.is_empty() {
-        eprintln!(
-            "{LOG_PREFIX} virtio-fs: the exports may hold {} of the VM's {limit} open files \
-             together; hvi reserves {reserve} for itself",
-            budget.limit()
-        );
-    }
+    eprintln!(
+        "{LOG_PREFIX} virtio-fs: the exports may hold {} of the VM's {} open files \
+         together; hvi reserves {reserve} for itself",
+        budget.limit(),
+        open_files.limit
+    );
     let mut exports = Vec::with_capacity(shares.len());
     for (index, share) in shares.iter().enumerate() {
         let root = std::fs::canonicalize(&share.path)?;
@@ -256,21 +250,6 @@ pub(crate) fn run_fs_worker(
     dev.lock().unwrap().drain_notified(mem);
 }
 
-/// Returns what the log of a budget refusal says raises the budget, for a VM
-/// whose caller asked for an open-file limit of `wanted` in a process that can
-/// hold `usable`.
-///
-/// The VM's limit bounds the budget unless the process can hold less. `hvi
-/// boot` sets its process's limit to the VM's, so the two are then equal, and
-/// the VM's limit is the one to raise.
-fn remedy(wanted: u64, usable: u64) -> &'static str {
-    if wanted <= usable {
-        server::RAISE_VM_LIMIT
-    } else {
-        server::RAISE_PROCESS_LIMIT
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -321,12 +300,5 @@ mod tests {
         report.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(finished, "the report waited for the device");
-    }
-
-    #[test]
-    fn refusal_names_the_limit_that_bounds_the_budget() {
-        assert_eq!(remedy(16_384, 92_160), server::RAISE_VM_LIMIT);
-        assert_eq!(remedy(16_384, 16_384), server::RAISE_VM_LIMIT);
-        assert_eq!(remedy(16_384, 4_096), server::RAISE_PROCESS_LIMIT);
     }
 }

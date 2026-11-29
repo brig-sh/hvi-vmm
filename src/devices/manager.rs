@@ -37,8 +37,6 @@ use vmm_sys_util::eventfd::EventFd;
 
 #[cfg(target_os = "linux")]
 use crate::config::FsConfig;
-#[cfg(target_os = "macos")]
-use crate::config::FsShare;
 use crate::config::{BootConfig, DiskConfig};
 use crate::devices::bus::{self, Bus};
 use crate::devices::irq;
@@ -265,12 +263,7 @@ impl<C: irq::Chip> DeviceManager<C> {
         #[cfg(target_os = "linux")]
         self.attach_exports(&cfg.fs, ram_fd)?;
         #[cfg(target_os = "macos")]
-        self.attach_exports(
-            &cfg.fs_shares,
-            cfg.disks.len(),
-            cfg.agent_sock.is_some(),
-            cfg.open_file_limit(),
-        )?;
+        self.attach_exports(cfg)?;
         Ok(())
     }
 
@@ -373,27 +366,16 @@ impl<C: irq::Chip> DeviceManager<C> {
         Ok(())
     }
 
-    /// Attaches an export for each of `shares`, served in this process, for a
-    /// VM that has `disks` disks, an agent bridge if `agent`, and the open-file
-    /// limit `open_file_limit`.
+    /// Attaches an export for each share `cfg` names, served in this process.
     ///
     /// # Errors
     ///
     /// Errors when no slot is left for an export, `worker::attach` fails, or a
     /// range overlaps one already on the bus.
     #[cfg(target_os = "macos")]
-    fn attach_exports(
-        &mut self,
-        shares: &[FsShare],
-        disks: usize,
-        agent: bool,
-        open_file_limit: usize,
-    ) -> Result<(), Error> {
-        let slots = self.export_slots(shares.len())?;
-        for (export, slot) in worker::attach(shares, disks, agent, open_file_limit)?
-            .into_iter()
-            .zip(slots)
-        {
+    fn attach_exports(&mut self, cfg: &BootConfig) -> Result<(), Error> {
+        let slots = self.export_slots(cfg.fs_shares.len())?;
+        for (export, slot) in worker::attach(cfg)?.into_iter().zip(slots) {
             self.attach_virtio(DeviceKind::Fs, slot, &export.dev)?;
             export.queue_threads(&self.ram, &mut self.devices.host);
             self.devices.exports.push(export);
