@@ -107,8 +107,14 @@ pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
             share.tag,
             if writable { "read-write" } else { "read-only" }
         );
-        let mut dev = VirtioFs::new(root.clone(), &share.tag, writable, share.cache)?;
-        dev.join_budget(&budget, shares.len());
+        let mut dev = VirtioFs::with_budget(
+            root.clone(),
+            &share.tag,
+            writable,
+            share.cache,
+            &budget,
+            shares.len(),
+        )?;
         dev.set_guest_ids(server::GuestIds {
             uid: share.uid,
             gid: share.gid,
