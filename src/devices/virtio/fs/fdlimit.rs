@@ -22,15 +22,7 @@
 //! `crate::limits` reads and raises. This module derives from that limit what
 //! the exports may hold, after what the rest of the VMM holds.
 
-/// The descriptors held back for the parts of the VMM that hold a fixed number
-/// whatever devices the VM has: the kernel and the initramfs while they load,
-/// the event ledger, the control socket, the network connection and stdio.
-///
-/// A guest that took the process's last descriptor would break parts of the VMM
-/// it never talks to. Only virtio-fs turns that failure into an errno the guest
-/// understands, and every other part fails with no clear cause. [`vmm_reserve`]
-/// adds what the VM's devices hold.
-const BASE_RESERVE: u64 = 128;
+use crate::limits::BASE_RESERVE;
 
 /// The descriptors a disk holds while the VM runs: its image, and the two ends
 /// of the pipe that wakes its worker.

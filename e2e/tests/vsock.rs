@@ -166,3 +166,34 @@ fn hundred_connections_dropped_mid_transfer_leave_the_bridge_serving() {
     );
     vm.power_off();
 }
+
+// The least open-file limit hvi accepts for a VM counts what its agent bridge
+// holds at its bound, so at that limit the bridge has all it needs and reports
+// no shortfall.
+#[cfg(target_os = "macos")]
+#[test]
+fn least_open_file_limit_holds_the_agent_bridge() {
+    let refused = Vm::builder()
+        .arg("--max-open-files")
+        .arg("64")
+        .spawn()
+        .wait(Duration::from_secs(10));
+    refused.assert_refused("this VM needs at least ");
+    let least: u64 = refused
+        .stderr
+        .split("needs at least ")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|number| number.trim().parse().ok())
+        .expect("the refusal names the least limit");
+    let ended = Vm::builder()
+        .arg("--max-open-files")
+        .arg(least.to_string())
+        .boot()
+        .power_off();
+    assert!(
+        !ended.stderr.contains("could not raise the open-file limit"),
+        "the agent bridge reported a shortfall at --max-open-files {least}:\n{}",
+        ended.stderr
+    );
+}

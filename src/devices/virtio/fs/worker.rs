@@ -58,9 +58,7 @@ pub(crate) struct Export {
 /// # Errors
 ///
 /// Errors if a share's directory does not resolve, or its device cannot be
-/// made. Errors with `InvalidInput` if the VM's open-file limit leaves the
-/// exports fewer than `fdlimit::MIN_BUDGET` descriptors beside what hvi
-/// reserves for itself.
+/// made.
 // An export's root is resolved once, before any guest request; see clippy.toml.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn attach(
@@ -71,21 +69,11 @@ pub(crate) fn attach(
 ) -> io::Result<Vec<Export>> {
     let reserve = fdlimit::vmm_reserve(disks, shares.len(), agent);
     let floor = fdlimit::MIN_BUDGET;
+    // `BootConfig::check` has refused a VM limit too small for the reserve and
+    // the exports' floor by the time `boot` gets here. A process limit that is
+    // too small only gets a warning below, since whoever started the process
+    // set it.
     if !shares.is_empty() {
-        // Refused, where a process limit that is too small only gets a warning
-        // below: the caller set this one and can set another.
-        let wanted = fdlimit::vm_limit(open_file_limit, u64::MAX);
-        let least = reserve.saturating_add(floor as u64);
-        if wanted < least {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "the VM's open-file limit (--max-open-files) is {wanted}, and this VM \
-                     needs at least {least}: {reserve} that hvi reserves for itself and \
-                     {floor} for the exports"
-                ),
-            ));
-        }
         match limits::raise_open_files() {
             Ok(limit) => eprintln!("{LOG_PREFIX} open-file limit: {limit}"),
             Err(e) => eprintln!("{LOG_PREFIX} {e}; a busy guest may see EMFILE as I/O errors"),
