@@ -1359,11 +1359,11 @@ pub(crate) fn open(path: Option<&str>, ram: &Arc<GuestRam>) -> std::io::Result<O
     let device = Arc::new(Mutex::new(VirtioVsock::new()));
     let bridge = VsockBridge::bind(path, Arc::clone(&device), Arc::clone(ram))?;
     static RAISED: Once = Once::new();
-    // A shell on Linux starts a process with a soft limit of 1024, and macOS
-    // starts one outside a terminal with 256. Each is fewer descriptors than
-    // the bridge holds at its bound, so the host would refuse the bridge a
-    // descriptor before it reached the bound, and the rest of the VMM with it.
-    // The bridge's descriptors are therefore added to the limit in force.
+    // The soft limit a process starts with can be lower than what the bridge
+    // holds at its bound. The host would then refuse the bridge a descriptor
+    // before it reached the bound, and refuse the rest of the VMM too. The
+    // bridge's descriptors are therefore added to the limit in force, as far as
+    // it can rise.
     RAISED.call_once(|| {
         let needed = MAX_HOST_CONNECTIONS * DESCRIPTORS_PER_CONNECTION;
         if let Err(e) = crate::limits::reserve_open_files(needed) {

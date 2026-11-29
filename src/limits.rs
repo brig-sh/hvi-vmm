@@ -28,7 +28,19 @@ use crate::LOG_PREFIX;
 
 /// The soft open-file limit macOS gives a process started outside a terminal,
 /// and so the fewest descriptors the process can count on running with.
-pub(crate) const MACOS_SOFT_LIMIT: u64 = 256;
+#[cfg(target_os = "macos")]
+const MACOS_SOFT_LIMIT: u64 = 256;
+
+/// The descriptors held back for the parts of the VMM that hold a fixed number
+/// whatever devices the VM has.
+///
+/// They are the event ledger, the agent socket's listener, the network
+/// connection and stdio.
+///
+/// A guest that took the process's last descriptor would break parts of the VMM
+/// it never talks to. Only virtio-fs turns that failure into an errno the guest
+/// understands, and every other part fails with no clear cause.
+pub(crate) const BASE_RESERVE: u64 = 128;
 
 /// The most [`raise_open_files`] asks the kernel for.
 #[cfg(target_os = "macos")]
@@ -96,18 +108,18 @@ impl OpenFileLimit {
 /// The hard limit comes down with the soft one, because setting up the exports
 /// and the agent bridge raises the soft limit toward the hard one.
 ///
-/// A limit below `config::MIN_EXPORT_OPEN_FILES` is left alone, for `boot` to
-/// refuse.
+/// A limit `BootConfig::check` refuses is left alone, for `boot` to report:
+/// lowering the hard limit cannot be undone.
 ///
 /// # Errors
 ///
 /// Errors if the limit cannot be read or set.
 #[cfg(target_os = "macos")]
 pub fn apply_open_file_limit(cfg: &BootConfig) -> io::Result<()> {
-    let limit = cfg.open_file_limit();
-    if limit < crate::config::MIN_EXPORT_OPEN_FILES {
+    if cfg.check_open_file_limit().is_err() {
         return Ok(());
     }
+    let limit = cfg.open_file_limit();
     let current = OpenFileLimit::current()?;
     let limit = u64::try_from(limit).unwrap_or(u64::MAX).min(current.hard);
     OpenFileLimit {
@@ -129,12 +141,14 @@ pub fn apply_open_file_limit(cfg: &BootConfig) -> io::Result<()> {
 /// The exports there are served by vhost-user daemons, which hold their own
 /// descriptors.
 ///
+/// A limit `BootConfig::check` refuses gets no note, for `boot` to report.
+///
 /// # Errors
 ///
 /// Never errors; the signature matches the macOS one.
 #[cfg(target_os = "linux")]
 pub fn apply_open_file_limit(cfg: &BootConfig) -> io::Result<()> {
-    if cfg.max_open_files.is_some() {
+    if cfg.max_open_files.is_some() && cfg.check_open_file_limit().is_ok() {
         eprintln!(
             "{LOG_PREFIX} note: --max-open-files has no effect on Linux; the vhost-user \
              daemon holds the descriptors (virtiofsd: --rlimit-nofile)"
@@ -192,17 +206,28 @@ pub(crate) fn raise_open_files() -> io::Result<u64> {
     }
 }
 
+/// The descriptors [`reserve_open_files`] leaves for the rest of the VMM.
+///
+/// On macOS `BootConfig::check` has already required the VM's whole reserve, so
+/// [`BASE_RESERVE`] is enough.
+#[cfg(target_os = "macos")]
+const BRIDGE_MARGIN: u64 = BASE_RESERVE;
+
+/// The descriptors [`reserve_open_files`] leaves for the rest of the VMM.
+///
+/// On Linux nothing else counts the disks, the vCPUs or KVM's eventfds, so the
+/// margin is twice [`BASE_RESERVE`].
+#[cfg(target_os = "linux")]
+const BRIDGE_MARGIN: u64 = 2 * BASE_RESERVE;
+
 /// Raises the soft open-file limit by `needed`, or as far as the hard limit
 /// allows.
-///
-/// The descriptors are added to the limit in force, so the caller takes none of
-/// the room the rest of the process had.
 ///
 /// # Errors
 ///
 /// Errors if the limit cannot be read, or if the limit that results is less
-/// than `needed` and [`MACOS_SOFT_LIMIT`] together. A limit that could not
-/// rise, or not all the way, is enough while it holds both.
+/// than `needed` and [`BRIDGE_MARGIN`] together. A limit that could not rise,
+/// or not all the way, is enough while it holds both.
 pub(crate) fn reserve_open_files(needed: usize) -> io::Result<()> {
     let limit = OpenFileLimit::current()?;
     let needed = u64::try_from(needed).unwrap_or(u64::MAX);
@@ -212,14 +237,14 @@ pub(crate) fn reserve_open_files(needed: usize) -> io::Result<()> {
     };
     if raised.soft > limit.soft {
         if let Err(e) = raised.set() {
-            return if limit.soft >= needed.saturating_add(MACOS_SOFT_LIMIT) {
+            return if limit.soft >= needed.saturating_add(BRIDGE_MARGIN) {
                 Ok(())
             } else {
                 Err(e)
             };
         }
     }
-    if raised.soft < needed.saturating_add(MACOS_SOFT_LIMIT) {
+    if raised.soft < needed.saturating_add(BRIDGE_MARGIN) {
         return Err(io::Error::other(format!(
             "the hard limit is {}",
             limit.hard
@@ -343,7 +368,7 @@ mod tests {
         let after = OpenFileLimit::current().unwrap().soft;
         assert!(after >= wanted.min(before.hard));
         // A limit the hard limit cut short is refused only when it cannot hold
-        // the added descriptors beside the rest of the process's.
-        assert_eq!(raised.is_ok(), after >= 8 + MACOS_SOFT_LIMIT);
+        // the added descriptors beside the rest of the VMM's.
+        assert_eq!(raised.is_ok(), after >= 8 + BRIDGE_MARGIN);
     }
 }

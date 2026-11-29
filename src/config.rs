@@ -669,10 +669,12 @@ pub struct BootConfig {
     /// device each. Only the Linux backends serve these, and only these.
     pub fs: Vec<FsConfig>,
     /// The most host descriptors hvi holds for the VM, or `None` for
-    /// [`DEFAULT_MAX_OPEN_FILES`]. The `fs_shares` exports share what is left
-    /// of it after hvi's own descriptors; see `docs/embedding.md`. Only the
-    /// macOS backend uses it: on Linux the daemons hold the exports'
-    /// descriptors.
+    /// [`DEFAULT_MAX_OPEN_FILES`].
+    ///
+    /// The `fs_shares` exports share what is left of it after hvi's own
+    /// descriptors; see `docs/embedding.md`. Only the macOS backend uses it: on
+    /// Linux the daemons hold the exports' descriptors, and `boot` still
+    /// refuses a value below 64.
     pub max_open_files: Option<usize>,
     pub net: bool,
     /// When set, virtio-net relays frames to this gvisor-tap-vsock gateway QEMU
@@ -732,8 +734,8 @@ pub struct BootConfig {
     pub stop: Option<crate::run::StopRegistration>,
 }
 
-/// The fewest open files a VM's exports are given, and so the least
-/// [`BootConfig::max_open_files`] may be: a guest cannot run a shell on fewer.
+/// The fewest open files a VM's exports are given, since a guest cannot run a
+/// shell on fewer.
 pub(crate) const MIN_EXPORT_OPEN_FILES: usize = 64;
 
 /// The open-file limit of a VM whose caller sets none.
@@ -755,26 +757,73 @@ impl BootConfig {
         self.max_open_files.unwrap_or(DEFAULT_MAX_OPEN_FILES)
     }
 
+    /// Refuses an open-file limit that cannot hold what hvi reserves for
+    /// itself, and [`MIN_EXPORT_OPEN_FILES`] for the exports when the VM has
+    /// any.
+    ///
+    /// The reserve grows with the VM's disks, exports and agent bridge; see
+    /// `fdlimit::vmm_reserve`.
+    ///
+    /// # Errors
+    ///
+    /// Errors with the least limit the VM can run with.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_open_file_limit(&self) -> Result<(), String> {
+        let reserve = crate::devices::virtio::fs::fdlimit::vmm_reserve(
+            self.disks.len(),
+            self.fs_shares.len(),
+            self.agent_sock.is_some(),
+        );
+        let reserve = usize::try_from(reserve).unwrap_or(usize::MAX);
+        let limit = self.open_file_limit();
+        if self.fs_shares.is_empty() {
+            if limit < reserve {
+                return Err(format!(
+                    "--max-open-files {limit}: this VM needs at least {reserve}, which hvi \
+                     reserves for itself"
+                ));
+            }
+        } else if limit < reserve.saturating_add(MIN_EXPORT_OPEN_FILES) {
+            return Err(format!(
+                "--max-open-files {limit}: this VM needs at least {}, {reserve} that hvi \
+                 reserves for itself and {MIN_EXPORT_OPEN_FILES} for the exports",
+                reserve.saturating_add(MIN_EXPORT_OPEN_FILES)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses an open-file limit below [`MIN_EXPORT_OPEN_FILES`].
+    ///
+    /// The limit has no effect on Linux, where the vhost-user daemons hold the
+    /// exports' descriptors. A value below the exports' floor is refused here
+    /// too, since no VM with an export could run with it on macOS.
+    ///
+    /// # Errors
+    ///
+    /// Errors for a limit below the floor.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_open_file_limit(&self) -> Result<(), String> {
+        match self.max_open_files {
+            Some(limit) if limit < MIN_EXPORT_OPEN_FILES => Err(format!(
+                "--max-open-files {limit}: at least {MIN_EXPORT_OPEN_FILES}"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Refuses a configuration the host's backend cannot boot.
     ///
     /// # Errors
     ///
-    /// Errors for an option the host has no device for, for two exports with
-    /// one tag, for exports [`check_fs`] or [`check_export_overlap`] refuses,
-    /// on arm64 for an irqchip choice, and on x86-64 for more vCPUs than
+    /// Errors for an open-file limit
+    /// [`check_open_file_limit`](Self::check_open_file_limit) refuses, for an
+    /// option the host has no device for, for two exports with one tag, for
+    /// exports [`check_fs`] or [`check_export_overlap`] refuses, on arm64 for
+    /// an irqchip choice, and on x86-64 for more vCPUs than
     /// `arch::x86_64::MAX_VCPUS`.
     pub(crate) fn check(&self) -> Result<(), String> {
-        // The macOS backend also refuses a limit that leaves the exports less
-        // than this beside what hvi itself holds, which depends on the VM's
-        // devices.
-        if let Some(limit) = self
-            .max_open_files
-            .filter(|&limit| limit < MIN_EXPORT_OPEN_FILES)
-        {
-            return Err(format!(
-                "--max-open-files {limit}: at least {MIN_EXPORT_OPEN_FILES}"
-            ));
-        }
+        self.check_open_file_limit()?;
         // The arm64 backends have a GIC, whose kind follows the host.
         #[cfg(not(target_arch = "x86_64"))]
         if let Some(irqchip) = self.irqchip {
@@ -1459,6 +1508,7 @@ mod tests {
         BootConfig::with_no_devices(1).check().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn open_file_limit_below_the_exports_floor_is_refused() {
         let cfg = BootConfig {
@@ -1471,6 +1521,66 @@ mod tests {
             ..BootConfig::with_no_devices(1)
         };
         assert!(cfg.check().is_ok());
+    }
+
+    /// Returns what hvi reserves for a VM with `disks` disks, `exports` exports
+    /// and an agent bridge if `agent`.
+    #[cfg(target_os = "macos")]
+    fn reserve(disks: usize, exports: usize, agent: bool) -> usize {
+        let reserve = crate::devices::virtio::fs::fdlimit::vmm_reserve(disks, exports, agent);
+        usize::try_from(reserve).unwrap()
+    }
+
+    // The agent bridge reserves descriptors of its own, so a VM with one and no
+    // export still needs a limit that holds them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_file_limit_below_the_reserve_is_refused_without_exports() {
+        let least = reserve(0, 0, true);
+        let cfg = BootConfig {
+            agent_sock: Some("/agent.sock".into()),
+            max_open_files: Some(least - 1),
+            ..BootConfig::with_no_devices(1)
+        };
+        let err = cfg.check().unwrap_err();
+        assert!(err.contains(&format!("at least {least}")), "{err}");
+        let cfg = BootConfig {
+            max_open_files: Some(least),
+            ..cfg
+        };
+        cfg.check().unwrap();
+    }
+
+    // With an export, the limit holds the reserve and the exports' floor.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_file_limit_below_the_reserve_and_floor_is_refused() {
+        let least = reserve(1, 1, false) + super::MIN_EXPORT_OPEN_FILES;
+        let cfg = BootConfig {
+            disks: vec![DiskConfig::rw("/disk.img")],
+            fs_shares: shares(&[("/a", ShareMode::ReadOnly)]),
+            max_open_files: Some(least - 1),
+            ..BootConfig::with_no_devices(1)
+        };
+        let err = cfg.check().unwrap_err();
+        assert!(err.contains(&format!("at least {least}")), "{err}");
+        let cfg = BootConfig {
+            max_open_files: Some(least),
+            ..cfg
+        };
+        cfg.check().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn default_open_file_limit_holds_a_vm_with_every_device() {
+        let cfg = BootConfig {
+            disks: vec![DiskConfig::rw("/disk.img")],
+            fs_shares: shares(&[("/a", ShareMode::ReadOnly)]),
+            agent_sock: Some("/agent.sock".into()),
+            ..BootConfig::with_no_devices(1)
+        };
+        cfg.check().unwrap();
     }
 
     #[test]
