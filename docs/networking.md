@@ -116,7 +116,9 @@ namespace does that.
 
 The device is opened through `/dev/net/tun` with `IFF_TAP`, `IFF_NO_PI` and
 `IFF_VNET_HDR`, and the vnet header size is set to the `virtio_net_hdr_v1`
-length rather than tun's legacy default. No offloads are negotiated.
+length rather than tun's legacy default. No offloads are negotiated. A tap that
+outlives its user keeps the offloads that user set, so hvi turns them off each
+time it opens one.
 
 The guest's own virtio-net header never reaches the host. hvi drops the
 header from each transmit chain and writes an all-zero header in its place,

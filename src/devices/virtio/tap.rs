@@ -63,6 +63,9 @@ mod attach {
     /// would otherwise assume the 10-byte legacy `virtio_net_hdr`.
     const VNET_HDR_SZ: libc::c_int = NET_HDR_LEN as libc::c_int;
 
+    /// The `TUNSETOFFLOAD` flags of a tap whose reader takes no offload.
+    const NO_OFFLOAD: libc::c_uint = 0;
+
     /// `struct ifreq`: an `IFNAMSIZ`-byte name followed by a 24-byte union.
     #[repr(C)]
     struct IfReq {
@@ -73,6 +76,10 @@ mod attach {
 
     /// Opens `/dev/net/tun` non-blocking and attaches it to the existing tap
     /// named `name`.
+    ///
+    /// The tap's offloads are turned off, so the kernel finishes each checksum
+    /// and segments each packet before the read. A tap that outlives its user
+    /// keeps the offloads that user set.
     ///
     /// The flags have to match how urunc created the device (it passes
     /// `TUNTAP_VNET_HDR`), otherwise `TUNSETIFF` fails with `EINVAL`. Carrier
@@ -91,7 +98,7 @@ mod attach {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: fd is valid and becomes owned here, so it is closed on every
-        // path out of this function, including the ioctl error below.
+        // path out of this function, including each ioctl error below.
         let file = unsafe { File::from_raw_fd(fd) };
         let mut req = IfReq {
             name: [0; libc::IFNAMSIZ],
@@ -102,6 +109,11 @@ mod attach {
         // SAFETY: fd is a tun character device and req is a correctly shaped
         // ifreq.
         if unsafe { libc::ioctl(fd, libc::TUNSETIFF, std::ptr::addr_of_mut!(req)) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is an attached tap, and the request takes its flags by
+        // value.
+        if unsafe { libc::ioctl(fd, libc::TUNSETOFFLOAD, libc::c_ulong::from(NO_OFFLOAD)) } < 0 {
             return Err(io::Error::last_os_error());
         }
         let mut sz: libc::c_int = VNET_HDR_SZ;
