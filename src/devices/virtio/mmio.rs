@@ -281,7 +281,7 @@ impl Interrupt {
     }
 
     /// Returns the configuration generation.
-    fn config_generation(&self) -> u32 {
+    pub(crate) fn config_generation(&self) -> u32 {
         self.state.lock().unwrap().config_generation
     }
 

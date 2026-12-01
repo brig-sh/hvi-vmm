@@ -17,8 +17,11 @@
 use std::io;
 use std::ops::Range;
 use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use serde::Serialize;
 
 use super::backend::{Backend, Incoming, Written};
 use super::device::{MAX_FRAME_LEN, NET_HDR_LEN, RX_QUEUE, TX_QUEUE};
@@ -50,7 +53,7 @@ pub(super) struct Active {
     /// The receive and the transmit queue, in that order, each `None` when the
     /// driver did not make it ready.
     pub(super) queues: [Option<Queue>; 2],
-    /// The interrupt a used buffer raises.
+    /// The interrupt a used buffer and a change of the link's status raise.
     pub(super) interrupt: Arc<Interrupt>,
     /// Which activation of the device this is, counted from one.
     pub(super) activation: u64,
@@ -212,6 +215,16 @@ enum Delivery {
     Refused,
 }
 
+/// The payload of a `vmm.net_lost` record.
+#[derive(Serialize)]
+struct NetLostRecord {
+    /// The kind of backend that was lost, `gateway` or `tap`.
+    backend: &'static str,
+    /// The error that lost it, or `None` when its peer closed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 /// The thread that serves the NIC's queues and its backend.
 ///
 /// It never takes the transport's device lock. It ends the sink's batch and
@@ -242,16 +255,23 @@ pub(crate) struct Worker {
     last_pass: Option<u64>,
     /// Whether the last wait found an error on the backend's descriptor.
     failed: bool,
+    /// Whether the link is up, which the guest reads from config space.
+    link_up: Arc<AtomicBool>,
+    /// The record of the backend's loss, until the turn that lost it ends.
+    loss: Option<NetLostRecord>,
 }
 
 impl Worker {
     /// Returns the worker that serves the queues of `shared` in `ram` over
     /// `backend` and records each flow in `ledger`.
+    ///
+    /// It takes the link behind `link_up` down when it loses the backend.
     pub(super) fn new(
         backend: Backend,
         ram: &Arc<GuestRam>,
         ledger: &Arc<Ledger>,
         shared: &Arc<Shared>,
+        link_up: &Arc<AtomicBool>,
     ) -> Self {
         Self {
             backend,
@@ -265,6 +285,8 @@ impl Worker {
             malformed_reported: false,
             last_pass: None,
             failed: false,
+            link_up: Arc::clone(link_up),
+            loss: None,
         }
     }
 
@@ -420,6 +442,8 @@ impl Worker {
         if self.failed && self.interest().is_some() {
             self.lose(Some(&io::Error::other("its descriptor reports an error")));
         }
+        // The record of a loss follows the turn's `net` records.
+        self.record_loss();
         // The transmit queue's notifications are off while a frame is held, so
         // the loss of the backend that held one leaves the queue to the next
         // turn.
@@ -462,10 +486,46 @@ impl Worker {
         }
     }
 
-    /// Drops a backend that is gone, with a line on stderr.
+    /// Sets whether the link is up.
     ///
-    /// The worker goes on: it takes the guest's frames, records them and drops
-    /// them.
+    /// A change raises a configuration change notification for the driver of an
+    /// activated device. The status is stored before the activation is looked
+    /// for, so an activation that begins meanwhile reads the new one.
+    fn set_link_up(&self, up: bool) {
+        if self.link_up.swap(up, Ordering::AcqRel) == up {
+            return;
+        }
+        let interrupt = self
+            .shared
+            .lock()
+            .active
+            .as_ref()
+            .map(|active| Arc::clone(&active.interrupt));
+        if let Some(interrupt) = interrupt {
+            interrupt.signal_config_change();
+        }
+    }
+
+    /// Adds the record of the backend's loss to the ledger, when one is
+    /// pending.
+    ///
+    /// It does not wait for the ledger's writer, and the record is never
+    /// dropped for a full buffer.
+    fn record_loss(&mut self) {
+        if let Some(record) = self.loss.take() {
+            // The error says that the writer has not written the record yet, or
+            // that the ledger is closed and takes none.
+            let _ = self.ledger.batch_until(Instant::now(), |batch| {
+                batch.emit_payload("vmm", "vmm.net_lost", &record);
+            });
+        }
+    }
+
+    /// Drops a backend that is gone.
+    ///
+    /// It prints a line on stderr, takes the link down and keeps the record of
+    /// the loss for [`record_loss`](Self::record_loss). The worker goes on: it
+    /// takes the guest's frames, records them and drops them.
     fn lose(&mut self, cause: Option<&io::Error>) {
         let name = self.backend.name();
         // A write sees a peer's close as one of these errors, where a read
@@ -476,11 +536,19 @@ impl Worker {
                 io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
             )
         };
-        match cause.filter(|e| !closed(e)) {
+        let cause = cause.filter(|e| !closed(e));
+        match cause {
             Some(e) => stderrln!("{LOG_PREFIX} virtio-net: {name}: {e}; frames are dropped"),
             None => stderrln!("{LOG_PREFIX} virtio-net: {name} closed; frames are dropped"),
         }
+        if let Some(backend) = self.backend.kind() {
+            self.loss = Some(NetLostRecord {
+                backend,
+                error: cause.map(ToString::to_string),
+            });
+        }
         self.backend = Backend::Lost;
+        self.set_link_up(false);
         self.held = None;
         self.drained = false;
         self.failed = false;
@@ -695,16 +763,20 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::Ipv4Addr;
     use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
-    use super::super::device::VirtioNet;
+    use virtio_bindings::virtio_mmio::VIRTIO_MMIO_INT_CONFIG;
+
+    use super::super::device::{VirtioNet, S_LINK_UP};
     use super::super::gateway::testing::framed;
     use super::super::packet::{eth_frame, ipv4_packet, udp_datagram, ETH_IPV4, IP_UDP};
     use super::super::stub::testing::bootp_discover;
     use super::super::stub::{GUEST_IP, GUEST_MAC, OUR_MAC};
     use super::*;
-    use crate::devices::virtio::mmio::testing::{self, CountingTrigger, Rings};
+    use crate::devices::virtio::mmio::testing::{self, CountingTrigger, Driver, Rings};
+    use crate::devices::virtio::mmio::{INTERRUPT_ACK, INTERRUPT_STATUS};
     use crate::devices::virtio::{
         Device as _, QUEUE_MAX_SIZE, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
     };
@@ -741,6 +813,48 @@ mod tests {
         taken: u16,
     }
 
+    /// A ledger that writes to a file, which is removed when the value is
+    /// dropped.
+    struct LedgerFile {
+        ledger: Arc<Ledger>,
+        path: PathBuf,
+    }
+
+    // The host-path ban in clippy.toml is aimed at the virtio-fs device, where
+    // every component of a path comes from the guest. The file here is one a
+    // test names.
+    #[allow(clippy::disallowed_methods)]
+    impl LedgerFile {
+        /// Returns a ledger that writes to a new file, named after `name` and
+        /// this process.
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("hvi-net-{name}-{}.ndjson", std::process::id()));
+            // A failed run can leave the file of an earlier process behind.
+            let _ = std::fs::remove_file(&path);
+            let ledger = Arc::new(Ledger::new(path.to_str(), "net-test").unwrap());
+            Self { ledger, path }
+        }
+
+        /// Closes the ledger and returns the records in its file.
+        fn into_records(self) -> Vec<serde_json::Value> {
+            self.ledger
+                .close_with(Instant::now() + Duration::from_secs(5), |_| {})
+                .unwrap();
+            let text = std::fs::read_to_string(&self.path).unwrap();
+            text.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    impl Drop for LedgerFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     /// Activates `net` with empty queues whose rings are at `base` in `ram`.
     ///
     /// Returns the trigger of the activation's interrupt.
@@ -763,21 +877,14 @@ mod tests {
     }
 
     impl Fixture {
-        /// Swaps the worker's ledger for one that writes to a file, which a
-        /// test can close.
+        /// Swaps the worker's ledger for one that writes to a new file, which a
+        /// test can close and read.
         ///
-        /// Returns the new ledger.
-        // The host-path ban in clippy.toml is aimed at the virtio-fs device,
-        // where every component of a path comes from the guest. This helper
-        // removes the ledger file it made.
-        #[allow(clippy::disallowed_methods)]
-        fn file_ledger(&mut self, name: &str) -> Arc<Ledger> {
-            let path =
-                std::env::temp_dir().join(format!("hvi-net-{name}-{}.ndjson", std::process::id()));
-            let ledger = Arc::new(Ledger::new(path.to_str(), "net-test").unwrap());
-            std::fs::remove_file(&path).unwrap();
-            self.worker.ledger = Arc::clone(&ledger);
-            ledger
+        /// Returns the new ledger with its file.
+        fn file_ledger(&mut self, name: &str) -> LedgerFile {
+            let file = LedgerFile::new(name);
+            self.worker.ledger = Arc::clone(&file.ledger);
+            file
         }
 
         /// Returns a fixture whose device the driver has activated.
@@ -1370,9 +1477,9 @@ mod tests {
     #[test]
     fn turn_ends_at_the_frame_the_ledger_closed_under() {
         let (mut fixture, mut theirs) = on_gateway();
-        let ledger = fixture.file_ledger("closing");
+        let file = fixture.file_ledger("closing");
         fixture.net.set_io_sink(Arc::new(ClosingSink {
-            ledger,
+            ledger: Arc::clone(&file.ledger),
             calls: AtomicUsize::new(0),
         }));
         for count in 0..3 {
@@ -1427,8 +1534,6 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicU32};
         use std::time::Duration;
 
-        use crate::devices::virtio::mmio::testing::Driver;
-        use crate::devices::virtio::mmio::{INTERRUPT_ACK, INTERRUPT_STATUS};
         const N: u64 = 256;
         let ram = Arc::new(GuestRam::from_ranges(&[(BASE, 0x10_0000)]));
         let (desc, avail, used) = (BASE, BASE + 0x1000, BASE + 0x2000);
@@ -1516,10 +1621,10 @@ mod tests {
     #[test]
     fn closed_ledger_ends_the_wait_for_room() {
         let (mut fixture, _theirs) = on_gateway();
-        let ledger = fixture.file_ledger("held");
+        let file = fixture.file_ledger("held");
         fill(&mut fixture, 60_000);
         assert_eq!(fixture.worker.interest(), Some(Interest::WRITABLE));
-        ledger
+        file.ledger
             .close_with(Instant::now() + std::time::Duration::from_secs(5), |_| {})
             .unwrap();
 
@@ -1596,6 +1701,151 @@ mod tests {
         fixture.worker.transmit(&mut fed);
         assert_eq!(fixture.transmit_used(), 1, "the frame was taken");
         assert_eq!(fixture.worker.shared.lock().events.len(), 1, "and recorded");
+    }
+
+    /// Returns the link status the config space of `net` reads.
+    fn link_status(net: &VirtioNet) -> u16 {
+        let mut status = [0; 2];
+        net.read_config(6, &mut status);
+        u16::from_le_bytes(status)
+    }
+
+    #[test]
+    fn lost_gateway_takes_the_link_down_and_notifies_the_driver_once() {
+        let (mut fixture, theirs) = on_gateway();
+        fixture.post(2048);
+        assert_eq!(link_status(&fixture.net), S_LINK_UP);
+        drop(theirs);
+
+        fixture.worker.serve();
+        assert_eq!(link_status(&fixture.net), 0);
+        let interrupt = Arc::clone(
+            &fixture
+                .worker
+                .shared
+                .lock()
+                .active
+                .as_ref()
+                .unwrap()
+                .interrupt,
+        );
+        assert_eq!(interrupt.config_generation(), 1);
+        assert_eq!(
+            fixture.trigger.count(),
+            1,
+            "nothing else raised the interrupt"
+        );
+    }
+
+    // The link stays down across a reset. A driver that kept the status it read
+    // before the reset, as Linux does over a suspend, is told at the
+    // activation.
+    #[test]
+    fn activation_after_the_loss_notifies_the_driver_of_the_link_down() {
+        let (mut fixture, theirs) = on_gateway();
+        fixture.post(2048);
+        assert_eq!(link_status(&fixture.net), S_LINK_UP);
+        drop(theirs);
+        fixture.worker.serve();
+
+        fixture.net.reset();
+        fixture.activate(BASE + ACTIVATION_STRIDE);
+
+        assert_eq!(link_status(&fixture.net), 0);
+        let interrupt = Arc::clone(
+            &fixture
+                .worker
+                .shared
+                .lock()
+                .active
+                .as_ref()
+                .unwrap()
+                .interrupt,
+        );
+        assert_eq!(interrupt.config_generation(), 1);
+        assert_eq!(fixture.trigger.count(), 1);
+    }
+
+    // The transport turns the interrupt off at a reset and on again before it
+    // activates the device, so the activation's notification is raised.
+    #[test]
+    fn driver_that_binds_after_the_loss_gets_the_configuration_change() {
+        let ram = Arc::new(GuestRam::from_ranges(&[(BASE, 0x10_0000)]));
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut net = VirtioNet::with_gateway(ours).unwrap();
+        let ledger = Arc::new(Ledger::new(None, "net-test").unwrap());
+        let mut worker = net.take_worker(&ram, &ledger).unwrap();
+        let driver = Driver::new(net, &ram);
+        let rings = |at| Rings {
+            size: u32::from(SIZE),
+            desc_table: at,
+            avail_ring: at + 0x1000,
+            used_ring: at + 0x2000,
+        };
+        let queues = [rings(BASE), rings(BASE + 0x3000)];
+        driver.start(&queues);
+        // The worker reads the gateway once the guest has a receive buffer.
+        ram.write_u64(BASE, BASE + 0x8000).unwrap();
+        ram.write_u32(BASE + 8, 2048).unwrap();
+        ram.write_u16(BASE + 12, VIRTQ_DESC_F_WRITE).unwrap();
+        ram.write_u16(BASE + 0x1000 + 2, 1).unwrap();
+        drop(theirs);
+        worker.serve();
+        assert_eq!(
+            driver.read(INTERRUPT_STATUS) & VIRTIO_MMIO_INT_CONFIG,
+            VIRTIO_MMIO_INT_CONFIG
+        );
+
+        driver.reset();
+        assert_eq!(driver.read(INTERRUPT_STATUS), 0);
+        driver.start(&queues);
+        assert_eq!(
+            driver.read(INTERRUPT_STATUS) & VIRTIO_MMIO_INT_CONFIG,
+            VIRTIO_MMIO_INT_CONFIG
+        );
+    }
+
+    #[test]
+    fn activation_with_the_link_up_notifies_no_driver() {
+        let (fixture, _theirs) = on_gateway();
+        let interrupt = Arc::clone(
+            &fixture
+                .worker
+                .shared
+                .lock()
+                .active
+                .as_ref()
+                .unwrap()
+                .interrupt,
+        );
+        assert_eq!(interrupt.config_generation(), 0);
+        assert_eq!(fixture.trigger.count(), 0);
+    }
+
+    // The frame is taken and recorded in the turn whose write finds the gateway
+    // gone, so its record precedes the loss's. A peer that closed is no error.
+    #[test]
+    fn loss_is_recorded_once_after_the_records_of_its_turn() {
+        let (mut fixture, theirs) = on_gateway();
+        let file = fixture.file_ledger("lost");
+        drop(theirs);
+        fixture.send(&egress(b"into the void"));
+
+        fixture.worker.serve();
+        fixture.send(&egress(b"and again"));
+        fixture.worker.serve();
+
+        let records = file.into_records();
+        let sources: Vec<&str> = records
+            .iter()
+            .map(|record| record["source"].as_str().unwrap())
+            .collect();
+        assert_eq!(sources, ["net", "vmm.net_lost", "net"]);
+        assert_eq!(records[1]["provenance"], "vmm");
+        assert_eq!(
+            records[1]["payload"],
+            serde_json::json!({ "backend": "gateway" })
+        );
     }
 
     // The gateway reads again, so the held frame is written and the queue is
@@ -1702,10 +1952,12 @@ mod tests {
     }
 
     // The gateway announces a frame longer than the device carries. The rest of
-    // the stream cannot be parsed, so the gateway is lost.
+    // the stream cannot be parsed, so the gateway is lost, and the record of
+    // the loss carries the error.
     #[test]
     fn oversized_frame_from_the_gateway_loses_it() {
         let (mut fixture, mut theirs) = on_gateway();
+        let file = fixture.file_ledger("oversized");
         fixture.post(2048);
         theirs
             .write_all(&(MAX_FRAME_LEN as u32 + 1).to_be_bytes())
@@ -1715,6 +1967,15 @@ mod tests {
 
         assert!(matches!(fixture.worker.backend, Backend::Lost));
         assert!(fixture.take_received().is_empty());
+        let records = file.into_records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["source"], "vmm.net_lost");
+        let announced = MAX_FRAME_LEN + 1;
+        let error = format!("gateway frame of {announced} bytes exceeds {MAX_FRAME_LEN}");
+        assert_eq!(
+            records[0]["payload"],
+            serde_json::json!({ "backend": "gateway", "error": error })
+        );
     }
 
     // The built-in stack answers the DISCOVER in the turn that takes it, so the

@@ -17,9 +17,12 @@
 #[cfg(target_os = "linux")]
 use std::fs::File;
 use std::io;
+use std::mem::offset_of;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use virtio_bindings::virtio_net::virtio_net_config;
 #[cfg(target_os = "linux")]
 use vmm_sys_util::eventfd::EventFd;
 
@@ -38,6 +41,15 @@ use crate::LOG_PREFIX;
 
 /// `VIRTIO_NET_F_MAC`: the configuration space carries the guest's MAC.
 const F_MAC: u64 = 1 << virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
+
+/// `VIRTIO_NET_F_STATUS`: the configuration space carries the link's status.
+const F_STATUS: u64 = 1 << virtio_bindings::virtio_net::VIRTIO_NET_F_STATUS;
+
+/// The length of the configuration space, which ends with `status`.
+const CONFIG_LEN: usize = offset_of!(virtio_net_config, status) + size_of::<u16>();
+
+/// `VIRTIO_NET_S_LINK_UP`: the status bit of a link that carries frames.
+pub(super) const S_LINK_UP: u16 = virtio_bindings::virtio_net::VIRTIO_NET_S_LINK_UP as u16;
 
 /// virtio-net header length with `VIRTIO_F_VERSION_1`.
 ///
@@ -149,6 +161,9 @@ enum Link {
 pub struct VirtioNet {
     /// The MAC handed to the guest through config space.
     mac: [u8; 6],
+    /// Whether the link is up, which the guest reads from config space. The
+    /// device shares it with its worker.
+    link_up: Arc<AtomicBool>,
     /// What the frames travel over, until the worker takes it.
     link: Option<Link>,
     /// The state the device shares with its worker.
@@ -211,6 +226,7 @@ impl VirtioNet {
     fn with_link(link: Link) -> io::Result<Self> {
         Ok(Self {
             mac: GUEST_MAC,
+            link_up: Arc::new(AtomicBool::new(true)),
             link: Some(link),
             shared: Arc::new(Shared::new(2)?),
             activations: 0,
@@ -255,7 +271,13 @@ impl VirtioNet {
             Link::Tap(file) => Backend::tap(file),
         };
         self.ram = Some(Arc::clone(ram));
-        Some(Worker::new(backend, ram, ledger, &self.shared))
+        Some(Worker::new(
+            backend,
+            ram,
+            ledger,
+            &self.shared,
+            &self.link_up,
+        ))
     }
 }
 
@@ -265,19 +287,31 @@ impl virtio::Device for VirtioNet {
     }
 
     fn features(&self) -> u64 {
-        F_MAC
+        F_MAC | F_STATUS
     }
 
     fn queue_max_sizes(&self) -> &[u16] {
         &[QUEUE_MAX_SIZE; 2]
     }
 
-    // The configuration space starts with the MAC the guest takes.
+    // The configuration space is the MAC the guest takes, then the link's
+    // status.
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        read_config_bytes(&self.mac, offset, data);
+        let status = if self.link_up.load(Ordering::Acquire) {
+            S_LINK_UP
+        } else {
+            0
+        };
+        let mut config = [0; CONFIG_LEN];
+        config[offset_of!(virtio_net_config, mac)..][..self.mac.len()].copy_from_slice(&self.mac);
+        config[offset_of!(virtio_net_config, status)..][..size_of::<u16>()]
+            .copy_from_slice(&status.to_le_bytes());
+        read_config_bytes(&config, offset, data);
     }
 
-    // The worker is woken, so it starts to read the backend for the guest.
+    // The worker is woken, so it starts to read the backend for the guest. The
+    // driver is notified of a link that is down: it can hold a status it read
+    // before a reset, and the link can have gone down with no device activated.
     fn activate(
         &mut self,
         ram: &GuestRam,
@@ -294,11 +328,14 @@ impl virtio::Device for VirtioNet {
         self.activations += 1;
         self.shared.activate(Some(Active {
             queues,
-            interrupt,
+            interrupt: Arc::clone(&interrupt),
             activation: self.activations,
             quiet: [false; 2],
             frame_held: false,
         }));
+        if !self.link_up.load(Ordering::Acquire) {
+            interrupt.signal_config_change();
+        }
         self.shared.wake(RX_QUEUE).signal();
         Ok(())
     }
@@ -318,7 +355,8 @@ impl virtio::Device for VirtioNet {
     // frames, so the reset first waits for the worker to take them, with
     // `Shared::wait_for_last_transmit`. The worker reads and writes guest RAM
     // only under the lock the reset then takes, so nothing of the reset device
-    // reaches guest RAM or a used ring after the STATUS write returns.
+    // reaches guest RAM or a used ring after the STATUS write returns. The
+    // link's status is kept, since a lost backend stays lost.
     fn reset(&mut self) {
         if let Some(ram) = &self.ram {
             self.shared.wait_for_last_transmit(ram);
@@ -356,10 +394,21 @@ mod tests {
             net.read_config(i as u64, &mut byte);
             assert_eq!(byte, [b], "config-space byte {i}");
         }
-        // Past the MAC, config space reads as zero and leaks no state.
+        // Past the status, config space reads as zero and leaks no state.
         let mut past = [0xff];
-        net.read_config(6, &mut past);
+        net.read_config(8, &mut past);
         assert_eq!(past, [0]);
+    }
+
+    // A driver that accepts `VIRTIO_NET_F_STATUS` takes the link's status from
+    // the two bytes after the MAC.
+    #[test]
+    fn config_space_reports_the_link_up() {
+        let net = VirtioNet::new().unwrap();
+        assert_ne!(net.features() & F_STATUS, 0);
+        let mut status = [0xff; 2];
+        net.read_config(6, &mut status);
+        assert_eq!(u16::from_le_bytes(status), S_LINK_UP);
     }
 
     #[test]

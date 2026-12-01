@@ -22,7 +22,8 @@
 //! around a payload. The VMM writes `block` (disk I/O) and `net` (flow) records
 //! from its own device models, and the tests below pin the shape of both, so
 //! the format stays stable for readers. The VMM also writes the run's
-//! lifecycle, as `vmm.start`, `vmm.vcpu_started` and `vmm.stop`.
+//! lifecycle, as `vmm.start`, `vmm.vcpu_started` and `vmm.stop`, and the loss
+//! of the NIC's backend, as `vmm.net_lost`.
 //!
 //! [`Ledger::emit_payload`] leaves the stream open to other sources: a plugin
 //! (see [`crate::plugin`]) names its own `source` and supplies its own payload,
@@ -34,20 +35,20 @@
 //! lock. [`Ledger::emit_payload`] and [`Ledger::batch`] then wait up to 100 ms
 //! for the writer to write it, and return an error when it has not. While the
 //! writes fail, they return the error at once. A record they report written has
-//! reached the kernel, and it survives the death of the process. The `block`
-//! and `net` records do not wait. The writer takes them at once when it is
-//! idle. After each write it waits 1 ms for more records before it goes idle,
-//! so the records of a burst are written together, within about 1 ms, and a
-//! write in progress delays them until it ends. Once the buffer holds 4 MiB, a
-//! `block` or `net` record is dropped and counted, and the next record added
-//! follows a `vmm.dropped` record with the number dropped. The thread whose
-//! record is the first dropped prints a line on stderr. Once a `block` or `net`
-//! record fits after one second with no drop, the thread that added it prints
-//! the number dropped since, and so does the thread that closes the ledger. A
-//! record that waits for the writer is never dropped. A write that fails is
-//! tried again at the same offset every 100 ms, so a record is never left half
-//! written once a try succeeds. A write that keeps failing is given up one
-//! [`STOP_TIMEOUT`] after the ledger is closed.
+//! reached the kernel, and it survives the death of the process. The `block`,
+//! `net`, `vmm.vcpu_started` and `vmm.net_lost` records do not wait. The writer
+//! takes them at once when it is idle. After each write it waits 1 ms for more
+//! records before it goes idle, so the records of a burst are written together,
+//! within about 1 ms, and a write in progress delays them until it ends. Once
+//! the buffer holds 4 MiB, a `block` or `net` record is dropped and counted,
+//! and the next record added follows a `vmm.dropped` record with the number
+//! dropped. The thread whose record is the first dropped prints a line on
+//! stderr. Once a `block` or `net` record fits after one second with no drop,
+//! the thread that added it prints the number dropped since, and so does the
+//! thread that closes the ledger. A record that waits for the writer is never
+//! dropped. A write that fails is tried again at the same offset every 100 ms,
+//! so a record is never left half written once a try succeeds. A write that
+//! keeps failing is given up one [`STOP_TIMEOUT`] after the ledger is closed.
 //!
 //! A payload is serialized before the lock is taken. Its envelope, with the
 //! `ts`, is serialized under the lock, so the lines appear in the file in the

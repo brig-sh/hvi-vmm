@@ -457,9 +457,10 @@ can reach it as one interrupt.
   serves its queue, one request at a time. See [The disk
   worker](#the-disk-worker).
 - **virtio-net** (`devices/virtio/net/`, id 1) has three modes. See
-  [networking.md](networking.md). It offers `VIRTIO_NET_F_MAC` and no offloads.
-  Queue 0 is RX, queue 1 is TX. A worker thread of its own serves both queues
-  and the backend. See [The NIC's worker](#the-nics-worker).
+  [networking.md](networking.md). It offers `VIRTIO_NET_F_MAC` and
+  `VIRTIO_NET_F_STATUS`, and no offloads. Queue 0 is RX, queue 1 is TX. A worker
+  thread of its own serves both queues and the backend. See [The NIC's
+  worker](#the-nics-worker).
 - **virtio-vsock** (`devices/virtio/vsock.rs`, id 19) is the exec channel. Host
   CID 2, guest CID 3, port 1024.
 - **virtio-fs** (`devices/virtio/fs/`, id 26) has one device per export, each
@@ -473,7 +474,8 @@ can reach it as one interrupt.
 A write of 0 to a device's STATUS register resets it: every queue returns to
 its unprogrammed state, the interrupt status is cleared, and state the driver
 created goes with them (vsock sessions, the virtio-fs FUSE session). A driver
-that binds again after that starts from a device in its boot state.
+that binds again after that starts from a device in its boot state, apart from a
+NIC that lost its backend, whose link stays down.
 
 The serial console is a **PL011** on arm64 and a **16550** on x86. The x86 one
 wraps `vm-superio`'s `Serial`. The UART sets COM1's line whenever its level
@@ -546,9 +548,13 @@ the frames behind it, are dropped. A frame the gateway took a part of is still
 finished after a reset, so the gateway's stream stays framed.
 
 The worker raises the interrupt once per pass over a queue, and a queue's
-notifications are off while it serves the queue. A gateway or a tap that is gone
-does not end the worker. It says so once on stderr, and from then on takes the
-guest's frames, records them and drops them.
+notifications are off while it serves the queue.
+
+A gateway or a tap that is gone does not end the worker. It says so once on
+stderr, adds a `vmm.net_lost` record to the ledger, and takes the device's link
+down with a configuration change notification. From then on it takes the guest's
+frames, records them and drops them. See
+[networking.md](networking.md#link-status).
 
 ### Used-ring ordering
 

@@ -31,13 +31,15 @@ One compact JSON object per line:
 The envelope is `sandbox_id`, `ts`, `provenance`, `source`, `payload`. Its
 wire shape is pinned by tests. `--sandbox-id` sets the first field.
 
-The VMM also records the run's lifecycle, with `provenance` `vmm`:
+The VMM also records the run's lifecycle and the loss of the NIC's backend, with
+`provenance` `vmm`:
 
 | `source` | When | `payload` |
 | --- | --- | --- |
 | `vmm.start` | The vCPU threads are about to start. | `arch`, `vcpus`, `mem_bytes`, `confined`, `core_version` |
 | `vmm.vcpu_started` | A vCPU entered its run loop. | `vcpu` |
 | `vmm.dropped` | `block` or `net` records were dropped just before it, because the ledger's buffer was full. | `records` |
+| `vmm.net_lost` | The NIC lost its gateway or its tap, and drops the guest's frames from then on. | `backend`, `error` |
 | `vmm.stop` | The run has stopped. | `reason`, `signal`, `error`, `dropped` |
 
 `confined` says whether the confinement is on, and `vcpu` is the vCPU id.
@@ -51,6 +53,13 @@ there were any. A boot that fails before it writes `vmm.start` writes no
 `vmm.stop` either. A record's `ts` is when the VMM added it to the ledger's
 buffer, so a `vmm.vcpu_started` record can follow records the vCPU caused after
 it entered its run loop.
+
+In a `vmm.net_lost` record, `backend` is `gateway` or `tap`, and `error` is the
+error that lost it, absent when the backend's peer closed it. A run has at most
+one. The record follows the `net` records of the turn in which the NIC's worker
+found the loss, which can include frames it took after the loss and dropped.
+`net` records can follow it too: hvi still records each frame the guest sends,
+and a Linux guest sends until it has turned the interface's carrier off.
 
 Under hvi's own binary, a panic stops the vCPUs and writes `vmm.stop` before the
 process aborts, with reason `failed` and the panic's report as `error`. The VMM
@@ -92,8 +101,7 @@ What the ledger is not:
 - **Not aggregated.** `net` records are per packet, and egress only. See
   [networking.md](networking.md#what-the-ledger-records).
 
-A boot with no block device and no network traffic produces the lifecycle
-records alone.
+A boot with no block device and no network traffic produces `vmm` records alone.
 
 ### When a record reaches the file
 
@@ -101,11 +109,11 @@ A thread of hvi's own writes the file. The call that adds `vmm.start`,
 `vmm.stop` or a plugin's record waits for that thread and returns once the
 record has reached the kernel, so the record survives the death of the process.
 It waits up to one second, or 100 ms for a plugin's record, and then returns
-with the record still buffered. The `block`, `net` and `vmm.vcpu_started`
-records do not wait. The writer takes them at once when it is idle. After each
-write it waits 1 ms for more records before it goes idle, so the records of a
-burst are written together, within about 1 ms. A write in progress delays them
-until it ends.
+with the record still buffered. The `block`, `net`, `vmm.vcpu_started` and
+`vmm.net_lost` records do not wait. The writer takes them at once when it is
+idle. After each write it waits 1 ms for more records before it goes idle, so
+the records of a burst are written together, within about 1 ms. A write in
+progress delays them until it ends.
 
 A disk's worker adds the `block` records of up to a queue's worth of requests
 together, after the guest has seen those requests complete. So a `block` record
