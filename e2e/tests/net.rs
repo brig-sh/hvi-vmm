@@ -343,6 +343,36 @@ mod gateway {
         vm.power_off();
     }
 
+    // The guest turns the carrier off once its driver has handled the
+    // notification, so the test waits for it, up to the guest command's
+    // timeout.
+    #[test]
+    fn killed_gateway_takes_the_link_down_and_is_recorded() {
+        let mut gateway = Gateway::start();
+        let vm = Vm::builder().net_gateway(&gateway).boot();
+        vm.dhcp();
+        gateway.kill();
+        let down =
+            vm.sh("while [ \"$(cat /sys/class/net/eth0/carrier)\" != 0 ]; do sleep 0.05; done");
+        let ended = vm.power_off();
+        assert!(
+            down.is_success(),
+            "the carrier stayed on\n{}",
+            ended.context()
+        );
+        let lost: Vec<_> = ended
+            .ledger
+            .records_from("vmm.net_lost")
+            .map(|record| &record["payload"])
+            .collect();
+        assert_eq!(
+            lost,
+            [&serde_json::json!({ "backend": "gateway" })],
+            "{}",
+            ended.context()
+        );
+    }
+
     // A ping goes out whether or not it is answered, so 4000 large ones fill
     // the socket to the stopped gateway many times over. The ping before the
     // stop puts the gateway's MAC in the guest's ARP cache. Without it, the

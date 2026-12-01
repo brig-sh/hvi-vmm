@@ -165,9 +165,9 @@ impl Backend {
     /// Writes `bytes` to the host without waiting for room.
     ///
     /// The gateway's stream takes what fits. A tap takes a frame whole or not
-    /// at all. A tap write that would block takes none of it, and a frame the
-    /// tap refuses for another reason is dropped with a line on stderr, the
-    /// first time.
+    /// at all. A tap write that would block takes none of it. A detached tap is
+    /// reported as lost. A frame a tap refuses for another reason is dropped
+    /// with a line on stderr, the first time.
     pub(super) fn write(&mut self, bytes: &[u8]) -> Written {
         match self {
             Self::Gateway { stream, .. } => {
@@ -195,10 +195,14 @@ impl Backend {
                     Ok(_) => return Written::All,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Written::Part(0),
+                    // The tap is detached, as when its interface is deleted.
+                    // The detach wakes the worker's wait with an error, so the
+                    // wait usually finds the loss before a write gets here.
+                    Err(e) if e.raw_os_error() == Some(libc::EBADFD) => return Written::Lost(e),
                     Err(e) => {
-                        // The tap is detached (`EBADFD`), its interface is down
-                        // (`EIO`), the kernel could not allocate the frame, or
-                        // it rejected the frame's header.
+                        // The tap's interface is down (`EIO`), the kernel could
+                        // not allocate the frame, or it rejected the frame's
+                        // header.
                         if !*write_reported {
                             *write_reported = true;
                             stderrln!(
@@ -331,6 +335,17 @@ impl Backend {
             #[cfg(target_os = "linux")]
             Self::Tap { len, .. } => *len = None,
             Self::Lost => {}
+        }
+    }
+
+    /// Returns the backend's kind, `gateway` or `tap`, or `None` for the
+    /// built-in stack and for a lost backend.
+    pub(super) fn kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Gateway { .. } => Some("gateway"),
+            #[cfg(target_os = "linux")]
+            Self::Tap { .. } => Some("tap"),
+            Self::Stub { .. } | Self::Lost => None,
         }
     }
 

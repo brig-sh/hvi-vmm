@@ -102,11 +102,31 @@ A gateway that closes the connection is reported once on stderr:
 ```
 
 From then on hvi takes the guest's frames, records them and drops them. It does
-not connect again.
+not connect again. hvi also adds a `vmm.net_lost` record to the ledger and takes
+the device's link down, so a guest whose driver reads the link's status reports
+no carrier on the interface. See [Link status](#link-status).
 
 CAUTION: The gateway enforces whatever egress policy it enforces. hvi does not
 filter egress in this mode. Do not describe traffic through an external
 gateway as filtered by hvi.
+
+## Link status
+
+The device offers `VIRTIO_NET_F_STATUS` whichever way it reaches the host, and
+its configuration space carries the link's status after the MAC. The link is up
+from boot. When hvi loses the gateway or the tap, it takes the link down and
+raises a configuration change notification. Linux then turns the interface's
+carrier off and stops its transmit queues, so `ip link` shows `NO-CARRIER`. The
+interface keeps its addresses and its routes, and a connection in progress
+stalls: it gets no error. A driver that does not take the feature assumes the
+link is up, and sees the loss only as frames that get no answer.
+
+hvi finds the loss when it next reads or writes the backend. It reads the
+backend only while the guest has a receive buffer posted, so a guest that posts
+none and sends nothing keeps its link up until it does either.
+
+The link stays down across a reset of the device, and hvi raises the
+notification at each activation that finds it down.
 
 ## A Linux tap: `--net-tap <dev>`
 
@@ -135,8 +155,15 @@ boot and names the interface.
 A tap write that returns `EAGAIN` is treated as a gateway that stops reading:
 hvi holds the frame until the write goes through. A tap's own queue does not
 fill, since the kernel takes each frame or drops it. A frame the tap refuses for
-another reason, such as a detached tap or an interface that is down, is dropped,
-with one line on stderr the first time.
+another reason, such as an interface that is down, is dropped, with one line on
+stderr the first time.
+
+A tap whose interface is deleted is lost, as a gateway that closes its
+connection is: hvi reports it on stderr, adds a `vmm.net_lost` record, takes the
+device's link down, and from then on takes the guest's frames, records them and
+drops them. A frame the guest sends while the kernel is still removing the
+interface can be refused first, with the line of a refused frame before the one
+of the loss. See [Link status](#link-status).
 
 On macOS the flag is refused after the backend starts:
 
