@@ -387,6 +387,88 @@ mod tap {
         vm.power_off();
     }
 
+    /// The `TUNSETOFFLOAD` flags a VMM that offered the guest checksum and TCP
+    /// segmentation offload leaves on a tap.
+    const CSUM_AND_TSO: libc::c_uint = libc::TUN_F_CSUM | libc::TUN_F_TSO4 | libc::TUN_F_TSO6;
+
+    /// A tap whose offloads are turned off when the value is dropped.
+    struct OffloadGuard<'a>(&'a str);
+
+    impl<'a> OffloadGuard<'a> {
+        /// Returns the tap named `name` with its offloads set to `flags`.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the tap cannot be attached or refuses the flags.
+        fn new(name: &'a str, flags: libc::c_uint) -> Self {
+            Self::set_offload(name, flags).unwrap();
+            Self(name)
+        }
+
+        /// Sets the offloads of the tap named `name` to `flags`, through a
+        /// descriptor of its own that it closes.
+        ///
+        /// # Errors
+        ///
+        /// Errors if the tap cannot be attached or refuses the flags.
+        fn set_offload(name: &str, flags: libc::c_uint) -> std::io::Result<()> {
+            use std::os::fd::AsRawFd;
+
+            /// `struct ifreq`: an `IFNAMSIZ`-byte name followed by a 24-byte
+            /// union.
+            #[repr(C)]
+            struct IfReq {
+                name: [u8; libc::IFNAMSIZ],
+                flags: i16,
+                _pad: [u8; 22],
+            }
+            let tun = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/net/tun")?;
+            let mut req = IfReq {
+                name: [0; libc::IFNAMSIZ],
+                flags: (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as i16,
+                _pad: [0; 22],
+            };
+            req.name[..name.len()].copy_from_slice(name.as_bytes());
+            let fd = tun.as_raw_fd();
+            // SAFETY: fd is a tun character device and req is a correctly
+            // shaped ifreq.
+            if unsafe { libc::ioctl(fd, libc::TUNSETIFF, std::ptr::addr_of_mut!(req)) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: fd is an attached tap, and the request takes its flags by
+            // value.
+            if unsafe { libc::ioctl(fd, libc::TUNSETOFFLOAD, libc::c_ulong::from(flags)) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for OffloadGuard<'_> {
+        fn drop(&mut self) {
+            // The drop can run in a failed test, where a second panic would
+            // hide the first.
+            let _ = Self::set_offload(self.0, 0);
+        }
+    }
+
+    // A tap that outlives its user keeps the offloads that user set. With them
+    // on, the host leaves each TCP checksum to the tap's reader, and a guest
+    // that was offered no offload drops the segment.
+    #[test]
+    fn guest_and_host_exchange_data_on_a_tap_left_with_offloads() {
+        let tap = Suite::get().tap();
+        // The tests that follow use the same tap.
+        let _guard = OffloadGuard::new(&tap.name, CSUM_AND_TSO);
+        let vm = Vm::builder().net_tap(&tap.name).boot();
+        tap.configure_guest(&vm);
+        transfers_both_ways(&vm, tap.host, tap.host);
+        vm.power_off();
+    }
+
     #[test]
     fn host_connects_to_a_guest_listener() {
         let tap = Suite::get().tap();
