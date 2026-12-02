@@ -1105,11 +1105,11 @@ mod capacity_tests {
 
     const BASE: u64 = 0x4000_0000;
 
-    struct Rig {
+    struct Fixture {
         path: std::path::PathBuf,
     }
 
-    impl Drop for Rig {
+    impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -1230,11 +1230,11 @@ mod capacity_tests {
 
     /// Returns a writable 1-sector disk over an image of `0xab` bytes, and the
     /// guard that removes the image.
-    fn rig(tag: &str) -> (Rig, Disk) {
+    fn fixture(tag: &str) -> (Fixture, Disk) {
         let path = std::env::temp_dir().join(format!("hvi-cap-{tag}-{}.img", std::process::id()));
         std::fs::write(&path, [0xabu8; 512]).unwrap();
         let blk = VirtioBlk::open(path.to_str().unwrap()).unwrap();
-        (Rig { path }, Disk::new(blk))
+        (Fixture { path }, Disk::new(blk))
     }
 
     /// A sink that counts the requests it is fed.
@@ -1251,7 +1251,7 @@ mod capacity_tests {
 
     #[test]
     fn request_that_reaches_the_disk_feeds_its_sink_once() {
-        let (_r, mut disk) = rig("fed");
+        let (_r, mut disk) = fixture("fed");
         let sink = Arc::new(CountingSink::default());
         disk.blk.set_io_sink(Arc::clone(&sink) as Arc<dyn IoSink>);
         let (status, pass) = disk.submit(VIRTIO_BLK_T_IN, 0, 512);
@@ -1264,7 +1264,7 @@ mod capacity_tests {
 
     #[test]
     fn refused_request_feeds_no_sink() {
-        let (_r, mut disk) = rig("unfed");
+        let (_r, mut disk) = fixture("unfed");
         let sink = Arc::new(CountingSink::default());
         disk.blk.set_io_sink(Arc::clone(&sink) as Arc<dyn IoSink>);
         let (status, pass) = disk.submit(VIRTIO_BLK_T_IN, 9_999, 512);
@@ -1275,7 +1275,7 @@ mod capacity_tests {
 
     #[test]
     fn write_past_the_advertised_capacity_is_refused() {
-        let (r, mut disk) = rig("out");
+        let (r, mut disk) = fixture("out");
         assert_eq!(disk.blk.capacity_sectors, 1);
 
         let (st, _) = disk.submit(VIRTIO_BLK_T_OUT, 131_072, 16);
@@ -1292,7 +1292,7 @@ mod capacity_tests {
 
     #[test]
     fn read_past_the_advertised_capacity_is_refused() {
-        let (_r, mut disk) = rig("in");
+        let (_r, mut disk) = fixture("in");
         let (st, _) = disk.submit(VIRTIO_BLK_T_IN, 9_999, 512);
         assert_eq!(st, VIRTIO_BLK_S_IOERR);
     }
@@ -1302,7 +1302,7 @@ mod capacity_tests {
     // builds.
     #[test]
     fn sector_offset_overflow_is_refused() {
-        let (r, mut disk) = rig("ovf");
+        let (r, mut disk) = fixture("ovf");
         let (st, _) = disk.submit(VIRTIO_BLK_T_OUT, u64::MAX / 256, 16);
         assert_eq!(st, VIRTIO_BLK_S_IOERR);
         assert_eq!(std::fs::metadata(&r.path).unwrap().len(), 512);
@@ -1312,7 +1312,7 @@ mod capacity_tests {
     // by one.
     #[test]
     fn request_inside_the_capacity_still_succeeds() {
-        let (_r, mut disk) = rig("ok");
+        let (_r, mut disk) = fixture("ok");
         let (st, _) = disk.submit(VIRTIO_BLK_T_IN, 0, 512);
         assert_eq!(st, VIRTIO_BLK_S_OK, "sector 0 of a 1-sector disk is valid");
         let mut got = [0u8; 4];
@@ -1325,7 +1325,7 @@ mod capacity_tests {
     // still holds the old data.
     #[test]
     fn unknown_request_type_is_unsupported() {
-        let (r, mut disk) = rig("unsupp");
+        let (r, mut disk) = fixture("unsupp");
         let discard = virtio_bindings::virtio_blk::VIRTIO_BLK_T_DISCARD;
         let write_zeroes = virtio_bindings::virtio_blk::VIRTIO_BLK_T_WRITE_ZEROES;
         for typ in [discard, write_zeroes, 0xdead_beef] {
@@ -1350,24 +1350,24 @@ mod capacity_tests {
 
     /// Returns a 1-sector read-only disk on a `0444` image, opened with
     /// `serial`.
-    fn ro_rig(tag: &str, serial: &str) -> (Rig, VirtioBlk) {
+    fn ro_fixture(tag: &str, serial: &str) -> (Fixture, VirtioBlk) {
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("hvi-ro-{tag}-{}.img", std::process::id()));
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, [0xabu8; 512]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
         let blk = VirtioBlk::open_as(path.to_str().unwrap(), true, serial).unwrap();
-        (Rig { path }, blk)
+        (Fixture { path }, blk)
     }
 
     // The ro lower image of an overlay root is 0444 in the store; opening it
     // for writing would fail the boot.
     #[test]
     fn read_only_disk_opens_an_image_nobody_may_write() {
-        let (r, blk) = ro_rig("open", "disk0");
+        let (r, blk) = ro_fixture("open", "disk0");
         assert!(blk.read_only());
-        // The rig's handle holds the shared lock, which would refuse a writer
-        // on its own; the mode is what this test is about.
+        // The fixture's handle holds the shared lock, which would refuse a
+        // writer on its own; the mode is what this test is about.
         drop(blk);
         // Root writes a 0444 file anyway, so the refusal is only checked for
         // everyone else.
@@ -1382,13 +1382,13 @@ mod capacity_tests {
 
     #[test]
     fn read_only_disk_advertises_f_ro() {
-        let (_r, ro) = ro_rig("feat", "");
+        let (_r, ro) = ro_fixture("feat", "");
         // The spec's bit numbers, not the constants the device uses:
         // VIRTIO_RING_F_INDIRECT_DESC is bit 28, VIRTIO_BLK_F_FLUSH bit 9,
         // VIRTIO_BLK_F_RO bit 5 and VIRTIO_BLK_F_SEG_MAX bit 2.
         assert_eq!(ro.features(), (1 << 28) | (1 << 9) | (1 << 5) | (1 << 2));
 
-        let (_w, rw) = rig("feat");
+        let (_w, rw) = fixture("feat");
         assert_eq!(
             rw.blk.features(),
             (1 << 28) | (1 << 9) | (1 << 2),
@@ -1400,7 +1400,7 @@ mod capacity_tests {
     // `seg_max` at 12. Linux reads the space four bytes at a time.
     #[test]
     fn config_space_holds_the_capacity_and_seg_max() {
-        let (_r, disk) = rig("config");
+        let (_r, disk) = fixture("config");
         let read = |offset| {
             let mut field = [0xff; 4];
             disk.blk.read_config(offset, &mut field);
@@ -1414,7 +1414,7 @@ mod capacity_tests {
 
     #[test]
     fn write_to_a_read_only_disk_is_refused() {
-        let (r, blk) = ro_rig("out", "");
+        let (r, blk) = ro_fixture("out", "");
         let mut disk = Disk::new(blk);
         disk.mem.write(BASE + 0x5000, &[0x11; 512]).unwrap();
         let (st, _) = disk.submit(VIRTIO_BLK_T_OUT, 0, 512);
@@ -1437,7 +1437,7 @@ mod capacity_tests {
     // Either way nothing was written, so the flush succeeds.
     #[test]
     fn flush_on_a_read_only_disk_succeeds() {
-        let (_r, blk) = ro_rig("flush", "");
+        let (_r, blk) = ro_fixture("flush", "");
         let (st, _) = Disk::new(blk).submit(VIRTIO_BLK_T_FLUSH, 0, 16);
         assert_eq!(st, VIRTIO_BLK_S_OK);
     }
@@ -1455,7 +1455,7 @@ mod capacity_tests {
                 err.to_string()
             }
         };
-        let (r, _ro) = ro_rig("lock", "");
+        let (r, _ro) = ro_fixture("lock", "");
         let path = r.path.to_str().unwrap();
         VirtioBlk::open_as(path, true, "").expect("a second reader");
         // Root may write a 0444 file, so the writer's refusal has to come from
@@ -1463,7 +1463,7 @@ mod capacity_tests {
         std::fs::set_permissions(&r.path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(refused(path, false).contains("open"));
 
-        let (w, writer) = rig("lock");
+        let (w, writer) = fixture("lock");
         let path = w.path.to_str().unwrap();
         refused(path, false);
         assert!(refused(path, true).contains("for writing"));
@@ -1473,7 +1473,7 @@ mod capacity_tests {
 
     #[test]
     fn disk_at_the_ledger_path_is_refused_and_left_as_it_was() {
-        let (r, disk) = rig("ledger");
+        let (r, disk) = fixture("ledger");
         drop(disk);
         let path = r.path.to_str().unwrap();
         let ledger = crate::events::Ledger::new(Some(path), "vm1").unwrap();
@@ -1488,7 +1488,7 @@ mod capacity_tests {
     #[test]
     fn open_disks_gives_each_worker_its_disks_poll() {
         use std::os::unix::fs::PermissionsExt;
-        let (r, blk) = ro_rig("poll", "");
+        let (r, blk) = ro_fixture("poll", "");
         drop(blk);
         std::fs::set_permissions(&r.path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut off = config::DiskConfig::ro(r.path.to_str().unwrap());
@@ -1515,7 +1515,7 @@ mod capacity_tests {
     #[test]
     fn open_disks_names_the_other_disk_on_one_image() {
         use std::os::unix::fs::PermissionsExt;
-        let (r, blk) = ro_rig("twice", "");
+        let (r, blk) = ro_fixture("twice", "");
         drop(blk);
         // The writer below has to get as far as the duplicate check.
         std::fs::set_permissions(&r.path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -1539,7 +1539,7 @@ mod capacity_tests {
 
     #[test]
     fn get_id_returns_the_zero_padded_serial() {
-        let (_r, blk) = ro_rig("id", "disk1");
+        let (_r, blk) = ro_fixture("id", "disk1");
         let mut disk = Disk::new(blk);
         disk.mem.write(BASE + 0x5000, &[0xff; 32]).unwrap();
         let (st, _) = disk.submit(VIRTIO_BLK_T_GET_ID, 0, SERIAL_LEN as u32);
@@ -1559,7 +1559,7 @@ mod capacity_tests {
 
     #[test]
     fn get_id_stops_at_a_short_buffer() {
-        let (r, disk) = rig("idshort");
+        let (r, disk) = fixture("idshort");
         drop(disk);
         let blk = VirtioBlk::open_as(r.path.to_str().unwrap(), false, "disk3").unwrap();
         let mut disk = Disk::new(blk);
@@ -1575,8 +1575,8 @@ mod capacity_tests {
     // to answer GET_ID with disk<N> and keep its own access mode.
     #[test]
     fn open_disks_gives_each_position_its_serial_and_mode() {
-        let (a, _) = ro_rig("argv-a", "");
-        let (b, disk) = rig("argv-b");
+        let (a, _) = ro_fixture("argv-a", "");
+        let (b, disk) = fixture("argv-b");
         drop(disk);
         let disks = open_disks(&[
             config::DiskConfig::ro(a.path.to_str().unwrap()),
@@ -1600,8 +1600,8 @@ mod capacity_tests {
 
     #[test]
     fn serial_longer_than_the_id_field_is_refused() {
-        let (r, disk) = rig("idlong");
-        // The rig's own handle holds the image's lock.
+        let (r, disk) = fixture("idlong");
+        // The fixture's own handle holds the image's lock.
         drop(disk);
         let long = "x".repeat(SERIAL_LEN + 1);
         assert!(VirtioBlk::open_as(r.path.to_str().unwrap(), false, &long).is_err());
@@ -1613,7 +1613,7 @@ mod capacity_tests {
     // of the disk in both directions.
     #[test]
     fn byte_range_bounds_are_exact() {
-        let (_r, disk) = rig("rng");
+        let (_r, disk) = fixture("rng");
         let worker = &disk.worker;
         // 1 sector = 512 bytes of capacity.
         assert_eq!(
@@ -1650,7 +1650,7 @@ mod worker_tests {
     use crate::teardown::StopSource;
 
     const BASE: u64 = 0x4000_0000;
-    /// The queue of every rig, a 16-entry ring at the start of guest RAM.
+    /// The queue of every fixture, a 16-entry ring at the start of guest RAM.
     const RINGS: Rings = Rings {
         size: 16,
         desc_table: BASE,
@@ -1781,8 +1781,8 @@ mod worker_tests {
 
     /// A disk over an 8-sector image whose sector `n` holds the byte `n + 1`,
     /// driven through its transport, with its worker on a thread of its own.
-    struct Rig {
-        /// The gate the worker's calls wait at, when the rig has one.
+    struct Fixture {
+        /// The gate the worker's calls wait at, when the fixture has one.
         gate: Option<Gate>,
         /// The driver of the disk's transport.
         driver: Driver<VirtioBlk>,
@@ -1794,19 +1794,19 @@ mod worker_tests {
         stop: StopSource,
         /// The worker's thread.
         worker: Option<std::thread::JoinHandle<()>>,
-        /// The image, removed with the rig.
+        /// The image, removed with the fixture.
         path: std::path::PathBuf,
     }
 
-    impl Rig {
-        /// Returns a rig whose disk answers `GET_ID` with `serial` and records
-        /// its requests in `ledger`, with a gate on its backing file when
-        /// `gated` is set.
+    impl Fixture {
+        /// Returns a fixture whose disk answers `GET_ID` with `serial` and
+        /// records its requests in `ledger`, with a gate on its backing file
+        /// when `gated` is set.
         fn new(serial: &str, ledger: &Arc<Ledger>, gated: bool) -> Self {
             Self::with_poll(serial, ledger, gated, None)
         }
 
-        /// Returns a rig as [`new`](Self::new) does, whose worker polls an
+        /// Returns a fixture as [`new`](Self::new) does, whose worker polls an
         /// empty ring for `poll` from its first pass on when `poll` is set.
         fn with_poll(
             serial: &str,
@@ -1861,9 +1861,9 @@ mod worker_tests {
             }
         }
 
-        /// Returns the gate of a rig made with one.
+        /// Returns the gate of a fixture made with one.
         fn gate(&self) -> &Gate {
-            self.gate.as_ref().expect("the rig should have a gate")
+            self.gate.as_ref().expect("the fixture should have a gate")
         }
 
         /// Makes request `n`, of type `kind` at `sector`, available as the next
@@ -1958,7 +1958,7 @@ mod worker_tests {
         }
     }
 
-    impl Drop for Rig {
+    impl Drop for Fixture {
         fn drop(&mut self) {
             // The gate goes first, so a worker held at it after a failed
             // assertion returns and the join does not wait for it.
@@ -2039,26 +2039,26 @@ mod worker_tests {
     // byte is untouched and no used entry is added.
     #[test]
     fn reset_waits_for_the_call_in_flight_and_completes_nothing() {
-        let rig = Rig::new("disk0", &no_ledger(), true);
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
-        rig.kick();
-        rig.gate().wait_for_call();
+        let fixture = Fixture::new("disk0", &no_ledger(), true);
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+        fixture.kick();
+        fixture.gate().wait_for_call();
 
         std::thread::scope(|scope| {
-            let reset = scope.spawn(|| rig.driver.reset());
+            let reset = scope.spawn(|| fixture.driver.reset());
             std::thread::sleep(Duration::from_millis(50));
             assert!(!reset.is_finished(), "the reset returned during the read");
-            rig.gate().open();
+            fixture.gate().open();
             reset.join().unwrap();
         });
 
-        assert_eq!(rig.in_flight(), 0, "the read has returned");
-        assert_eq!(rig.data(0), [2; 4], "the read wrote its buffer");
-        rig.ram.write(BUFFERS + DATA, &[0xdd; 512]).unwrap();
-        let ram = Arc::clone(&rig.ram);
-        let trigger = Arc::clone(&rig.driver.trigger);
-        drop(rig);
+        assert_eq!(fixture.in_flight(), 0, "the read has returned");
+        assert_eq!(fixture.data(0), [2; 4], "the read wrote its buffer");
+        fixture.ram.write(BUFFERS + DATA, &[0xdd; 512]).unwrap();
+        let ram = Arc::clone(&fixture.ram);
+        let trigger = Arc::clone(&fixture.driver.trigger);
+        drop(fixture);
         let mut data = [0; 4];
         ram.read(BUFFERS + DATA, &mut data).unwrap();
         assert_eq!(data, [0xdd; 4], "the buffer is untouched after the reset");
@@ -2079,32 +2079,32 @@ mod worker_tests {
     // completes nothing.
     #[test]
     fn vcpu_stop_frees_a_vcpu_waiting_in_reset() {
-        let rig = Rig::new("disk0", &no_ledger(), true);
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
-        rig.kick();
-        rig.gate().wait_for_call();
+        let fixture = Fixture::new("disk0", &no_ledger(), true);
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+        fixture.kick();
+        fixture.gate().wait_for_call();
 
         std::thread::scope(|scope| {
-            let reset = scope.spawn(|| rig.driver.reset());
+            let reset = scope.spawn(|| fixture.driver.reset());
             std::thread::sleep(Duration::from_millis(50));
             let waited = !reset.is_finished();
-            rig.host.run_vcpu_stops();
+            fixture.host.run_vcpu_stops();
             let freed = holds_in_time(|| reset.is_finished());
             // The device lock is free only once the reset has returned.
-            let held = freed.then(|| rig.in_flight());
+            let held = freed.then(|| fixture.in_flight());
             // A reset still waiting is freed by the read's return, so the scope
             // can end.
-            rig.gate().open();
+            fixture.gate().open();
             assert!(waited, "the reset returned during the read");
             assert!(freed, "the stop did not free the reset");
             assert_eq!(held, Some(1), "the read is still held");
         });
 
-        wait_until("the read did not return", || rig.in_flight() == 0);
-        assert_eq!(rig.data(0), [2; 4], "the read wrote its buffer");
-        assert_eq!(rig.status(0), 0xff, "the status byte is untouched");
-        assert_eq!(rig.used_idx(), 0, "no used entry was added");
+        wait_until("the read did not return", || fixture.in_flight() == 0);
+        assert_eq!(fixture.data(0), [2; 4], "the read wrote its buffer");
+        assert_eq!(fixture.status(0), 0xff, "the status byte is untouched");
+        assert_eq!(fixture.used_idx(), 0, "no used entry was added");
     }
 
     /// A sink whose `on_block` panics, as a plugin's sink with a bug may.
@@ -2122,74 +2122,80 @@ mod worker_tests {
     // vCPUs' stop still runs, and a reset after it does not wait.
     #[test]
     fn vcpu_stop_after_a_sink_panic_frees_a_reset() {
-        let rig = Rig::new("disk0", &no_ledger(), false);
-        rig.driver
+        let fixture = Fixture::new("disk0", &no_ledger(), false);
+        fixture
+            .driver
             .device
             .lock()
             .unwrap()
             .set_io_sink(Arc::new(PanickingSink));
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
-        rig.kick();
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+        fixture.kick();
         wait_until("the worker did not panic", || {
-            rig.worker
+            fixture
+                .worker
                 .as_ref()
                 .is_some_and(|worker| worker.is_finished())
         });
 
         let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rig.host.run_vcpu_stops();
+            fixture.host.run_vcpu_stops();
         }));
         assert!(stopped.is_ok(), "the stop panicked");
-        rig.driver.reset();
-        assert_eq!(rig.in_flight(), 1, "the panic left the request in flight");
+        fixture.driver.reset();
+        assert_eq!(
+            fixture.in_flight(),
+            1,
+            "the panic left the request in flight"
+        );
     }
 
     // The transport drops a notification before DRIVER_OK and notifies each
     // ready queue again after it, which is what wakes the worker here.
     #[test]
     fn notification_before_driver_ok_is_served_after_activation() {
-        let rig = Rig::new("disk0", &no_ledger(), false);
-        rig.driver.negotiate();
-        rig.driver.program_queue(0, RINGS);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
-        rig.driver.notify(0);
+        let fixture = Fixture::new("disk0", &no_ledger(), false);
+        fixture.driver.negotiate();
+        fixture.driver.program_queue(0, RINGS);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+        fixture.driver.notify(0);
         std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(rig.used_idx(), 0, "nothing is served before DRIVER_OK");
+        assert_eq!(fixture.used_idx(), 0, "nothing is served before DRIVER_OK");
 
-        rig.driver.driver_ok();
+        fixture.driver.driver_ok();
 
-        wait_until("the request was not served", || rig.used_idx() == 1);
-        assert_eq!(rig.data(0), [2; 4], "sector 1 reached the guest");
-        assert_eq!(rig.status(0), VIRTIO_BLK_S_OK);
+        wait_until("the request was not served", || fixture.used_idx() == 1);
+        assert_eq!(fixture.data(0), [2; 4], "sector 1 reached the guest");
+        assert_eq!(fixture.status(0), VIRTIO_BLK_S_OK);
     }
 
     // A read and then a flush in one pass. The flush is held at the gate, and
     // the read's used entry and interrupt reach the guest before it returns.
     #[test]
     fn request_before_a_slow_one_completes_while_it_is_in_flight() {
-        let rig = Rig::new("disk0", &no_ledger(), true);
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
-        rig.publish(1, VIRTIO_BLK_T_FLUSH, 0);
-        rig.kick();
-        rig.gate().wait_for_call();
-        rig.gate().open();
-        rig.gate().wait_for_call();
+        let fixture = Fixture::new("disk0", &no_ledger(), true);
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+        fixture.publish(1, VIRTIO_BLK_T_FLUSH, 0);
+        fixture.kick();
+        fixture.gate().wait_for_call();
+        fixture.gate().open();
+        fixture.gate().wait_for_call();
 
-        assert_eq!(rig.used_idx(), 1, "the read is on the used ring");
-        assert_eq!(rig.data(0), [2; 4], "sector 1 reached the guest");
-        assert_eq!(rig.status(0), VIRTIO_BLK_S_OK);
+        assert_eq!(fixture.used_idx(), 1, "the read is on the used ring");
+        assert_eq!(fixture.data(0), [2; 4], "sector 1 reached the guest");
+        assert_eq!(fixture.status(0), VIRTIO_BLK_S_OK);
         assert_eq!(
-            rig.driver.trigger.count(),
+            fixture.driver.trigger.count(),
             1,
             "the read raised the interrupt"
         );
-        assert_eq!(rig.status(1), 0xff, "the flush is in flight");
+        assert_eq!(fixture.status(1), 0xff, "the flush is in flight");
 
-        rig.gate().open();
-        wait_until("the flush did not complete", || rig.used_idx() == 2);
-        assert_eq!(rig.status(1), VIRTIO_BLK_S_OK);
+        fixture.gate().open();
+        wait_until("the flush did not complete", || fixture.used_idx() == 2);
+        assert_eq!(fixture.status(1), VIRTIO_BLK_S_OK);
     }
 
     // Both requests are on the ring when DRIVER_OK wakes the worker, so it
@@ -2206,17 +2212,18 @@ mod worker_tests {
         ledger.set_gather_interval(Duration::from_millis(1));
         let sink = Arc::new(RecordingSink::default());
         {
-            let rig = Rig::new("disk0", &ledger, false);
-            rig.driver
+            let fixture = Fixture::new("disk0", &ledger, false);
+            fixture
+                .driver
                 .device
                 .lock()
                 .unwrap()
                 .set_io_sink(Arc::clone(&sink) as Arc<dyn IoSink>);
-            rig.driver.negotiate();
-            rig.driver.program_queue(0, RINGS);
-            rig.publish(0, VIRTIO_BLK_T_IN, 1);
-            rig.publish(1, VIRTIO_BLK_T_OUT, 2);
-            rig.driver.driver_ok();
+            fixture.driver.negotiate();
+            fixture.driver.program_queue(0, RINGS);
+            fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+            fixture.publish(1, VIRTIO_BLK_T_OUT, 2);
+            fixture.driver.driver_ok();
 
             wait_until("the ledger did not get both records", || {
                 block_records(&path).len() == 2
@@ -2247,24 +2254,24 @@ mod worker_tests {
         let ledger = Arc::new(Ledger::new(Some(path.to_str().unwrap()), "vm").unwrap());
         ledger.set_gather_interval(Duration::from_millis(1));
         {
-            let rig = Rig::new("disk0", &ledger, true);
-            rig.driver.start(&[RINGS]);
-            rig.publish(0, VIRTIO_BLK_T_IN, 1);
-            rig.publish(1, VIRTIO_BLK_T_FLUSH, 0);
-            rig.kick();
-            rig.gate().wait_for_call();
-            rig.gate().open();
-            rig.gate().wait_for_call();
-            assert_eq!(rig.used_idx(), 1, "the read is complete");
+            let fixture = Fixture::new("disk0", &ledger, true);
+            fixture.driver.start(&[RINGS]);
+            fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+            fixture.publish(1, VIRTIO_BLK_T_FLUSH, 0);
+            fixture.kick();
+            fixture.gate().wait_for_call();
+            fixture.gate().open();
+            fixture.gate().wait_for_call();
+            assert_eq!(fixture.used_idx(), 1, "the read is complete");
             assert!(block_records(&path).is_empty(), "the pass has not ended");
 
-            rig.host.run_vcpu_stops();
+            fixture.host.run_vcpu_stops();
 
             wait_until("the stop did not write the read's record", || {
                 block_records(&path) == [("disk0".to_string(), 1, false)]
             });
-            assert_eq!(rig.status(1), 0xff, "the flush is still in flight");
-            rig.gate().open();
+            assert_eq!(fixture.status(1), 0xff, "the flush is still in flight");
+            fixture.gate().open();
         }
         Arc::into_inner(ledger)
             .unwrap()
@@ -2339,21 +2346,22 @@ mod worker_tests {
         ledger.set_gather_interval(Duration::from_millis(1));
         let sink = Arc::new(HeldSink::new(false));
         {
-            let rig = Rig::new("disk0", &ledger, false);
-            rig.driver
+            let fixture = Fixture::new("disk0", &ledger, false);
+            fixture
+                .driver
                 .device
                 .lock()
                 .unwrap()
                 .set_io_sink(Arc::clone(&sink) as Arc<dyn IoSink>);
-            rig.driver.start(&[RINGS]);
-            rig.publish(0, VIRTIO_BLK_T_IN, 1);
+            fixture.driver.start(&[RINGS]);
+            fixture.publish(0, VIRTIO_BLK_T_IN, 1);
             let _release = ReleaseGuard(Arc::clone(&sink));
-            rig.kick();
+            fixture.kick();
             wait_until("the batch's end was not reached", || {
                 sink.entered.load(Ordering::SeqCst)
             });
 
-            rig.host.run_vcpu_stops();
+            fixture.host.run_vcpu_stops();
 
             wait_until("the stop did not write the read's record", || {
                 block_records(&path) == [("disk0".to_string(), 1, false)]
@@ -2377,16 +2385,17 @@ mod worker_tests {
     #[test]
     fn vcpu_stop_returns_while_a_sink_holds_on_block() {
         let sink = Arc::new(HeldSink::new(true));
-        let rig = Rig::new("disk0", &no_ledger(), false);
-        rig.driver
+        let fixture = Fixture::new("disk0", &no_ledger(), false);
+        fixture
+            .driver
             .device
             .lock()
             .unwrap()
             .set_io_sink(Arc::clone(&sink) as Arc<dyn IoSink>);
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
         let _release = ReleaseGuard(Arc::clone(&sink));
-        rig.kick();
+        fixture.kick();
         wait_until("the sink was not reached", || {
             sink.entered.load(Ordering::SeqCst)
         });
@@ -2400,19 +2409,21 @@ mod worker_tests {
                     sink.released.store(true, Ordering::SeqCst);
                 }
             });
-            rig.host.run_vcpu_stops();
-            rig.driver.reset();
+            fixture.host.run_vcpu_stops();
+            fixture.driver.reset();
             stopped.store(true, Ordering::SeqCst);
         });
         assert!(
             !waited.load(Ordering::SeqCst),
             "the stop or the reset waited for the sink"
         );
-        assert_eq!(rig.in_flight(), 1, "the request is still in flight");
+        assert_eq!(fixture.in_flight(), 1, "the request is still in flight");
         sink.released.store(true, Ordering::SeqCst);
-        wait_until("the request did not leave flight", || rig.in_flight() == 0);
+        wait_until("the request did not leave flight", || {
+            fixture.in_flight() == 0
+        });
         assert_eq!(
-            rig.used_idx(),
+            fixture.used_idx(),
             0,
             "a request of the reset device is not completed"
         );
@@ -2428,20 +2439,20 @@ mod worker_tests {
         let sink = Arc::new(RecordingSink::default());
         {
             let disks = [
-                Rig::new("disk0", &ledger, false),
-                Rig::new("disk1", &ledger, false),
+                Fixture::new("disk0", &ledger, false),
+                Fixture::new("disk1", &ledger, false),
             ];
-            for (n, rig) in (0u64..).zip(&disks) {
-                let device = rig.driver.device.lock().unwrap();
+            for (n, fixture) in (0u64..).zip(&disks) {
+                let device = fixture.driver.device.lock().unwrap();
                 device.set_io_sink(Arc::clone(&sink) as Arc<dyn IoSink>);
                 drop(device);
-                rig.driver.start(&[RINGS]);
-                rig.publish(0, VIRTIO_BLK_T_IN, n + 1);
-                rig.kick();
+                fixture.driver.start(&[RINGS]);
+                fixture.publish(0, VIRTIO_BLK_T_IN, n + 1);
+                fixture.kick();
             }
             let ids = disks
                 .each_ref()
-                .map(|rig| rig.driver.device.lock().unwrap().disk_id);
+                .map(|fixture| fixture.driver.device.lock().unwrap().disk_id);
             assert_ne!(ids[0], ids[1]);
 
             wait_until("the ledger did not get both records", || {
@@ -2515,40 +2526,44 @@ mod worker_tests {
     // second read only if the poll finds it: nothing notifies the queue.
     #[test]
     fn chain_made_available_during_a_poll_needs_no_notification() {
-        let rig = Rig::with_poll("disk0", &no_ledger(), false, Some(FOREVER));
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
-        rig.kick();
-        wait_until("the first read was not served", || rig.used_idx() == 1);
-        assert_eq!(rig.used_flags(), 1, "notifications stay off during a poll");
+        let fixture = Fixture::with_poll("disk0", &no_ledger(), false, Some(FOREVER));
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+        fixture.kick();
+        wait_until("the first read was not served", || fixture.used_idx() == 1);
+        assert_eq!(
+            fixture.used_flags(),
+            1,
+            "notifications stay off during a poll"
+        );
 
-        rig.publish(1, VIRTIO_BLK_T_IN, 2);
+        fixture.publish(1, VIRTIO_BLK_T_IN, 2);
         wait_until("the poll did not find the second read", || {
-            rig.used_idx() == 2
+            fixture.used_idx() == 2
         });
-        assert_eq!(rig.data(1), [3; 4], "sector 2 reached the guest");
+        assert_eq!(fixture.data(1), [3; 4], "sector 2 reached the guest");
     }
 
     // A reset while the worker polls returns, and the worker serves the queue
     // of the next activation.
     #[test]
     fn disk_serves_again_after_a_reset_during_a_poll() {
-        let rig = Rig::with_poll("disk0", &no_ledger(), false, Some(FOREVER));
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
-        rig.kick();
-        wait_until("the first read was not served", || rig.used_idx() == 1);
+        let fixture = Fixture::with_poll("disk0", &no_ledger(), false, Some(FOREVER));
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+        fixture.kick();
+        wait_until("the first read was not served", || fixture.used_idx() == 1);
 
-        rig.driver.reset();
-        rig.ram.write_u16(RINGS.avail_ring + 2, 0).unwrap();
-        rig.ram.write_u16(RINGS.used_ring + 2, 0).unwrap();
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 2);
-        rig.kick();
+        fixture.driver.reset();
+        fixture.ram.write_u16(RINGS.avail_ring + 2, 0).unwrap();
+        fixture.ram.write_u16(RINGS.used_ring + 2, 0).unwrap();
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 2);
+        fixture.kick();
         wait_until("the read after the reset was not served", || {
-            rig.used_idx() == 1
+            fixture.used_idx() == 1
         });
-        assert_eq!(rig.data(0), [3; 4], "sector 2 reached the guest");
+        assert_eq!(fixture.data(0), [3; 4], "sector 2 reached the guest");
     }
 
     // While the first read is held, the used ring asks the driver not to
@@ -2557,23 +2572,23 @@ mod worker_tests {
     // are asked for again once the ring is empty.
     #[test]
     fn notifications_are_off_during_a_pass() {
-        let rig = Rig::new("disk0", &no_ledger(), true);
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
-        rig.kick();
-        rig.gate().wait_for_call();
-        assert_eq!(rig.used_flags(), 1, "VRING_USED_F_NO_NOTIFY is set");
+        let fixture = Fixture::new("disk0", &no_ledger(), true);
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
+        fixture.kick();
+        fixture.gate().wait_for_call();
+        assert_eq!(fixture.used_flags(), 1, "VRING_USED_F_NO_NOTIFY is set");
 
-        rig.publish(1, VIRTIO_BLK_T_IN, 2);
-        rig.gate().open();
-        rig.gate().wait_for_call();
-        rig.gate().open();
+        fixture.publish(1, VIRTIO_BLK_T_IN, 2);
+        fixture.gate().open();
+        fixture.gate().wait_for_call();
+        fixture.gate().open();
 
         wait_until("the notifications were not asked for again", || {
-            rig.used_flags() == 0
+            fixture.used_flags() == 0
         });
-        assert_eq!(rig.used_idx(), 2, "both reads were served");
-        assert_eq!(rig.data(1), [3; 4], "sector 2 reached the guest");
+        assert_eq!(fixture.used_idx(), 2, "both reads were served");
+        assert_eq!(fixture.data(1), [3; 4], "sector 2 reached the guest");
     }
 
     // KVM registers the eventfd `notify_fds` returns, and a guest's write to
@@ -2582,17 +2597,17 @@ mod worker_tests {
     #[test]
     fn write_to_the_notify_fd_wakes_the_worker() {
         use crate::devices::virtio::Device as _;
-        let rig = Rig::new("disk0", &no_ledger(), false);
-        rig.driver.start(&[RINGS]);
-        rig.publish(0, VIRTIO_BLK_T_IN, 1);
+        let fixture = Fixture::new("disk0", &no_ledger(), false);
+        fixture.driver.start(&[RINGS]);
+        fixture.publish(0, VIRTIO_BLK_T_IN, 1);
         {
-            let device = rig.driver.device.lock().unwrap();
+            let device = fixture.driver.device.lock().unwrap();
             let fds = device.notify_fds();
             assert_eq!(fds.len(), 1, "one eventfd for the one queue");
             fds[0].write(1).unwrap();
         }
-        wait_until("the request was not served", || rig.used_idx() == 1);
-        assert_eq!(rig.data(0), [2; 4]);
+        wait_until("the request was not served", || fixture.used_idx() == 1);
+        assert_eq!(fixture.data(0), [2; 4]);
     }
 }
 
