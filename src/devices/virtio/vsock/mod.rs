@@ -23,15 +23,16 @@
 //! and bytes relay both ways.
 //!
 //! One worker thread serves the queues, the listener and every connection. It
-//! waits on all of them in one poll and never waits on a host socket, so a slow
-//! host holds up neither a vCPU nor another connection.
+//! waits on all of them in one poll, and no read or send waits on a host
+//! socket, so a slow host holds up neither a vCPU nor another connection.
 //!
-//! Host bytes for the guest wait in a per-connection backlog. They go out only
-//! while the guest has credit for them, which is its advertised `buf_alloc`
-//! minus what we sent and it has not yet consumed (`fwd_cnt`). A Linux guest
-//! resets a connection that overruns its receive buffer. A full backlog stops
-//! the worker from reading the host socket, so a slow guest blocks the host
-//! writer and the backlog stays bounded.
+//! Host bytes for the guest stay in the host socket until the guest can take
+//! them, so a slow guest blocks the host writer. The worker reads a socket only
+//! while the guest has a receive buffer and credit for the bytes. The credit is
+//! the guest's advertised `buf_alloc` minus what we sent and it has not yet
+//! consumed (`fwd_cnt`). A Linux guest resets a connection that overruns its
+//! receive buffer. A read goes through one buffer of the worker into the
+//! guest's, so hvi keeps no host bytes between reads.
 //!
 //! Guest bytes for the host go out with a non-blocking send. What the socket
 //! does not take waits in a per-connection buffer as large as the credit we

@@ -97,10 +97,12 @@ pub(crate) fn open(path: Option<&str>, ram: &Arc<GuestRam>) -> io::Result<Option
 
 /// Binds the agent socket at `path`, in non-blocking mode.
 ///
+/// A stale socket at `path` is replaced first.
+///
 /// # Errors
 ///
-/// Errors if the socket cannot be bound, as when a file that is not a socket
-/// is at `path`, or refuses non-blocking mode.
+/// Errors if the socket cannot be bound, as when a file that is not a socket is
+/// at `path`, or refuses non-blocking mode.
 // The host-path ban in clippy.toml is aimed at the virtio-fs device, where
 // every component of a path comes from the guest. This path is the operator's.
 #[allow(clippy::disallowed_methods)]
