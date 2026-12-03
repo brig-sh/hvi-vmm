@@ -22,7 +22,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::device::{peer_hung_up, HostGate, VirtioVsock};
+use super::device::VirtioVsock;
+use super::muxer::{peer_hung_up, HostGate};
 use super::packet::{AGENT_PORT, GUEST_CID};
 use crate::memory::GuestRam;
 use crate::teardown::StopToken;
