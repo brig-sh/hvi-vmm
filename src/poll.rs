@@ -47,16 +47,6 @@ impl Interest {
     pub(crate) const READABLE: Self = Self(libc::POLLIN);
     /// The descriptor takes a write.
     pub(crate) const WRITABLE: Self = Self(libc::POLLOUT);
-    /// The peer of the descriptor hung up. Data that arrives does not end the
-    /// wait.
-    ///
-    /// Alone, it is for a wait that does not block. A blocking `poll(2)` on
-    /// macOS that asks for the hangup alone misses one that arrives while the
-    /// descriptor has data unread.
-    ///
-    /// The hangup is asked for by name. Linux reports one whatever is asked,
-    /// and macOS reports none for an entry that asks for no event.
-    pub(crate) const HANGUP: Self = Self(libc::POLLHUP);
 }
 
 impl std::ops::BitOr for Interest {
@@ -289,45 +279,7 @@ mod tests {
         let (_peer, ours) = UnixStream::pair().unwrap();
         let mut poll = Poll::new();
         poll.add(ours.as_fd(), Interest::READABLE);
-        poll.add(ours.as_fd(), Interest::HANGUP);
-    }
-
-    // The waits do not block, which is the use the interest is for alone.
-    #[test]
-    fn hangup_interest_reports_a_hangup_and_not_data() {
-        let (mut peer, ours) = UnixStream::pair().unwrap();
-        peer.write_all(b"x").unwrap();
-        let mut poll = Poll::new();
-        let watched = poll.add(ours.as_fd(), Interest::HANGUP);
-        let ready = poll.wait_deadline(Some(Instant::now())).unwrap();
-        assert!(!ready.is_readable(watched), "unread data is not reported");
-        assert!(!ready.is_hung_up(watched));
-
-        drop(peer);
-        let mut poll = Poll::new();
-        let watched = poll.add(ours.as_fd(), Interest::HANGUP);
-        let ready = poll.wait_deadline(Some(Instant::now())).unwrap();
-        assert!(ready.is_hung_up(watched));
-    }
-
-    // Whether a peer that shut down only its write half is a hangup differs by
-    // host: it is one on macOS and none on Linux. Asking for the hangup alone
-    // finds what asking for data finds.
-    #[test]
-    fn hangup_interest_agrees_with_readable_on_a_half_closed_peer() {
-        let (peer, ours) = UnixStream::pair().unwrap();
-        peer.shutdown(std::net::Shutdown::Write).unwrap();
-
-        let mut poll = Poll::new();
-        let incoming = poll.add(ours.as_fd(), Interest::READABLE);
-        let ready = poll.wait_deadline(Some(Instant::now())).unwrap();
-        assert!(ready.is_readable(incoming), "the end of the stream");
-        let hung_up = ready.is_hung_up(incoming);
-
-        let mut poll = Poll::new();
-        let watched = poll.add(ours.as_fd(), Interest::HANGUP);
-        let ready = poll.wait_deadline(Some(Instant::now())).unwrap();
-        assert_eq!(ready.is_hung_up(watched), hung_up);
+        poll.add(ours.as_fd(), Interest::WRITABLE);
     }
 
     #[test]

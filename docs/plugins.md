@@ -132,14 +132,13 @@ on Linux, and joins it with its own I/O threads when the run stops. No filter
 lets a thread start another. On Linux, outside `HVI_SECCOMP=log`, a thread that
 starts one once the run is under way ends the process by `SIGSYS`. The token
 reports the stop once the vCPUs have exited or been left running: wait on it
-with `wait`, `sleep` or `keep_waiting`, or add its descriptor to your own `poll`
-set, and return when it fires. A thread still running a second after the token
-reports the stop is left running and fails the run, and a thread that panics
-fails the run and stops it, as [Panics](#panics) says. Open files and bind
-sockets in `on_attach`, since the filter refuses them. It also refuses a read at
-an offset and a seek. A thread you start any other way is neither joined nor
-filtered, and it keeps the `VmHandle` and the VM it holds alive for as long as
-it runs.
+with `wait` or `sleep`, or add its descriptor to your own `poll` set, and return
+when it fires. A thread still running a second after the token reports the stop
+is left running and fails the run, and a thread that panics fails the run and
+stops it, as [Panics](#panics) says. Open files and bind sockets in `on_attach`,
+since the filter refuses them. It also refuses a read at an offset and a seek. A
+thread you start any other way is neither joined nor filtered, and it keeps the
+`VmHandle` and the VM it holds alive for as long as it runs.
 
 **7. `on_block` runs on several threads at once.** Each disk has a worker of its
 own, so one sink gets `on_block` from several threads at once when the guest has

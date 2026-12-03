@@ -184,45 +184,6 @@ impl StopToken {
         }
     }
 
-    /// Blocks until `fd` takes a write or the stop is requested.
-    ///
-    /// Returns `true` when `fd` is writable, or reports a hangup or an error,
-    /// and no stop is requested. A write that follows a hangup or an error
-    /// returns that error.
-    ///
-    /// # Errors
-    ///
-    /// Errors if `poll` fails for a reason other than a signal.
-    pub fn wait_writable(&self, fd: BorrowedFd<'_>) -> io::Result<bool> {
-        let mut poll = Poll::with_stop(self);
-        if self.holds(fd) {
-            // The token's socket takes a write, so there is nothing to wait
-            // for.
-            return Ok(!poll
-                .wait_deadline(Some(Instant::now()))?
-                .is_stop_requested());
-        }
-        poll.add(fd, Interest::WRITABLE);
-        Ok(!poll.wait()?.is_stop_requested())
-    }
-
-    /// Returns whether a helper that waits on something other than `fd` should
-    /// keep waiting.
-    ///
-    /// It returns `false` once the stop is requested, or once `fd` reports a
-    /// hangup or an error, and it does not block. The helper calls it at
-    /// intervals, so it notices both without polling `fd` for data.
-    #[must_use]
-    pub fn keep_waiting(&self, fd: BorrowedFd<'_>) -> bool {
-        let mut poll = Poll::with_stop(self);
-        let watched = (!self.holds(fd)).then(|| poll.add(fd, Interest::HANGUP));
-        poll.wait_deadline(Some(Instant::now())).is_ok_and(|ready| {
-            !ready.is_stop_requested()
-                && watched
-                    .is_none_or(|watched| !ready.is_hung_up(watched) && !ready.is_error(watched))
-        })
-    }
-
     /// Sleeps for `duration` unless the stop is requested first.
     ///
     /// Returns `true` when the whole duration passed and `false` when the stop
@@ -301,24 +262,6 @@ mod tests {
         assert!(source.token().wait(reader.as_fd()).expect("poll"));
     }
 
-    // A peer that wrote and then closed leaves data and a hangup together, and
-    // the wait ends on the hangup.
-    #[test]
-    fn keep_waiting_ends_on_hangup_and_on_stop() {
-        let source = StopSource::new().expect("pair");
-        let token = source.token();
-        let (mut peer, idle) = UnixStream::pair().expect("pair");
-        assert!(token.keep_waiting(idle.as_fd()), "idle socket");
-        peer.write_all(b"x").expect("write");
-        assert!(token.keep_waiting(idle.as_fd()), "data alone is no hangup");
-        drop(peer);
-        assert!(!token.keep_waiting(idle.as_fd()), "the peer closed");
-
-        let (_peer, idle) = UnixStream::pair().expect("pair");
-        source.request_stop();
-        assert!(!token.keep_waiting(idle.as_fd()), "the stop was requested");
-    }
-
     // A plugin may hand a wait the descriptor of its own token, which the wait
     // already holds for the stop, or a duplicate of it.
     #[test]
@@ -326,10 +269,6 @@ mod tests {
         let source = StopSource::new().expect("pair");
         let token = source.token();
         let duplicate = token.as_fd().try_clone_to_owned().expect("dup");
-        for fd in [token.as_fd(), duplicate.as_fd()] {
-            assert!(token.keep_waiting(fd));
-            assert!(token.wait_writable(fd).expect("poll"));
-        }
         let waiters = [None, Some(duplicate.try_clone().expect("dup"))].map(|fd| {
             let token = token.clone();
             std::thread::spawn(move || {
@@ -347,20 +286,8 @@ mod tests {
             assert!(!waiter.join().expect("thread"), "the stop ends the wait");
         }
         for fd in [token.as_fd(), duplicate.as_fd()] {
-            assert!(!token.keep_waiting(fd));
-            assert!(!token.wait_writable(fd).expect("poll"));
             assert!(!token.wait(fd).expect("poll"));
         }
-    }
-
-    #[test]
-    fn wait_writable_reports_room_and_stop() {
-        let source = StopSource::new().expect("pair");
-        let token = source.token();
-        let (_peer, ours) = UnixStream::pair().expect("pair");
-        assert!(token.wait_writable(ours.as_fd()).expect("poll"));
-        source.request_stop();
-        assert!(!token.wait_writable(ours.as_fd()).expect("poll"));
     }
 
     // Dropping the source must stop the tokens, so `boot` unwinding past its
