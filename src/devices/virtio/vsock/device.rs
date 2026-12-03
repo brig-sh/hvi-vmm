@@ -297,6 +297,18 @@ pub struct VirtioVsock {
     queues: [Option<Queue>; 3],
     /// The activation state, with the interrupt once active.
     state: DeviceState,
+    /// The sessions and the packets framed for the guest.
+    muxer: Muxer,
+    /// Whether a malformed receive buffer was reported, so only the first is.
+    malformed_rx_reported: bool,
+}
+
+/// The sessions between host connections and the guest's agent, and the packets
+/// framed for the guest.
+///
+/// It touches no queue. [`VirtioVsock`] moves packets between it and the
+/// guest's queues.
+struct Muxer {
     /// Host-to-guest packets waiting for an RX buffer.
     pending: VecDeque<Vec<u8>>,
     /// The live connections, keyed by host port.
@@ -306,21 +318,16 @@ pub struct VirtioVsock {
     /// The port whose backlog `frame_backlog` serves first, so connections
     /// take turns.
     next_turn: u32,
-    /// Whether a malformed receive buffer was reported, so only the first is.
-    malformed_rx_reported: bool,
 }
 
-impl VirtioVsock {
-    #[must_use]
-    pub fn new() -> Self {
-        VirtioVsock {
-            queues: [None, None, None],
-            state: DeviceState::Inactive,
+impl Muxer {
+    /// Returns a muxer with no connection.
+    fn new() -> Self {
+        Self {
             pending: VecDeque::new(),
             conns: HashMap::new(),
             next_port: 40000,
             next_turn: 0,
-            malformed_rx_reported: false,
         }
     }
 
@@ -334,7 +341,7 @@ impl VirtioVsock {
     ///
     /// Errors if the stream refuses non-blocking mode. The connection is not
     /// registered then.
-    pub fn add_conn(&mut self, stream: UnixStream) -> std::io::Result<u32> {
+    fn add_conn(&mut self, stream: UnixStream) -> std::io::Result<u32> {
         stream.set_nonblocking(true)?;
         let port = self.next_port;
         self.next_port += 1;
@@ -365,16 +372,13 @@ impl VirtioVsock {
         Ok(port)
     }
 
-    /// Drops every connection, which ends their bridge threads.
-    ///
-    /// The bridge calls it once it stops accepting. Each drop shuts the host
-    /// stream down and opens both gates.
-    pub fn drop_conns(&mut self) {
-        self.conns.clear();
+    /// Returns whether connection `host_port` is registered.
+    fn has_connection(&self, host_port: u32) -> bool {
+        self.conns.contains_key(&host_port)
     }
 
-    /// Queues a connection REQUEST to the guest agent and delivers it.
-    pub fn connect(&mut self, mem: &GuestRam, host_port: u32) {
+    /// Queues a connection REQUEST to the guest agent for `host_port`.
+    fn connect(&mut self, host_port: u32) {
         match self.conns.get_mut(&host_port) {
             Some(conn) => conn.state = ConnState::Offered,
             None => return, // nothing to offer
@@ -390,91 +394,66 @@ impl VirtioVsock {
             ..Hdr::default()
         };
         self.pending.push_back(hdr.to_bytes().to_vec());
-        self.fill_rx(mem);
     }
 
-    /// Queues host bytes for the guest, and returns the gate to wait on when
-    /// the connection's backlog is full.
+    /// Adds host bytes to the backlog of `host_port`, and returns whether it
+    /// took them.
     ///
-    /// The bytes go out as the guest's credit and receive buffers allow, and
-    /// not before the guest accepts the connection. The caller should not
-    /// read more from the host socket until the returned gate opens.
-    ///
-    /// A guest that receives nothing more gets none of them. While it still
-    /// sends, the gate stays closed, so the host's writes back up and are not
-    /// read only to be dropped. Once it sends nothing more either, the bytes
-    /// are dropped and no gate comes back, so the host can write to its end and
-    /// then read the guest bytes waiting for it. The connection ends once the
-    /// host has taken them.
-    pub fn host_data(
-        &mut self,
-        mem: &GuestRam,
-        host_port: u32,
-        data: &[u8],
-    ) -> Option<Arc<HostGate>> {
-        let conn = self.conns.get_mut(&host_port)?;
-        if conn.guest_rcv_shut {
-            if conn.guest_send_shut {
-                return None;
+    /// It takes none for a connection that is gone or whose guest receives
+    /// nothing more.
+    fn host_data(&mut self, host_port: u32, data: &[u8]) -> bool {
+        match self.conns.get_mut(&host_port) {
+            Some(conn) if !conn.guest_rcv_shut => {
+                conn.backlog.extend(data);
+                true
             }
-            conn.reader_gate.close();
-            return Some(Arc::clone(&conn.reader_gate));
+            _ => false,
         }
-        conn.backlog.extend(data);
-        self.fill_rx(mem);
+    }
+
+    /// Returns the gate the reader of `host_port` waits on, closed, when it
+    /// should read no more from the host socket for now.
+    ///
+    /// That is while the backlog is full, and while a guest that receives
+    /// nothing more still sends.
+    fn reader_gate(&mut self, host_port: u32) -> Option<Arc<HostGate>> {
         let conn = self.conns.get(&host_port)?;
-        if conn.backlog.len() < HOST_BACKLOG_MAX {
+        let read_on = if conn.guest_rcv_shut {
+            conn.guest_send_shut
+        } else {
+            conn.backlog.len() < HOST_BACKLOG_MAX
+        };
+        if read_on {
             return None;
         }
         conn.reader_gate.close();
         Some(Arc::clone(&conn.reader_gate))
     }
 
-    /// Signals the guest that the host sends nothing more, once the guest has
-    /// the connection's backlog.
-    ///
-    /// The bridge reader calls it at EOF. When the host closed both halves of
-    /// its end, the guest gets an `OP_SHUTDOWN` for both directions. When the
-    /// host shut down only its write half, the `OP_SHUTDOWN` says that the host
-    /// sends nothing more, and guest bytes keep going to the host.
-    ///
-    /// A connection the guest has not accepted yet keeps its backlog too, so
-    /// a client that writes and closes before the accept loses nothing. The
-    /// guest's `OP_RESPONSE` or `OP_RST` settles it, and a device reset drops
-    /// it. An accepted connection with a backlog waits for the guest to read
-    /// it or close. Guest bytes the host socket has not taken still go out
-    /// before the connection is dropped.
-    ///
-    /// Returns whether the host is half open. The bridge reader then waits in
-    /// [`wait_host_close`](super::wait_host_close) and calls
-    /// [`VirtioVsock::host_hung_up`].
-    pub fn host_eof(&mut self, mem: &GuestRam, host_port: u32) -> bool {
+    /// Records that the host of `host_port` sends nothing more, and returns
+    /// whether the connection is there.
+    fn host_eof(&mut self, host_port: u32) -> bool {
         let Some(conn) = self.conns.get_mut(&host_port) else {
             return false;
         };
         conn.host_eof = true;
         conn.host_hung_up = peer_hung_up(&conn.stream);
         self.settle(host_port);
-        self.fill_rx(mem);
-        self.conns.get(&host_port).is_some_and(Conn::host_half_open)
+        true
     }
 
-    /// Records that a host that shut down only its write half has closed its
-    /// end.
-    ///
-    /// The guest then learns that the host receives nothing more, as after a
-    /// full close, so a guest that sends nothing does not hold the connection
-    /// open for a client that has gone.
-    pub fn host_hung_up(&mut self, mem: &GuestRam, host_port: u32) {
+    /// Records that the half-open host of `host_port` has closed its end, and
+    /// returns whether there was such a connection.
+    fn host_hung_up(&mut self, host_port: u32) -> bool {
         let Some(conn) = self.conns.get_mut(&host_port) else {
-            return;
+            return false;
         };
         if !conn.host_half_open() {
-            return;
+            return false;
         }
         conn.host_hung_up = true;
         self.settle(host_port);
-        self.fill_rx(mem);
+        true
     }
 
     /// Ends what is finished of connection `host_port`.
@@ -556,22 +535,8 @@ impl VirtioVsock {
         }
     }
 
-    /// Records that the host end of `host_port` has gone, as a failed send or
-    /// a failed wait for the socket shows.
-    ///
-    /// The guest bytes waiting for the host are dropped, and so are the ones
-    /// already on their way. All of them go back to the guest as credit, so
-    /// the guest can still read the backlog the host left. An `OP_SHUTDOWN`
-    /// with only the receive flag makes the guest's later sends fail with
-    /// EPIPE, and its reads go on. The guest gets `OP_RST` after the last host
-    /// byte.
-    pub fn host_gone(&mut self, mem: &GuestRam, host_port: u32) {
-        self.record_host_gone(host_port);
-        self.fill_rx(mem);
-    }
-
     /// Records that the host end of `host_port` has gone, as
-    /// [`host_gone`](Self::host_gone) does, without filling the receive queue.
+    /// [`VirtioVsock::host_gone`] does, without filling the receive queue.
     fn record_host_gone(&mut self, host_port: u32) {
         let Some(conn) = self.conns.get_mut(&host_port) else {
             return;
@@ -598,21 +563,17 @@ impl VirtioVsock {
         self.settle(host_port);
     }
 
-    /// Gives up connection `host_port` after the host refused to start its
-    /// relay threads.
-    ///
-    /// The connection is dropped, and the guest gets `OP_RST` unless a reset
-    /// was already sent or the guest reset the connection itself. No host bytes
-    /// were relayed on it, so the guest has none to read first.
-    pub(super) fn give_up(&mut self, mem: &GuestRam, host_port: u32) {
+    /// Drops connection `host_port`, queues the guest's `OP_RST` unless one
+    /// went either way already, and returns whether the connection was there.
+    fn give_up(&mut self, host_port: u32) -> bool {
         let Some(conn) = self.conns.remove(&host_port) else {
-            return;
+            return false;
         };
         if !conn.guest_reset && !conn.reset_sent {
             let rst = Self::control_pkt(host_port, OP_RST, 0, conn.rx_cnt);
             self.pending.push_back(rst);
         }
-        self.fill_rx(mem);
+        true
     }
 
     /// Returns a header-only packet from host port `host_port` to the agent
@@ -634,38 +595,6 @@ impl VirtioVsock {
             ..Hdr::default()
         };
         hdr.to_bytes().to_vec()
-    }
-
-    /// Returns the writer gate of `host_port`, or `None` when there is no such
-    /// connection.
-    ///
-    /// The gate is open while guest bytes wait for the host socket. A bridge
-    /// writer waits on it, then for the socket to take bytes, then calls
-    /// [`VirtioVsock::flush_to_host`].
-    #[must_use]
-    pub fn writer_gate(&self, host_port: u32) -> Option<Arc<HostGate>> {
-        self.conns
-            .get(&host_port)
-            .map(|c| Arc::clone(&c.writer_gate))
-    }
-
-    /// Returns whether connection `host_port` is still registered, so the
-    /// device still holds its host stream.
-    #[must_use]
-    pub(crate) fn has_connection(&self, host_port: u32) -> bool {
-        self.conns.contains_key(&host_port)
-    }
-
-    /// Sends what the host socket takes of the guest bytes waiting for it, and
-    /// returns whether the connection still needs its bridge writer.
-    ///
-    /// The send never blocks. The bytes the socket took go back to the guest
-    /// as credit. A send that fails for any reason but a full socket means the
-    /// host has gone, see [`VirtioVsock::host_gone`].
-    pub fn flush_to_host(&mut self, mem: &GuestRam, host_port: u32) -> bool {
-        let needs_writer = self.send_to_host(host_port);
-        self.fill_rx(mem);
-        needs_writer
     }
 
     /// Sends what the host socket takes of the guest bytes waiting for it,
@@ -717,7 +646,7 @@ impl VirtioVsock {
     ///
     /// Connections take turns, and a packet never exceeds the guest's credit.
     /// A connection whose host end closed gets its `OP_SHUTDOWN` right after
-    /// its last byte, see [`VirtioVsock::settle`].
+    /// its last byte, see [`Muxer::settle`].
     fn frame_backlog(&mut self) -> bool {
         let turn = self.next_turn;
         let Some(port) = self
@@ -760,39 +689,6 @@ impl VirtioVsock {
         self.pending.push_back(pkt);
         self.settle(port);
         true
-    }
-
-    /// Drains the guest's transmit queue: connection responses, RW data
-    /// (written to the host socket), credit, and shutdowns.
-    fn process_tx(&mut self, mem: &GuestRam) {
-        // The drain takes the transmit queue out of `self.queues`, so handling
-        // a packet can borrow `self` mutably and queue replies for the receive
-        // queue.
-        let Some(mut tx) = self.queues[TX_QUEUE as usize].take() else {
-            return;
-        };
-        let served = tx.serve(mem, |chain| {
-            if let Some(pkt) = Self::read_tx(mem, chain) {
-                self.handle_pkt(&pkt);
-            }
-            0
-        });
-        self.queues[TX_QUEUE as usize] = Some(tx);
-        // The replies, and the backlog an accept or new credit lets out, go to
-        // the receive queue in one fill, so one transmit notification returns
-        // at most a queue's worth of malformed buffers.
-        let filled = self.fill_rx_buffers(mem);
-        if served || filled {
-            self.state.signal_used_buffer();
-        }
-    }
-
-    /// Returns one packet (header and payload) from a TX descriptor chain, or
-    /// `None` when the chain is incomplete or shorter than a header.
-    fn read_tx(mem: &GuestRam, chain: DescriptorChain<'_>) -> Option<Vec<u8>> {
-        chain
-            .read_to_vec(mem, MAX_TX_PACKET)
-            .filter(|buf| buf.len() >= HDR_LEN)
     }
 
     /// Every packet we act on must be a stream packet the guest agent sent to
@@ -957,6 +853,234 @@ impl VirtioVsock {
         self.pending.push_back(pkt);
     }
 
+    /// Trims `pkt` to the `cap` bytes the guest's buffer holds and re-queues
+    /// the rest as the next RW packet.
+    ///
+    /// A stream connection carries bytes, not messages, so cutting one RW
+    /// packet into two is invisible to the guest. What it must never see is a
+    /// header promising more payload than the buffer received. Only RW packets
+    /// carry a payload, so nothing else can outgrow a buffer that holds a
+    /// header at all.
+    fn split_pending(&mut self, pkt: Vec<u8>, cap: usize) -> Vec<u8> {
+        let keep = cap - HDR_LEN;
+        // Every producer of `pending` frames its packet with `Hdr::to_bytes`,
+        // and `fill_rx` reaches this only for a packet longer than a buffer
+        // that already holds a header, so the parse cannot fail. Saying so
+        // here keeps a silent short write from ever standing in for it.
+        let mut h = Hdr::parse(&pkt).expect("a pending packet always carries a header");
+        let mut tail_hdr = h;
+        tail_hdr.len = (pkt.len() - HDR_LEN - keep) as u32;
+        let mut tail = tail_hdr.to_bytes().to_vec();
+        tail.extend_from_slice(&pkt[HDR_LEN + keep..]);
+        self.pending.push_front(tail);
+
+        h.len = keep as u32;
+        let mut head = pkt;
+        head.truncate(HDR_LEN + keep);
+        head[..HDR_LEN].copy_from_slice(&h.to_bytes());
+        head
+    }
+}
+
+impl VirtioVsock {
+    #[must_use]
+    pub fn new() -> Self {
+        VirtioVsock {
+            queues: [None, None, None],
+            state: DeviceState::Inactive,
+            muxer: Muxer::new(),
+            malformed_rx_reported: false,
+        }
+    }
+
+    /// Registers a new host connection, returning its assigned local port.
+    ///
+    /// The stream goes into non-blocking mode, so a send from a vCPU never
+    /// waits on the host reader. `MSG_DONTWAIT` alone does not make a
+    /// Unix-socket send non-blocking on macOS.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the stream refuses non-blocking mode. The connection is not
+    /// registered then.
+    pub fn add_conn(&mut self, stream: UnixStream) -> std::io::Result<u32> {
+        self.muxer.add_conn(stream)
+    }
+
+    /// Drops every connection, which ends their bridge threads.
+    ///
+    /// The bridge calls it once it stops accepting. Each drop shuts the host
+    /// stream down and opens both gates.
+    pub fn drop_conns(&mut self) {
+        self.muxer.conns.clear();
+    }
+
+    /// Queues a connection REQUEST to the guest agent and delivers it.
+    pub fn connect(&mut self, mem: &GuestRam, host_port: u32) {
+        if self.muxer.has_connection(host_port) {
+            self.muxer.connect(host_port);
+            self.fill_rx(mem);
+        }
+    }
+
+    /// Queues host bytes for the guest, and returns the gate to wait on when
+    /// the connection's backlog is full.
+    ///
+    /// The bytes go out as the guest's credit and receive buffers allow, and
+    /// not before the guest accepts the connection. The caller should not
+    /// read more from the host socket until the returned gate opens.
+    ///
+    /// A guest that receives nothing more gets none of them. While it still
+    /// sends, the gate stays closed, so the host's writes back up and are not
+    /// read only to be dropped. Once it sends nothing more either, the bytes
+    /// are dropped and no gate comes back, so the host can write to its end and
+    /// then read the guest bytes waiting for it. The connection ends once the
+    /// host has taken them.
+    pub fn host_data(
+        &mut self,
+        mem: &GuestRam,
+        host_port: u32,
+        data: &[u8],
+    ) -> Option<Arc<HostGate>> {
+        if self.muxer.host_data(host_port, data) {
+            self.fill_rx(mem);
+        }
+        self.muxer.reader_gate(host_port)
+    }
+
+    /// Signals the guest that the host sends nothing more, once the guest has
+    /// the connection's backlog.
+    ///
+    /// The bridge reader calls it at EOF. When the host closed both halves of
+    /// its end, the guest gets an `OP_SHUTDOWN` for both directions. When the
+    /// host shut down only its write half, the `OP_SHUTDOWN` says that the host
+    /// sends nothing more, and guest bytes keep going to the host.
+    ///
+    /// A connection the guest has not accepted yet keeps its backlog too, so
+    /// a client that writes and closes before the accept loses nothing. The
+    /// guest's `OP_RESPONSE` or `OP_RST` settles it, and a device reset drops
+    /// it. An accepted connection with a backlog waits for the guest to read
+    /// it or close. Guest bytes the host socket has not taken still go out
+    /// before the connection is dropped.
+    ///
+    /// Returns whether the host is half open. The bridge reader then waits in
+    /// [`wait_host_close`](super::wait_host_close) and calls
+    /// [`VirtioVsock::host_hung_up`].
+    pub fn host_eof(&mut self, mem: &GuestRam, host_port: u32) -> bool {
+        if !self.muxer.host_eof(host_port) {
+            return false;
+        }
+        self.fill_rx(mem);
+        self.muxer
+            .conns
+            .get(&host_port)
+            .is_some_and(Conn::host_half_open)
+    }
+
+    /// Records that a host that shut down only its write half has closed its
+    /// end.
+    ///
+    /// The guest then learns that the host receives nothing more, as after a
+    /// full close, so a guest that sends nothing does not hold the connection
+    /// open for a client that has gone.
+    pub fn host_hung_up(&mut self, mem: &GuestRam, host_port: u32) {
+        if self.muxer.host_hung_up(host_port) {
+            self.fill_rx(mem);
+        }
+    }
+
+    /// Records that the host end of `host_port` has gone, as a failed send or
+    /// a failed wait for the socket shows.
+    ///
+    /// The guest bytes waiting for the host are dropped, and so are the ones
+    /// already on their way. All of them go back to the guest as credit, so
+    /// the guest can still read the backlog the host left. An `OP_SHUTDOWN`
+    /// with only the receive flag makes the guest's later sends fail with
+    /// EPIPE, and its reads go on. The guest gets `OP_RST` after the last host
+    /// byte.
+    pub fn host_gone(&mut self, mem: &GuestRam, host_port: u32) {
+        self.muxer.record_host_gone(host_port);
+        self.fill_rx(mem);
+    }
+
+    /// Gives up connection `host_port` after the host refused to start its
+    /// relay threads.
+    ///
+    /// The connection is dropped, and the guest gets `OP_RST` unless a reset
+    /// was already sent or the guest reset the connection itself. No host bytes
+    /// were relayed on it, so the guest has none to read first.
+    pub(super) fn give_up(&mut self, mem: &GuestRam, host_port: u32) {
+        if self.muxer.give_up(host_port) {
+            self.fill_rx(mem);
+        }
+    }
+
+    /// Returns the writer gate of `host_port`, or `None` when there is no such
+    /// connection.
+    ///
+    /// The gate is open while guest bytes wait for the host socket. A bridge
+    /// writer waits on it, then for the socket to take bytes, then calls
+    /// [`VirtioVsock::flush_to_host`].
+    #[must_use]
+    pub fn writer_gate(&self, host_port: u32) -> Option<Arc<HostGate>> {
+        self.muxer
+            .conns
+            .get(&host_port)
+            .map(|c| Arc::clone(&c.writer_gate))
+    }
+
+    /// Returns whether connection `host_port` is still registered, so the
+    /// device still holds its host stream.
+    #[must_use]
+    pub(crate) fn has_connection(&self, host_port: u32) -> bool {
+        self.muxer.has_connection(host_port)
+    }
+
+    /// Sends what the host socket takes of the guest bytes waiting for it, and
+    /// returns whether the connection still needs its bridge writer.
+    ///
+    /// The send never blocks. The bytes the socket took go back to the guest
+    /// as credit. A send that fails for any reason but a full socket means the
+    /// host has gone, see [`VirtioVsock::host_gone`].
+    pub fn flush_to_host(&mut self, mem: &GuestRam, host_port: u32) -> bool {
+        let needs_writer = self.muxer.send_to_host(host_port);
+        self.fill_rx(mem);
+        needs_writer
+    }
+
+    /// Drains the guest's transmit queue: connection responses, RW data
+    /// (written to the host socket), credit, and shutdowns.
+    fn process_tx(&mut self, mem: &GuestRam) {
+        // The drain takes the transmit queue out of `self.queues`, so handling
+        // a packet can borrow `self` mutably and queue replies for the receive
+        // queue.
+        let Some(mut tx) = self.queues[TX_QUEUE as usize].take() else {
+            return;
+        };
+        let served = tx.serve(mem, |chain| {
+            if let Some(pkt) = Self::read_tx(mem, chain) {
+                self.muxer.handle_pkt(&pkt);
+            }
+            0
+        });
+        self.queues[TX_QUEUE as usize] = Some(tx);
+        // The replies, and the backlog an accept or new credit lets out, go to
+        // the receive queue in one fill, so one transmit notification returns
+        // at most a queue's worth of malformed buffers.
+        let filled = self.fill_rx_buffers(mem);
+        if served || filled {
+            self.state.signal_used_buffer();
+        }
+    }
+
+    /// Returns one packet (header and payload) from a TX descriptor chain, or
+    /// `None` when the chain is incomplete or shorter than a header.
+    fn read_tx(mem: &GuestRam, chain: DescriptorChain<'_>) -> Option<Vec<u8>> {
+        chain
+            .read_to_vec(mem, MAX_TX_PACKET)
+            .filter(|buf| buf.len() >= HDR_LEN)
+    }
+
     /// Returns the writable segments of RX `chain`, in order, or `None` when
     /// the chain is incomplete, a segment lies outside guest RAM, or the chain
     /// has less room than a packet header.
@@ -988,34 +1112,6 @@ impl VirtioVsock {
         }
         let room: usize = segs.iter().map(|&(_, len)| len as usize).sum();
         (room >= HDR_LEN).then_some(segs)
-    }
-
-    /// Trims `pkt` to the `cap` bytes the guest's buffer holds and re-queues
-    /// the rest as the next RW packet.
-    ///
-    /// A stream connection carries bytes, not messages, so cutting one RW
-    /// packet into two is invisible to the guest. What it must never see is a
-    /// header promising more payload than the buffer received. Only RW packets
-    /// carry a payload, so nothing else can outgrow a buffer that holds a
-    /// header at all.
-    fn split_pending(&mut self, pkt: Vec<u8>, cap: usize) -> Vec<u8> {
-        let keep = cap - HDR_LEN;
-        // Every producer of `pending` frames its packet with `Hdr::to_bytes`,
-        // and `fill_rx` reaches this only for a packet longer than a buffer
-        // that already holds a header, so the parse cannot fail. Saying so
-        // here keeps a silent short write from ever standing in for it.
-        let mut h = Hdr::parse(&pkt).expect("a pending packet always carries a header");
-        let mut tail_hdr = h;
-        tail_hdr.len = (pkt.len() - HDR_LEN - keep) as u32;
-        let mut tail = tail_hdr.to_bytes().to_vec();
-        tail.extend_from_slice(&pkt[HDR_LEN + keep..]);
-        self.pending.push_front(tail);
-
-        h.len = keep as u32;
-        let mut head = pkt;
-        head.truncate(HDR_LEN + keep);
-        head[..HDR_LEN].copy_from_slice(&h.to_bytes());
-        head
     }
 
     /// Delivers pending host -> guest packets into the guest's RX buffers.
@@ -1058,7 +1154,7 @@ impl VirtioVsock {
         let mut filled = false;
         let mut malformed = 0u16;
         loop {
-            if self.pending.is_empty() && !self.frame_backlog() {
+            if self.muxer.pending.is_empty() && !self.muxer.frame_backlog() {
                 return filled;
             }
             // No guest RX buffer: keep the packet pending.
@@ -1088,7 +1184,7 @@ impl VirtioVsock {
                 continue;
             };
             let cap: usize = segs.iter().map(|&(_, l)| l as usize).sum();
-            let waiting = self.pending.front().map_or(0, Vec::len);
+            let waiting = self.muxer.pending.front().map_or(0, Vec::len);
             // A buffer that holds exactly a header cannot carry a payload:
             // splitting there would hand the guest a zero-payload RW packet and
             // push the whole of the original back, consuming every buffer it
@@ -1099,9 +1195,9 @@ impl VirtioVsock {
                 rx.undo_pop();
                 return filled;
             }
-            let pkt = self.pending.pop_front().unwrap();
+            let pkt = self.muxer.pending.pop_front().unwrap();
             let pkt = if pkt.len() > cap {
-                self.split_pending(pkt, cap)
+                self.muxer.split_pending(pkt, cap)
             } else {
                 pkt
             };
@@ -1177,8 +1273,8 @@ impl virtio::Device for VirtioVsock {
     fn reset(&mut self) {
         self.queues = [None, None, None];
         self.state = DeviceState::Inactive;
-        self.pending.clear();
-        self.conns.clear();
+        self.muxer.pending.clear();
+        self.muxer.conns.clear();
     }
 }
 
@@ -1232,7 +1328,7 @@ mod session_tests {
     /// Hands `pkt` to `dev` as the only packet of a transmit drain: handles it,
     /// then fills the receive queue as the end of the drain does.
     fn transmit(dev: &mut VirtioVsock, mem: &GuestRam, pkt: &[u8]) {
-        dev.handle_pkt(pkt);
+        dev.muxer.handle_pkt(pkt);
         dev.fill_rx_buffers(mem);
     }
 
@@ -1621,15 +1717,15 @@ mod session_tests {
 
         // The two offers are pending packets in their own right. Drop them, so
         // whatever is pending after this point came from a credit request.
-        dev.pending.clear();
+        dev.muxer.pending.clear();
 
         let absent_port = live_port + 1000;
-        assert!(!dev.conns.contains_key(&absent_port));
+        assert!(!dev.muxer.conns.contains_key(&absent_port));
         for port in [new_port, offered_port, absent_port] {
             transmit(&mut dev, &mem, &pkt(OP_CREDIT_REQUEST, port, &[]));
         }
         assert!(
-            dev.pending.is_empty(),
+            dev.muxer.pending.is_empty(),
             "a credit request was answered for a session the guest never accepted"
         );
 
@@ -1637,6 +1733,7 @@ mod session_tests {
         // refusal.
         transmit(&mut dev, &mem, &pkt(OP_CREDIT_REQUEST, live_port, &[]));
         let reply = dev
+            .muxer
             .pending
             .pop_front()
             .expect("the connected session got no credit update");
@@ -1645,7 +1742,7 @@ mod session_tests {
         assert_eq!(hdr.src_port, live_port);
         assert_eq!(hdr.dst_port, AGENT_PORT);
         assert_eq!(hdr.buf_alloc, OUR_BUF_ALLOC);
-        assert!(dev.pending.is_empty(), "exactly one reply");
+        assert!(dev.muxer.pending.is_empty(), "exactly one reply");
     }
 
     /// A session the guest was never offered cannot be torn down by it.
@@ -1657,11 +1754,14 @@ mod session_tests {
         let port = dev.add_conn(dev_side).unwrap();
 
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(dev.conns.contains_key(&port), "the session survived");
+        assert!(dev.muxer.conns.contains_key(&port), "the session survived");
 
         dev.connect(&mem, port);
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(!dev.conns.contains_key(&port), "its own session closes");
+        assert!(
+            !dev.muxer.conns.contains_key(&port),
+            "its own session closes"
+        );
     }
 
     // The clone stands in for the reader thread's copy of the socket, which
@@ -1682,7 +1782,7 @@ mod session_tests {
         transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
 
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         for socket in [&mut reader, &mut peer] {
             assert_eq!(socket.read(&mut [0u8; 1]).unwrap(), 0, "the socket saw EOF");
         }
@@ -1697,13 +1797,13 @@ mod session_tests {
         let port = dev.add_conn(dev_side).unwrap();
 
         dev.connect(&mem, port);
-        assert_eq!(dev.conns[&port].state, ConnState::Offered);
+        assert_eq!(dev.muxer.conns[&port].state, ConnState::Offered);
         transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
-        assert_eq!(dev.conns[&port].state, ConnState::Connected);
+        assert_eq!(dev.muxer.conns[&port].state, ConnState::Connected);
 
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"hello"));
         assert_eq!(recv(&mut peer, 5).as_deref(), Some(&b"hello"[..]));
-        assert_eq!(dev.conns[&port].rx_cnt, 5, "credit accounted");
+        assert_eq!(dev.muxer.conns[&port].rx_cnt, 5, "credit accounted");
     }
 
     /// Programs the RX queue with `n` buffers of `size` bytes each, the way a
@@ -1912,7 +2012,7 @@ mod session_tests {
             "no buffer is completed for a packet none of them can carry"
         );
         assert_eq!(
-            dev.pending.len(),
+            dev.muxer.pending.len(),
             1,
             "the packet waits for a buffer with room for a payload"
         );
@@ -2052,7 +2152,7 @@ mod session_tests {
         // fills the receive queue once at the end.
         for _ in 0..4 {
             repost();
-            dev.handle_pkt(&pkt(OP_RW, port, b"x"));
+            dev.muxer.handle_pkt(&pkt(OP_RW, port, b"x"));
         }
         repost();
         dev.fill_rx_buffers(&mem);
@@ -2166,7 +2266,7 @@ mod session_tests {
         let gate = fill_until_gated(&mut dev, &mem, port);
 
         transmit(&mut dev, &mem, &pkt(OP_RST, port, &[]));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert!(gate.wait(|| false), "the reader would wait forever");
     }
 
@@ -2180,7 +2280,7 @@ mod session_tests {
         assert!(dev.host_data(&mem, port, &[b'q'; 6000]).is_none());
         drop(peer);
         assert!(!dev.host_eof(&mem, port), "a full close read as half");
-        assert!(dev.conns.contains_key(&port));
+        assert!(dev.muxer.conns.contains_key(&port));
         assert_eq!(delivered_since_request(&mem), [(OP_RW, 4096)]);
 
         transmit(
@@ -2193,7 +2293,7 @@ mod session_tests {
             [(OP_RW, 4096), (OP_RW, 6000 - 4096), (OP_SHUTDOWN, 0)]
         );
         assert_eq!(last_delivered(&mem).flags, SHUTDOWN_BOTH);
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
     }
 
     #[test]
@@ -2201,7 +2301,7 @@ mod session_tests {
         let mut dev = VirtioVsock::new();
         let (dev_side, _peer) = UnixStream::pair().unwrap();
         let port = dev.add_conn(dev_side).unwrap();
-        let conn = dev.conns.get_mut(&port).unwrap();
+        let conn = dev.muxer.conns.get_mut(&port).unwrap();
         conn.peer_buf_alloc = 4096;
         conn.tx_cnt = 10;
         conn.peer_fwd_cnt = u32::MAX - 5; // 16 bytes in flight across the wrap
@@ -2226,7 +2326,7 @@ mod session_tests {
         let port = dev.add_conn(dev_side).unwrap();
         dev.connect(&mem, port);
         transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
-        dev.pending.clear();
+        dev.muxer.pending.clear();
 
         // A blocking socket would hang the fill below, and a vCPU in a send.
         // SAFETY: F_GETFL reads the flags of a descriptor `filler` owns.
@@ -2257,15 +2357,18 @@ mod session_tests {
         assert!(!gate.wait(|| false), "the writer gate starts closed");
 
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"held"));
-        assert_eq!(dev.conns[&port].rx_cnt, 0, "credit for bytes not sent");
-        assert!(dev.pending.is_empty(), "a credit update went out");
+        assert_eq!(
+            dev.muxer.conns[&port].rx_cnt, 0,
+            "credit for bytes not sent"
+        );
+        assert!(dev.muxer.pending.is_empty(), "a credit update went out");
         assert!(gate.wait(|| false), "the writer was not woken");
 
         // The host reads what filled its socket, and the writer flushes.
         assert!(recv(&mut peer, filled).is_some());
         assert!(dev.flush_to_host(&mem, port));
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"held"[..]));
-        let update = Hdr::parse(&dev.pending.pop_front().unwrap()).unwrap();
+        let update = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
         assert_eq!((update.op, update.fwd_cnt), (OP_CREDIT_UPDATE, 4));
         assert!(!gate.wait(|| false), "the writer gate stayed open");
     }
@@ -2277,14 +2380,14 @@ mod session_tests {
         let full = vec![0u8; OUR_BUF_ALLOC as usize];
         transmit(&mut dev, &mem, &pkt(OP_RW, port, &full));
         assert!(
-            dev.conns.contains_key(&port),
+            dev.muxer.conns.contains_key(&port),
             "the credit itself was refused"
         );
-        assert!(dev.pending.is_empty());
+        assert!(dev.muxer.pending.is_empty());
 
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"x"));
-        assert!(!dev.conns.contains_key(&port));
-        let rst = Hdr::parse(&dev.pending.pop_front().unwrap()).unwrap();
+        assert!(!dev.muxer.conns.contains_key(&port));
+        let rst = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
         assert_eq!((rst.op, rst.src_port), (OP_RST, port));
     }
 
@@ -2324,7 +2427,7 @@ mod session_tests {
         // A second failed send changes nothing.
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"more"));
         dev.host_eof(&mem, port);
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(
             delivered_since_request(&mem),
             [(OP_SHUTDOWN, 0), (OP_CREDIT_UPDATE, 0), (OP_RST, 0)]
@@ -2344,7 +2447,10 @@ mod session_tests {
         // The guest still advertises its 4 KiB, so the write grants nothing.
         transmit(&mut dev, &mem, &guest_pkt(OP_RW, port, (4096, 0), b"echo"));
         dev.host_eof(&mem, port);
-        assert!(dev.conns.contains_key(&port), "the backlog was dropped");
+        assert!(
+            dev.muxer.conns.contains_key(&port),
+            "the backlog was dropped"
+        );
 
         // The guest consumed the first 4 KiB.
         transmit(
@@ -2360,7 +2466,7 @@ mod session_tests {
             .sum();
         assert_eq!(host_bytes, 6000);
         assert_eq!(got.last(), Some(&(OP_RST, 0)));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
     }
 
     // A guest that wrote and closed used to lose what the host socket had not
@@ -2372,13 +2478,13 @@ mod session_tests {
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"tail"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
         assert!(
-            dev.conns.contains_key(&port),
+            dev.muxer.conns.contains_key(&port),
             "the guest's tail was dropped"
         );
 
         assert!(recv(&mut peer, filled).is_some());
         assert!(!dev.flush_to_host(&mem, port), "the writer is still needed");
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"tail"[..]));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
     }
@@ -2393,20 +2499,20 @@ mod session_tests {
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"reply"));
         drop(peer);
         assert!(!dev.host_eof(&mem, port), "a full close read as half");
-        let shutdown = Hdr::parse(&dev.pending.pop_front().unwrap()).unwrap();
+        let shutdown = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
         assert_eq!((shutdown.op, shutdown.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
         // A Linux guest with nothing left to read answers a full shutdown
         // with OP_RST at once.
         transmit(&mut dev, &mem, &pkt(OP_RST, port, &[]));
         assert!(
-            dev.conns.contains_key(&port),
+            dev.muxer.conns.contains_key(&port),
             "the connection went before the writer"
         );
 
         assert!(!dev.flush_to_host(&mem, port));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert!(
-            dev.pending.is_empty(),
+            dev.muxer.pending.is_empty(),
             "a packet went to a guest that reset"
         );
     }
@@ -2420,7 +2526,7 @@ mod session_tests {
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"tail"));
         transmit(&mut dev, &mem, &pkt(OP_RST, port, &[]));
         assert!(
-            dev.conns.contains_key(&port),
+            dev.muxer.conns.contains_key(&port),
             "the guest's tail was dropped"
         );
 
@@ -2428,7 +2534,7 @@ mod session_tests {
         assert!(!dev.flush_to_host(&mem, port));
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"tail"[..]));
         assert!(
-            dev.pending.is_empty(),
+            dev.muxer.pending.is_empty(),
             "a credit update or a reset went back to a guest that reset"
         );
     }
@@ -2445,7 +2551,7 @@ mod session_tests {
             &mem,
             &shutdown_from_guest(port, SHUTDOWN_RCV | SHUTDOWN_SEND),
         );
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(recv(&mut peer, 3).as_deref(), Some(&b"bye"[..]));
         assert_eq!(delivered_since_request(&mem).last(), Some(&(OP_RST, 0)));
     }
@@ -2474,10 +2580,10 @@ mod session_tests {
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"reply"));
         peer.shutdown(Shutdown::Write).unwrap();
         dev.host_eof(&mem, port);
-        let shutdown = Hdr::parse(&dev.pending.pop_front().unwrap()).unwrap();
+        let shutdown = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
         assert_eq!((shutdown.op, shutdown.flags), (OP_SHUTDOWN, SHUTDOWN_SEND));
         assert!(
-            dev.conns.contains_key(&port),
+            dev.muxer.conns.contains_key(&port),
             "the guest's reply was dropped"
         );
 
@@ -2485,7 +2591,7 @@ mod session_tests {
         assert!(dev.flush_to_host(&mem, port), "the host still reads");
         assert_eq!(recv(&mut peer, 5).as_deref(), Some(&b"reply"[..]));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
     }
 
@@ -2510,7 +2616,7 @@ mod session_tests {
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"req"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(dev.conns.contains_key(&port), "both directions ended");
+        assert!(dev.muxer.conns.contains_key(&port), "both directions ended");
         assert_eq!(recv(&mut peer, 3).as_deref(), Some(&b"req"[..]));
         assert_eq!(
             peer.read(&mut [0u8; 1]).unwrap(),
@@ -2532,7 +2638,7 @@ mod session_tests {
         dev.host_eof(&mem, port);
         assert_eq!(last_delivered(&mem).op, OP_SHUTDOWN);
         assert_eq!(last_delivered(&mem).flags, SHUTDOWN_BOTH);
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(resets_delivered(&mem), 0);
     }
 
@@ -2552,7 +2658,7 @@ mod session_tests {
             0,
             "the host did not see EOF"
         );
-        assert!(dev.conns.contains_key(&port));
+        assert!(dev.muxer.conns.contains_key(&port));
     }
 
     // A host `shutdown(SHUT_WR)` used to reach the guest as a shutdown of both
@@ -2574,13 +2680,16 @@ mod session_tests {
         // below in a real guest.
         let shutdown = last_delivered(&mem);
         assert_eq!((shutdown.flags, shutdown.fwd_cnt), (SHUTDOWN_SEND, 2));
-        assert!(dev.conns.contains_key(&port), "the host end was dropped");
+        assert!(
+            dev.muxer.conns.contains_key(&port),
+            "the host end was dropped"
+        );
 
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"REPLY 4\n"));
         assert_eq!(recv(&mut peer, 8).as_deref(), Some(&b"REPLY 4\n"[..]));
 
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
         assert_eq!(last_delivered(&mem).op, OP_RST, "the guest close waits 8 s");
         assert_eq!(resets_delivered(&mem), 1);
@@ -2599,7 +2708,7 @@ mod session_tests {
 
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"last"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"last"[..]));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
         let last = last_delivered(&mem);
@@ -2621,7 +2730,7 @@ mod session_tests {
         drop(peer);
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"late"));
         assert_eq!(last_delivered(&mem).op, OP_RST);
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(resets_delivered(&mem), 1);
     }
 
@@ -2669,13 +2778,13 @@ mod session_tests {
         let (mut dev, port, mut peer) = accepted(&mem, 0);
         assert!(dev.host_data(&mem, port, b"unread").is_none());
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_RCV));
-        assert!(dev.conns[&port].backlog.is_empty());
+        assert!(dev.muxer.conns[&port].backlog.is_empty());
         let gate = dev.host_data(&mem, port, b"more");
         assert!(
             gate.is_some_and(|gate| !gate.wait(|| false)),
             "the reader goes on reading host bytes nobody takes"
         );
-        assert!(dev.conns[&port].backlog.is_empty());
+        assert!(dev.muxer.conns[&port].backlog.is_empty());
 
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"still"));
         assert_eq!(recv(&mut peer, 5).as_deref(), Some(&b"still"[..]));
@@ -2686,9 +2795,9 @@ mod session_tests {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(dev.conns.contains_key(&port));
+        assert!(dev.muxer.conns.contains_key(&port));
         transmit(&mut dev, &mem, &pkt(OP_RST, port, &[]));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
         assert_eq!(resets_delivered(&mem), 0);
     }
@@ -2701,12 +2810,12 @@ mod session_tests {
         let (mut dev, port, _peer) = accepted(&mem, 0);
         let gate = fill_until_gated(&mut dev, &mem, port);
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_RCV));
-        assert!(dev.conns[&port].backlog.is_empty());
+        assert!(dev.muxer.conns[&port].backlog.is_empty());
         assert!(!gate.wait(|| false), "the reader goes on reading");
 
         // Dropping the connection still lets the reader go.
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert!(gate.wait(|| false), "the reader waits forever");
     }
 
@@ -2719,17 +2828,17 @@ mod session_tests {
         let (mut dev, port, mut peer, filled) = host_socket_full();
         transmit(&mut dev, &mem, &pkt(OP_RW, port, b"tail"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(dev.conns.contains_key(&port), "the tail was dropped");
+        assert!(dev.muxer.conns.contains_key(&port), "the tail was dropped");
         assert!(
             dev.host_data(&mem, port, b"more").is_none(),
             "the reader stops reading host bytes"
         );
-        assert!(dev.conns[&port].backlog.is_empty());
+        assert!(dev.muxer.conns[&port].backlog.is_empty());
 
         assert!(recv(&mut peer, filled).is_some());
         assert!(!dev.flush_to_host(&mem, port), "the connection did not end");
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"tail"[..]));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
     }
 
     // A reader that waits after a guest `SHUT_RD` goes back to reading once the
@@ -2744,7 +2853,7 @@ mod session_tests {
         assert!(!gate.wait(|| false), "the reader goes on reading");
 
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(dev.conns.contains_key(&port), "the tail was dropped");
+        assert!(dev.muxer.conns.contains_key(&port), "the tail was dropped");
         assert!(gate.wait(|| false), "the reader still waits");
     }
 
@@ -2755,7 +2864,7 @@ mod session_tests {
     fn dropping_a_half_closed_connection_ends_the_host_side() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
-        let mut reader = dev.conns[&port].stream.try_clone().unwrap();
+        let mut reader = dev.muxer.conns[&port].stream.try_clone().unwrap();
         // macOS refuses the timeout on a stream that has been shut down.
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         peer.shutdown(Shutdown::Write).unwrap();
@@ -2789,7 +2898,7 @@ mod session_tests {
         dev.host_hung_up(&mem, port);
         let last = last_delivered(&mem);
         assert_eq!((last.op, last.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(delivered_hdrs(&mem).len(), 1);
     }
 
@@ -2807,7 +2916,7 @@ mod session_tests {
         assert_eq!(last_delivered(&mem).flags, SHUTDOWN_SEND);
 
         let source = crate::teardown::StopSource::new().unwrap();
-        let stream = dev.conns[&port].stream.try_clone().unwrap();
+        let stream = dev.muxer.conns[&port].stream.try_clone().unwrap();
         let token = source.token();
         let watcher = std::thread::spawn(move || wait_host_close(&stream, &token));
         std::thread::sleep(HALF_CLOSE_POLL * 2);
@@ -2826,7 +2935,7 @@ mod session_tests {
             (last.op, last.flags, last.fwd_cnt),
             (OP_SHUTDOWN, SHUTDOWN_BOTH, 2)
         );
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
         assert_eq!(resets_delivered(&mem), 0);
     }
 
@@ -2858,7 +2967,7 @@ mod session_tests {
         );
         let last = last_delivered(&mem);
         assert_eq!((last.op, last.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
-        assert!(!dev.conns.contains_key(&port));
+        assert!(!dev.muxer.conns.contains_key(&port));
     }
 
     #[test]
@@ -2938,7 +3047,7 @@ mod session_tests {
         let (dev_side, peer) = UnixStream::pair().unwrap();
         let port = dev.add_conn(dev_side).unwrap();
         dev.connect(mem, port);
-        dev.handle_pkt(&pkt(OP_RESPONSE, port, &[]));
+        dev.muxer.handle_pkt(&pkt(OP_RESPONSE, port, &[]));
         (dev, port, peer)
     }
 
@@ -2956,7 +3065,7 @@ mod session_tests {
         let (hdr, body) = delivered(&mem, used, 2, data, RXBUF);
         assert_eq!((hdr.op, hdr.len), (OP_RW, 6));
         assert_eq!(body, b"intact");
-        assert!(dev.pending.is_empty());
+        assert!(dev.muxer.pending.is_empty());
     }
 
     #[test]
@@ -2971,7 +3080,7 @@ mod session_tests {
         assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
         assert_eq!(used_entry(&mem, used, 1), (1, 0));
         assert_eq!(used_entry(&mem, used, 2), (2, 0));
-        assert_eq!(dev.pending.len(), 1, "the packet is still queued");
+        assert_eq!(dev.muxer.pending.len(), 1, "the packet is still queued");
 
         // The guest reposts buffer 1 inside guest RAM.
         post_rx_buffer(&mem, desc, avail, 1, data + 0x4000);
@@ -2983,7 +3092,7 @@ mod session_tests {
         mem.read(data + 0x4000, &mut buf).unwrap();
         assert_eq!(Hdr::parse(&buf).unwrap().op, OP_RW);
         assert_eq!(&buf[HDR_LEN..], b"intact");
-        assert!(dev.pending.is_empty());
+        assert!(dev.muxer.pending.is_empty());
     }
 
     // A packet longer than the bad buffer is not cut to its size: the buffer
@@ -2999,7 +3108,7 @@ mod session_tests {
         let (dev_side, _peer) = UnixStream::pair().unwrap();
         let port = dev.add_conn(dev_side).unwrap();
         dev.connect(&mem, port);
-        dev.handle_pkt(&pkt(OP_RESPONSE, port, &[]));
+        dev.muxer.handle_pkt(&pkt(OP_RESPONSE, port, &[]));
         // Buffer 1 has room for 16 bytes but lies outside guest RAM, and
         // buffer 2 holds a whole packet.
         mem.write_u64(desc + 16, BASE + 0x10_0000).unwrap();
@@ -3016,7 +3125,7 @@ mod session_tests {
         let hdr = Hdr::parse(&buf).unwrap();
         assert_eq!((hdr.op, hdr.len), (OP_RW, 40), "whole, not head and tail");
         assert_eq!(&buf[HDR_LEN..], &sent[..]);
-        assert!(dev.pending.is_empty());
+        assert!(dev.muxer.pending.is_empty());
     }
 
     // A header-only buffer outside guest RAM goes back empty like any other
@@ -3031,7 +3140,7 @@ mod session_tests {
         let (dev_side, _peer) = UnixStream::pair().unwrap();
         let port = dev.add_conn(dev_side).unwrap();
         dev.connect(&mem, port);
-        dev.handle_pkt(&pkt(OP_RESPONSE, port, &[]));
+        dev.muxer.handle_pkt(&pkt(OP_RESPONSE, port, &[]));
         // Buffer 4 is the fifth in line: 44 bytes, outside guest RAM.
         mem.write_u64(desc + 4 * 16, BASE + 0x10_0000).unwrap();
         mem.write_u32(desc + 4 * 16 + 8, HDR_LEN as u32).unwrap();
@@ -3046,7 +3155,7 @@ mod session_tests {
         );
         assert_eq!(used_entry(&mem, used, 4), (4, 0), "returned empty");
         assert_eq!(used_entry(&mem, used, 5), (5, (HDR_LEN + 1) as u32));
-        assert!(dev.pending.is_empty());
+        assert!(dev.muxer.pending.is_empty());
     }
 
     // The check covers the whole buffer, not just the part a packet reaches.
@@ -3074,6 +3183,6 @@ mod session_tests {
         let (hdr, body) = delivered(&mem, used, 2, data, RXBUF);
         assert_eq!((hdr.op, hdr.len), (OP_RW, 2));
         assert_eq!(body, b"ab");
-        assert!(dev.pending.is_empty());
+        assert!(dev.muxer.pending.is_empty());
     }
 }
