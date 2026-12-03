@@ -18,3 +18,5 @@ controllen = "controllen"
 fter = "fter"
 # O_WRONLY, the Linux open(2) access mode the virtio-fs backend translates.
 wronly = "wronly"
+# flate2, the gzip crate e2e uses, which the Renovate commit bodies name.
+flate = "flate"
