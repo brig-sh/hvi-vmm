@@ -140,10 +140,12 @@ compile_error!("hvi builds for aarch64 macOS, aarch64 Linux and x86-64 Linux onl
 /// thread it started from `on_attach`.
 ///
 /// A sandboxed run leaves its confinement in place. On Linux the seccomp filter
-/// stays on the calling thread, refuses opening a file, and passes to every
-/// thread that thread starts later, so a later sandboxed `boot` starts from a
-/// thread outside the filter. On macOS the Seatbelt profile stays on the whole
-/// process and refuses what a later run sets up.
+/// stays on the calling thread. It refuses opening a file, so a later sandboxed
+/// `boot` starts from a thread outside the filter. It also refuses starting a
+/// thread, and the process ends by `SIGSYS` if the calling thread starts one
+/// after the run. Under `HVI_SECCOMP=log` the thread starts and inherits the
+/// filter. On macOS the Seatbelt profile stays on the whole process and refuses
+/// what a later run sets up.
 ///
 /// # Errors
 ///

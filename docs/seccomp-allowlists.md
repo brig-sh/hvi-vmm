@@ -69,18 +69,20 @@ A filter per kind of thread:
   connection and no thread.
 - `vsock` covers the vsock device's worker thread, which parses the guest's
   packets, accepts the connections on the agent socket and relays each. Beside
-  what `vmm` allows it has only the calls of its poll, `epoll_ctl` and the
-  wait. It allows no thread, no new socket, no eventfd and no descriptor
-  passing.
+  what `vmm` allows it has only the calls of its poll, `epoll_ctl` and the wait.
+  It allows no thread, no new socket, no eventfd and no descriptor passing.
 - `vmm` covers the thread that calls `boot`, the other host-side I/O threads,
   the threads a plugin starts with `VmHandle::spawn`, the stop-signal thread and
-  the ledger's writer. No other thread makes `preadv` or `pwritev`, so `vmm`
-  does not allow them. It keeps `fdatasync` and `fsync`, which only a worker
-  calls, so that `block` stays within it apart from those two.
+  the ledger's writer. Every thread of a run is started before the filters go
+  in, so `vmm`, like every list, allows neither `clone` nor `clone3`. Only a
+  disk's worker makes `preadv` and `pwritev`, so `vmm` does not allow them. It
+  keeps `fdatasync` and `fsync`, which only a worker calls, so that `block`
+  stays within it apart from those two.
 
-Each list serves both x86-64 irqchip modes. The `KVM_IRQ_LINE` rules of
-`block`, `net` and `vsock` serve the in-kernel irqchip only: with the split irqchip, a worker
-raises its device's interrupt with a `write` to an irqfd, as it does on arm64.
+Each list serves both x86-64 irqchip modes. The `KVM_IRQ_LINE` rules of `block`,
+`net` and `vsock` serve the in-kernel irqchip only: with the split irqchip, a
+worker raises its device's interrupt with a `write` to an irqfd, as it does on
+arm64.
 
 ## Why these are not Firecracker's lists
 
@@ -90,13 +92,13 @@ deviation rather than an oversight.
 
 Firecracker ships `x86_64-unknown-linux-musl.json` and
 `aarch64-unknown-linux-musl.json`, musl only, and drives its devices with epoll
-and io_uring. hvi's lists were measured on a glibc build, and hvi uses blocking
-reads on dedicated threads. So their lists carry `io_uring_*` and `epoll_*`, and
-on x86-64 `open` and `stat`, which we never call, and omit `statx`, `rseq`,
-`set_robust_list`, `sched_getaffinity` and `clone3`, without which a glibc Rust
-binary does not reach `main`. Copying them would have been simultaneously too
-loose and fatally too tight, so no code or list of theirs is included here and
-no attribution is owed.
+and io_uring. hvi's lists were measured on a glibc build. Their lists carry
+`epoll_*` for every thread, while only hvi's vsock worker waits with epoll. They
+also carry `io_uring_*`, and on x86-64 `open` and `stat`, which hvi never calls.
+They omit `statx` and `sched_getaffinity`, without which a glibc Rust binary
+does not reach `main`. Copying them would have been simultaneously too loose and
+fatally too tight, so no code or list of theirs is included here and no
+attribution is owed.
 
 What does transfer is their production experience about the rare paths a single
 trace never shows. Entries our own trace did not produce have a comment that
@@ -136,14 +138,15 @@ data, so the bar is a demonstrated need, not a suspicion:
    reason, and a call added there is granted to the vCPU threads too.
 3. `cargo test` -- the unit tests check that every list compiles for the target
    arch, that `vcpu` stays a strict subset of `vmm`, and that `block` does too
-   apart from `preadv` and `pwritev`, which only a disk's worker makes, and that
-   `net` allows nothing `vmm` does not. They also check that no list ever gains
-   `open*`, `socket`, `connect`, `execve`, `seccomp` or `prctl`, each of which
-   would undo the reason the filters go in after setup. They check that `vcpu`
-   gains no positioned read or write, seek or file sync, and which `ioctl`
-   requests `block` and `net` allow. The opens a glibc build adds are compiled
-   in by the code, behind the filter that refuses them. One more runs the `vmm`
-   and `vcpu` `ioctl` rules of the test's own architecture over the refused
-   requests and a few allowed ones.
+   apart from `preadv` and `pwritev`, which only a disk's worker makes, that
+   `net` allows nothing `vmm` does not, and that `vsock` adds only the calls of
+   its poll. They also check that no list ever gains `open*`, `socket`,
+   `connect`, `execve`, `seccomp` or `prctl`, each of which would undo the
+   reason the filters go in after setup, and that no list allows `clone` or
+   `clone3`. They check that `vcpu` gains no positioned read or write, seek or
+   file sync, and which `ioctl` requests `block`, `net` and `vsock` allow. The
+   opens a glibc build adds are compiled in by the code, behind the filter that
+   refuses them. One more runs the `vmm` and `vcpu` `ioctl` rules of the test's
+   own architecture over the refused requests and a few allowed ones.
 4. `hvi seccomp-selftest` -- installs the real filters in child processes and
    checks what survives.

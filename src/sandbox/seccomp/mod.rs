@@ -34,16 +34,16 @@
 //! and that is worth writing down because it is the opposite of what you would
 //! expect. Firecracker ships `x86_64-unknown-linux-musl.json` and
 //! `aarch64-unknown-linux-musl.json`, musl only, and drives its devices with
-//! epoll and io_uring. hvi's lists were measured on a glibc build, and hvi
-//! uses blocking reads on dedicated threads. Their lists therefore carry
-//! `io_uring_*` and `epoll_*`, and on x86-64 `open` and `stat`, which we never
-//! call, and omit `statx`, `rseq`, `set_robust_list`, `sched_getaffinity` and
-//! `clone3`, without which a glibc Rust binary dies before it reaches `main`.
-//! Vendoring them would have been simultaneously too loose and fatally too
-//! tight. So the lists are measured from hvi under `strace -f`, and the entries
-//! that our trace did *not* show are marked in the lists as safety nets taken
-//! from their production experience, which is the part of Firecracker's work
-//! that transfers. The musl build shares the lists. musl can reach a different
+//! epoll and io_uring. hvi's lists were measured on a glibc build. Their lists
+//! carry `epoll_*` for every thread, while only hvi's vsock worker waits with
+//! epoll. They also carry `io_uring_*`, and on x86-64 `open` and `stat`, which
+//! hvi never calls. They omit `statx` and `sched_getaffinity`, without which a
+//! glibc Rust binary dies before it reaches `main`. Vendoring them would have
+//! been simultaneously too loose and fatally too tight. So the lists are
+//! measured from hvi under `strace -f`, and the entries that our trace did
+//! *not* show are marked in the lists as safety nets taken from their
+//! production experience, which is the part of Firecracker's work that
+//! transfers. The musl build shares the lists. musl can reach a different
 //! syscall than glibc for the same library call, so `hvi seccomp-selftest` run
 //! on the musl binary is the check for that.
 //!
@@ -87,10 +87,9 @@
 //! boot: install `vmm` on itself, then join ────────┘
 //! ```
 //!
-//! Nothing is ever spawned *underneath* a filter except the per-connection
-//! vsock readers, which the agent bridge creates and which correctly inherit
-//! `vmm`. Had the boot thread instead installed its filter first and relied on
-//! inheritance, every thread wanting a filter of its own would have needed
+//! Nothing is ever spawned *underneath* a filter, and no list allows `clone` or
+//! `clone3`. Had the boot thread instead installed its filter first and relied
+//! on inheritance, every thread wanting a filter of its own would have needed
 //! `seccomp` allowed, which hands a compromised backend the ability to install
 //! filters. The order above costs nothing and avoids that.
 //!
@@ -361,10 +360,8 @@ pub fn arm() -> io::Result<()> {
 ///
 /// Called at the top of each thread hvi spawns *before* the thread that calls
 /// `boot` filters itself, and before each pass of a thread that can start
-/// before [`arm`]: the stop-signal thread and a ledger's writer. Not called by
-/// the per-connection vsock readers: those are spawned by an already-filtered
-/// thread and correctly inherit its filter. Calling `seccomp` from under a
-/// filter that does not allow it would trap.
+/// before [`arm`]: the stop-signal thread and a ledger's writer. Calling
+/// `seccomp` from under a filter that does not allow it would trap.
 ///
 /// It aborts if it cannot, rather than returning an error. There is no
 /// meaningful recovery inside a worker thread: continuing would run a
@@ -447,7 +444,7 @@ impl Filters {
     ///
     /// It must run once every thread that thread spawns exists. That order lets
     /// every allowlist refuse `seccomp` itself, since nothing is created under
-    /// a filter except the per-connection vsock threads, which inherit it.
+    /// a filter.
     ///
     /// # Errors
     ///

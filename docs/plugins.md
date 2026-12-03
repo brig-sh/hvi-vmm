@@ -128,7 +128,9 @@ returns.
 **6. Start your threads with `VmHandle::spawn`.** Call it from `on_attach`, with
 a name and a boxed closure that takes a `hvi::teardown::StopToken`. The VMM
 starts the thread once the attach has succeeded, under the `vmm` seccomp filter
-on Linux, and joins it with its own I/O threads when the run stops. The token
+on Linux, and joins it with its own I/O threads when the run stops. No filter
+lets a thread start another. On Linux, outside `HVI_SECCOMP=log`, a thread that
+starts one once the run is under way ends the process by `SIGSYS`. The token
 reports the stop once the vCPUs have exited or been left running: wait on it
 with `wait`, `sleep` or `keep_waiting`, or add its descriptor to your own `poll`
 set, and return when it fires. A thread still running a second after the token
