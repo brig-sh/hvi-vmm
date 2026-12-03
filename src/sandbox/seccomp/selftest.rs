@@ -459,6 +459,81 @@ fn probes() -> Vec<Probe> {
             },
         },
         Probe {
+            what: "open a file (vsock)",
+            thread: Thread::Vsock,
+            expected: OPEN_OUTCOME,
+            run: open_each_way,
+        },
+        Probe {
+            what: "create a socket (vsock)",
+            thread: Thread::Vsock,
+            expected: Outcome::Trapped,
+            // The agent socket is bound before the filters go in, and the
+            // vsock worker opens no other.
+            // SAFETY: socket(2) with constant arguments.
+            run: || {
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            },
+        },
+        Probe {
+            what: "spawn a thread (vsock)",
+            thread: Thread::Vsock,
+            expected: Outcome::Trapped,
+            // The vsock worker serves every connection itself and starts no
+            // thread.
+            run: || {
+                let _ = std::thread::spawn(|| 0u8).join();
+            },
+        },
+        Probe {
+            what: "make an ioctl outside its requests (vsock)",
+            thread: Thread::Vsock,
+            expected: Outcome::Trapped,
+            // SAFETY: an ioctl on a descriptor that is not open, which the
+            // kernel refuses with EBADF once the filter has passed it.
+            run: || {
+                unsafe { libc::ioctl(-1, libc::FIONREAD, std::ptr::null_mut::<libc::c_int>()) };
+            },
+        },
+        Probe {
+            what: "accept a connection (vsock)",
+            thread: Thread::Vsock,
+            expected: Outcome::Allowed,
+            // The vsock worker accepts the connections on the agent socket.
+            // SAFETY: an accept on a descriptor that is not open, which the
+            // kernel refuses with EBADF once the filter has passed it, so no
+            // connection is taken off a socket this process inherited.
+            run: || {
+                unsafe {
+                    libc::accept4(
+                        -1,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_NONBLOCK,
+                    )
+                };
+            },
+        },
+        Probe {
+            what: "wait on a poll (vsock)",
+            thread: Thread::Vsock,
+            expected: Outcome::Allowed,
+            // The vsock worker waits on its connections through epoll.
+            run: || {
+                let mut event = libc::epoll_event { events: 0, u64: 0 };
+                // SAFETY: a wait on a descriptor that is not open, with room
+                // for one event, which the kernel refuses with EBADF once the
+                // filter has passed it.
+                unsafe { libc::epoll_wait(-1, &mut event, 1, 0) };
+            },
+        },
+        Probe {
+            what: "restore the terminal (vsock)",
+            thread: Thread::Vsock,
+            expected: Outcome::Allowed,
+            run: restore_terminal,
+        },
+        Probe {
             what: "write to an inherited descriptor (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Allowed,
@@ -847,11 +922,12 @@ pub fn selftest() -> io::Result<usize> {
         )));
     }
     println!(
-        "hvi seccomp selftest: vmm allows {vmm} syscalls, vcpu allows {vcpu}, block allows {block}, net allows {net}",
+        "hvi seccomp selftest: vmm allows {vmm} syscalls, vcpu allows {vcpu}, block allows {block}, net allows {net}, vsock allows {vsock}",
         vmm = allowed_count(Thread::Vmm),
         vcpu = allowed_count(Thread::Vcpu),
         block = allowed_count(Thread::Block),
         net = allowed_count(Thread::Net),
+        vsock = allowed_count(Thread::Vsock),
     );
     println!("hvi seccomp selftest: each probe runs in a child that installs the real filter\n");
 

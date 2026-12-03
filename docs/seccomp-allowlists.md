@@ -16,9 +16,9 @@ Rule::syscall(libc::SYS_pwrite64),
 ```
 
 A rule can also match the request of an `ioctl`. No other rule matches an
-argument. Each `ioctl` rule of `block` and of `net` allows one request, which
-comes from libc's constant, or is built as the header builds it where libc has
-none:
+argument. Each `ioctl` rule of `block`, `net` and `vsock` allows one request,
+which comes from libc's constant, or is built as the header builds it where libc
+has none:
 
 ```rust
 // The terminal restore of the fatal-signal handler and of the panic hook:
@@ -48,17 +48,17 @@ kind of thread has a reason of its own for a call of the base, or the call is
 only a safety net for it, the doc comment of its list says so.
 
 The base and each list serve both architectures. An entry only one of them has
-is behind a `cfg`. `poll` is the one syscall that differs: x86-64 has both
-`poll` and `ppoll`, and aarch64 has `ppoll` alone, because aarch64 has no `poll`
-syscall. The `KVM_IRQ_LINE` rules of `block` and `net` are the other entries
-behind a `cfg`, on x86-64 only.
+is behind a `cfg`. `poll` and `epoll_wait` are the syscalls that differ, because
+aarch64 has neither. x86-64 has `poll` and `ppoll`, and aarch64 has `ppoll`
+alone. `vsock` has `epoll_wait` on x86-64 only, beside `epoll_pwait`. The
+`KVM_IRQ_LINE` rules of `block`, `net` and `vsock` are the other entries behind
+a `cfg`, on x86-64 only.
 
 A filter per kind of thread:
 
 - `vcpu` is the tight one, for the vCPU threads. A vCPU thread serves its MMIO
-  and port exits, so the virtio-mmio transport, the vsock device model, the
-  vhost-user handover and the legacy devices run there, and the device model
-  parses guest descriptors. A disk's requests run on the disk's worker, so
+  and port exits, so the virtio-mmio transport, the vhost-user handover and the
+  legacy devices run there. A disk's requests run on the disk's worker, so
   `vcpu` allows no read or write at an offset, no seek and no file sync.
 - `block` covers each disk's worker thread, which parses the disk's descriptors
   and runs its requests against the backing file. It alone allows `preadv` and
@@ -67,14 +67,19 @@ A filter per kind of thread:
   moves them to and from the tap, the gateway's socket or the built-in stack. It
   allows nothing `vmm` does not, and no write to a file at an offset, no
   connection and no thread.
+- `vsock` covers the vsock device's worker thread, which parses the guest's
+  packets, accepts the connections on the agent socket and relays each. Beside
+  what `vmm` allows it has only the calls of its poll, `epoll_ctl` and the
+  wait. It allows no thread, no new socket, no eventfd and no descriptor
+  passing.
 - `vmm` covers the thread that calls `boot`, the other host-side I/O threads,
   the threads a plugin starts with `VmHandle::spawn`, the stop-signal thread and
   the ledger's writer. No other thread makes `preadv` or `pwritev`, so `vmm`
   does not allow them. It keeps `fdatasync` and `fsync`, which only a worker
   calls, so that `block` stays within it apart from those two.
 
-Each list serves both x86-64 irqchip modes. The `KVM_IRQ_LINE` rules of `block`
-and `net` serve the in-kernel irqchip only: with the split irqchip, a worker
+Each list serves both x86-64 irqchip modes. The `KVM_IRQ_LINE` rules of
+`block`, `net` and `vsock` serve the in-kernel irqchip only: with the split irqchip, a worker
 raises its device's interrupt with a `write` to an irqfd, as it does on arm64.
 
 ## Why these are not Firecracker's lists

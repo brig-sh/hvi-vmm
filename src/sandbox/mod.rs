@@ -45,6 +45,9 @@ pub enum Thread {
     /// The NIC's worker thread, which moves the guest's frames to and from the
     /// tap, the gateway or the built-in stack.
     Net,
+    /// The vsock device's worker thread, which accepts the connections on the
+    /// agent socket and relays each to the guest's agent.
+    Vsock,
 }
 
 /// Confines the calling host-side I/O thread with `filter`.

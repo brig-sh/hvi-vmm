@@ -58,23 +58,23 @@
 //!
 //! A filter per kind of thread, because the threads are not alike. `vcpu` is
 //! the tight one for the vCPU threads. A vCPU thread serves its MMIO and port
-//! exits, so the virtio-mmio transport, the vsock device model, the vhost-user
-//! handover and the legacy devices run there, and the device model parses guest
-//! descriptors. A disk's requests run on the disk's worker, so `vcpu` allows no
-//! read or write at an offset, no seek and no file sync. `block` covers each
-//! disk's worker thread, which parses the disk's descriptors and runs its
-//! requests against the backing file. It alone allows `preadv` and `pwritev`,
-//! which move a request's data between the backing file and guest RAM. `net`
-//! covers the NIC's worker thread, which parses the guest's frames and moves
-//! them to and from the tap, the gateway's socket or the built-in stack. `vmm`
-//! covers the thread that calls `boot`, the boot thread below, the other
-//! host-side I/O threads (the console reader, the agent bridge and its
-//! per-connection readers, and the debug watchdog when it is enabled), the
-//! threads a plugin starts with `VmHandle::spawn`, the thread that receives the
-//! stop signals and the ledger writer. The ledger writer starts with the
-//! ledger, before the filters are armed, and installs `vmm` before its first
-//! write after the filters are armed. Each queued I/O thread names its filter
-//! when it is queued.
+//! exits, so the virtio-mmio transport, the vhost-user handover and the legacy
+//! devices run there. A disk's requests run on the disk's worker, so `vcpu`
+//! allows no read or write at an offset, no seek and no file sync. `block`
+//! covers each disk's worker thread, which parses the disk's descriptors and
+//! runs its requests against the backing file. It alone allows `preadv` and
+//! `pwritev`, which move a request's data between the backing file and guest
+//! RAM. `net` covers the NIC's worker thread, which parses the guest's frames
+//! and moves them to and from the tap, the gateway's socket or the built-in
+//! stack. `vsock` covers the vsock device's worker thread, which parses the
+//! guest's packets, accepts the connections on the agent socket and relays
+//! each. `vmm` covers the thread that calls `boot`, the boot thread below, the
+//! other host-side I/O threads (the console reader, and the debug watchdog when
+//! it is enabled), the threads a plugin starts with `VmHandle::spawn`, the
+//! thread that receives the stop signals and the ledger writer. The ledger
+//! writer starts with the ledger, before the filters are armed, and installs
+//! `vmm` before its first write after the filters are armed. Each queued I/O
+//! thread names its filter when it is queued.
 //!
 //! Ordering is the interesting part, and it is chosen so that **no filter has
 //! to allow `seccomp` itself**:
@@ -130,8 +130,8 @@
 //! # Argument conditions
 //!
 //! A rule may match an argument as well as the syscall. Only the `ioctl` rules
-//! do, on the request number. `block` and `net` allow `ioctl` only for the
-//! requests their threads make, so a worker cannot reach the rest of KVM's
+//! do, on the request number. `block`, `net` and `vsock` allow `ioctl` only for
+//! the requests their threads make, so a worker cannot reach the rest of KVM's
 //! ioctls, or another descriptor's. The `ioctl` rule of `vmm` and `vcpu`
 //! refuses `TIOCSTI` and `TIOCLINUX` on any descriptor and allows every other
 //! request. A refused request traps like an off-list syscall.
@@ -173,6 +173,7 @@ impl Thread {
             Thread::Vcpu => "vcpu",
             Thread::Block => "block",
             Thread::Net => "net",
+            Thread::Vsock => "vsock",
         }
     }
 }
@@ -470,11 +471,12 @@ impl Filters {
             );
         } else {
             stderrln!(
-                "{LOG_PREFIX} seccomp: on (vmm {vmm} syscalls, vcpu {vcpu}, block {block}, net {net}, trap on mismatch{opens})",
+                "{LOG_PREFIX} seccomp: on (vmm {vmm} syscalls, vcpu {vcpu}, block {block}, net {net}, vsock {vsock}, trap on mismatch{opens})",
                 vmm = allowed_count(Thread::Vmm),
                 vcpu = allowed_count(Thread::Vcpu),
                 block = allowed_count(Thread::Block),
                 net = allowed_count(Thread::Net),
+                vsock = allowed_count(Thread::Vsock),
             );
         }
         Ok(())
@@ -632,7 +634,14 @@ mod tests {
     // request is also tried with bits 32-63 set, which the kernel ignores.
     #[test]
     fn worker_filters_allow_only_their_ioctl_requests() {
-        for thread in [Thread::Block, Thread::Net] {
+        // The vsock worker also puts an accepted connection in non-blocking
+        // mode.
+        let workers = [
+            (Thread::Block, None),
+            (Thread::Net, None),
+            (Thread::Vsock, Some(libc::FIONBIO)),
+        ];
+        for (thread, own) in workers {
             let filters = installed(thread);
             let ioctl = |request: libc::Ioctl, high: u64| {
                 // A request is a 32-bit value, whatever the libc's type for it.
@@ -648,7 +657,7 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 allowlists::KVM_IRQ_LINE,
             ];
-            for request in allowed {
+            for request in allowed.into_iter().chain(own) {
                 assert_eq!(
                     ioctl(request, 0),
                     libc::SECCOMP_RET_ALLOW,

@@ -104,19 +104,21 @@ impl WorkerWake {
     ///
     /// # Errors
     ///
-    /// Errors if the pipe cannot be created or its write end cannot be made
+    /// Errors if the pipe cannot be created or one of its ends cannot be made
     /// nonblocking.
     pub(crate) fn new() -> io::Result<Self> {
         let (read, write) = io::pipe()?;
-        let fd = write.as_raw_fd();
-        // SAFETY: `fd` is the open write end `write` owns, and `F_GETFL` and
-        // `F_SETFL` only read and set its status flags.
-        let set = unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
-        };
-        if !set {
-            return Err(io::Error::last_os_error());
+        for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+            // SAFETY: `fd` is an open end of the pipe, which `read` or `write`
+            // owns, and `F_GETFL` and `F_SETFL` only read and set its status
+            // flags.
+            let set = unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+            };
+            if !set {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(Self { read, write })
     }
@@ -130,13 +132,16 @@ impl WorkerWake {
         let _ = (&self.write).write(&[1]);
     }
 
-    /// Takes the signals that arrived, so they wake the worker once.
+    /// Takes every signal that arrived, so they wake the worker once.
     ///
-    /// One read takes at most 512 of them. With more pending, the next wait
-    /// returns at once and clears again.
+    /// An edge-triggered poll does not report a signal again once a clear has
+    /// left it in the pipe.
     pub(crate) fn clear(&self) {
         let mut signals = [0u8; 512];
-        let _ = (&self.read).read(&mut signals);
+        while (&self.read)
+            .read(&mut signals)
+            .is_ok_and(|taken| taken == signals.len())
+        {}
     }
 }
 
@@ -225,6 +230,29 @@ mod tests {
 
         source.request_stop();
         assert!(!wake.wait(&stop), "a stop ends the wait and says so");
+    }
+
+    // A pipe the clear left full would drop the next signal.
+    #[test]
+    fn one_clear_takes_every_signal() {
+        let wake = WorkerWake::new().unwrap();
+        for _ in 0..20_000 {
+            wake.signal();
+        }
+        wake.clear();
+        let mut poll = Poll::new();
+        let signal = poll.add(wake.as_fd(), Interest::READABLE);
+        let ready = poll.wait_deadline(Some(Instant::now())).unwrap();
+        assert!(!ready.is_readable(signal), "the clear left signals");
+
+        wake.signal();
+        let mut poll = Poll::new();
+        let signal = poll.add(wake.as_fd(), Interest::READABLE);
+        let ready = poll.wait_deadline(Some(Instant::now())).unwrap();
+        assert!(
+            ready.is_readable(signal),
+            "a signal after the clear is lost"
+        );
     }
 
     #[cfg(target_os = "macos")]

@@ -55,6 +55,8 @@ linux-loader = { version = "0.14.0", features = ["bzimage"] }
 # public in 0.2.172 and return `Ioctl` from 0.2.173; `Ioctl` and the TUN
 # request constants predate both.
 libc = "0.2.189"
+# The vsock worker waits on its connections through epoll or kqueue.
+mio = { version = "1.2.5", default-features = false, features = ["os-poll", "os-ext"] }
 # Receives the stop signals on a thread of their own, so what a signal does runs
 # as ordinary code rather than inside a signal handler.
 signal-hook = "0.4.5"

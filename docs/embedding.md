@@ -328,9 +328,11 @@ in the process it runs in. See [cli.md](cli.md#environment-variables).
 
 ## What the guest agent must provide
 
-With `agent_sock` set, hvi stands up a host `UnixListener` at that path. Each
-accepted connection opens a vsock stream to the guest and relays bytes both
-ways. When either side closes, the other reads EOF: a host client that closes
+With `agent_sock` set, hvi stands up a host `UnixListener` at that path. It
+accepts on it while the guest's driver has the vsock device set up, so a client
+that connects earlier, or while the guest re-initializes the device, waits until
+then. Each accepted connection opens a vsock stream to the guest and relays
+bytes both ways. When either side closes, the other reads EOF: a host client that closes
 ends the guest stream, and a guest that closes, or a guest driver that resets
 the device, ends the host connection.
 
@@ -340,10 +342,11 @@ reads EOF, as it does for a session the agent lost, or on Linux gets ECONNRESET
 if it wrote before the close. Either way it cannot know that its request did not
 run.
 
-Each connection holds three host descriptors and two threads until it ends. When
-it sets up the agent socket, hvi raises its soft open-file limit by what the
-connections hold at the bound, once for the process. If the limit that results
-is too low for them, hvi logs it and carries on.
+Each connection holds one host descriptor until it ends, and no thread: one
+worker thread serves them all. When it sets up the agent socket, hvi raises its
+soft open-file limit by three descriptors for each connection at the bound, once
+for the process. If the limit that results is too low for them, hvi logs it and
+carries on.
 
 A program that embeds hvi keeps the raised limit after the VM stops, and the
 processes it starts inherit it. On macOS the `fs_shares` exports raise the soft
@@ -353,11 +356,11 @@ the program or a process it starts can get a descriptor numbered past what an
 processes which may use `select(2)` sets their soft limit back, for example with
 `setrlimit` in a `pre_exec` hook.
 
-A connection's place is free again once hvi has dropped the connection and both
-its relay threads have ended. hvi drops a connection whose client has closed
-once the guest has taken the bytes the client wrote, or has reset the
-connection. A guest that never answers therefore keeps the place of a client
-that wrote and then closed, until the VM stops.
+A connection's place is free again once hvi has dropped the connection. hvi
+drops a connection whose client has closed once the guest has taken the bytes
+the client wrote, or has reset the connection. A guest that never answers
+therefore keeps the place of a client that wrote and then closed, until the VM
+stops.
 
 hvi sends host bytes only as fast as the guest reads them, and guest bytes only
 as fast as the host client reads them. While one side is behind, the other
@@ -369,13 +372,25 @@ Each side sees the other's close after the last byte written before it. Once
 the host client has gone, the guest's writes fail with EPIPE and its reads go
 on. The guest's connection is reset once it has every host byte.
 
+Guest bytes the host client has not read yet are lost when the guest's driver
+resets the device and when the VM stops. A reset or the stop waits up to 100 ms
+for the packets the guest has queued, and hvi writes what the client's socket
+has room for. Up to 64 KiB more of a connection waits in hvi for the client to
+read, and hvi drops that part. A guest that has to deliver its last bytes before
+it powers off shuts down its write half, reads until EOF and powers off then:
+the client reads the bytes to their end and closes, which the guest sees as that
+EOF.
+
+hvi keeps a connection the guest has closed until the client has read the
+guest's bytes or has closed, with no time limit. A client that does neither
+keeps its place until the VM stops.
+
 Either side can also shut down only its write half with `shutdown(SHUT_WR)`. The
 other side reads EOF and can still write, and those bytes arrive. A host client
-can send a request, half-close and read the reply, and so can a guest. A host
-client that half-closes and later closes is seen within about 100 ms, and the
-guest's writes fail with EPIPE from then on. A guest that shuts down only its
-read half with `shutdown(SHUT_RD)` gets no more host bytes, and the host
-client's writes block once its socket fills.
+can send a request, half-close and read the reply, and so can a guest. Once a
+host client that half-closed closes, the guest's writes fail with EPIPE. A guest
+that shuts down only its read half with `shutdown(SHUT_RD)` gets no more host
+bytes, and the host client's writes block once its socket fills.
 
 The contract the guest side must satisfy:
 
