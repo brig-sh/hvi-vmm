@@ -568,33 +568,42 @@ frames, records them and drops them. See
 
 `vsock/worker.rs` runs one thread for the device, under the `vsock` seccomp
 filter. It serves the three queues, accepts on the agent socket and relays every
-connection. A vCPU that notifies a queue only wakes it, on Linux through the
-queue's ioeventfd without leaving the kernel's exit path for the device model.
+connection. On KVM a notification of a queue does not exit to hvi: KVM signals
+the queue's eventfd. On macOS the notification exits, and the device signals the
+queue's wake.
 
 The worker waits in one poll (epoll on Linux, kqueue on macOS) on the stop, the
 queues' wakes, the agent socket and every connection. Each connection is
-registered once, and the poll reports a change of its state once. The worker
-therefore remembers a connection whose read it stopped early, at a full backlog
-or after a burst, and reads it again when the guest grants credit or posts a
-buffer.
+registered once, and the poll reports a change of its state once. So the worker
+keeps a list of the connections whose read it stopped early. It reads one that
+ran out of credit or receive buffers again when the guest grants credit or posts
+a buffer, and one that ended a burst in the next turn.
 
 One turn takes the guest's packets and hands them to the muxer
 (`vsock/muxer.rs`), which holds the connections and writes to the host sockets
 without waiting. The turn then sends what the host sockets have room for,
-accepts, reads the host sockets and fills the receive queue. A turn takes at
-most a queue's worth of packets and a bounded number of reads and accepts, so no
-connection holds the others up.
+accepts, and reads the host sockets into the guest's receive buffers. A turn
+takes at most a queue's worth of packets and a bounded number of reads and
+accepts, so no connection holds the others up.
+
+The worker reads a host socket for the guest only when the guest has credit and
+a receive buffer for the bytes. It reads into one buffer of its own and copies
+the bytes from there into the guest's buffers. One read fills up to 16 of them.
+What the guest cannot take stays in the host socket, so the host's writes back
+up there. Once the guest has shut down both directions, the worker reads the
+host's bytes and drops them.
 
 The worker shares the queues with the device under one lock, as a disk's and the
-NIC's workers do. It holds the lock only to copy one packet between guest RAM
-and its own memory, never across a call to a host socket, and it never takes the
-transport's lock. A reset or the vCPUs' stop waits up to 100 ms for the worker
-to take the packets the guest made available just before, so the last bytes of a
-session reach the host socket when it has room. The worker listens on the agent
-socket only while the driver has the device activated, and drops every
-connection when the device is reset: the agent that initializes the device again
-has never seen them. A client that connects in between waits in the socket's
-backlog.
+NIC's workers do. It holds the lock only to copy between guest RAM and its own
+memory, never across a call to a host socket, and it never takes the transport's
+lock. A reset or the vCPUs' stop waits up to 100 ms for the worker to take the
+packets the guest made available just before, so the last bytes of a connection
+reach the host socket when it has room.
+
+The worker listens on the agent socket only while the driver has the device
+activated. It drops every connection when the device is reset, since the agent
+that initializes the device again has never seen them. A client that connects in
+between waits in the socket's backlog.
 
 ### Used-ring ordering
 

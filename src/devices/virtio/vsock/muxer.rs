@@ -15,9 +15,9 @@
 //! The connections between host clients and the guest's agent.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{self, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
@@ -28,40 +28,28 @@ use super::packet::{
 };
 use crate::poll::{Interest, Poll};
 
-/// Device to guest: the credit we advertise, so how many guest bytes may wait
+/// The credit we advertise to the guest, which is how many guest bytes may wait
 /// for the host socket on one connection.
 pub(super) const HOST_BUF_ALLOC: u32 = 64 * 1024;
-/// Device to guest: the most payload we frame into one RW packet before
-/// handing it to `fill_rx`.
-///
-/// This is `VIRTIO_VSOCK_DEFAULT_RX_BUF_SIZE`, the payload a Linux guest's
-/// receive buffer holds, so a packet framed here lands in one of them whole.
-/// `fill_rx` still splits, because a guest is free to post something smaller
-/// and pre-6.4 guests split the header off into its own descriptor, but it is
-/// the fallback rather than the rule.
+/// The payload a Linux guest's receive buffer holds, which Linux spells
+/// `VIRTIO_VSOCK_DEFAULT_RX_BUF_SIZE`.
 pub(super) const RX_BUFFER_PAYLOAD: usize = 4096;
 
-/// Host to guest: the backlog size at which the read of a connection's host
-/// socket stops.
-///
-/// A read takes 8 KiB at a time, so a backlog grows past this by at most one
-/// read.
-pub(super) const HOST_BACKLOG_MAX: usize = 64 * 1024;
-
-/// The most reads of one host socket in a turn of the worker, so one busy
-/// connection does not hold the others up.
-const READ_BURST: usize = 16;
-
-/// How a read of a host socket ended.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum HostRead {
-    /// The socket has no more for now.
-    Drained,
-    /// The socket may have more: the backlog is full, the guest takes nothing
-    /// for now, or the burst is done.
-    Stalled,
-    /// The host sent its last byte, or the connection is gone.
-    Ended,
+/// What a read of a connection's host socket is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadMode {
+    /// No read: the host sent its last byte, the guest has not accepted the
+    /// connection or has no credit left, or it receives nothing more while it
+    /// still sends to a host that has not closed.
+    Wait,
+    /// The guest takes nothing now, and the host sends nothing more. The socket
+    /// is peeked for its end, and no byte is taken off it.
+    Probe,
+    /// The guest takes up to this many bytes.
+    Deliver(usize),
+    /// The guest receives nothing more, and the bytes are dropped so the host
+    /// is read to its end.
+    Discard,
 }
 
 /// Where a connection is in the handshake we drove.
@@ -80,6 +68,23 @@ pub(super) enum ConnectionState {
     Connected,
 }
 
+/// The host port of a run's first connection.
+const FIRST_HOST_PORT: u32 = 40000;
+
+/// The most bytes [`end_stream`] takes off a socket.
+const MAX_DISCARD_LEN: usize = 1024 * 1024;
+
+/// What the poll reported of a connection's host end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostEnd {
+    /// Nothing: the host may still send and receive.
+    Open,
+    /// The host sends nothing more.
+    Finished,
+    /// The host neither sends nor receives, or the stream failed.
+    Closed,
+}
+
 /// One exec session: a host Unix stream mapped to a guest vsock stream.
 pub(super) struct Connection {
     /// The host stream, in non-blocking mode. Dropping the connection closes
@@ -87,39 +92,25 @@ pub(super) struct Connection {
     pub(super) stream: UnixStream,
     /// Where the connection is in the handshake.
     pub(super) state: ConnectionState,
-    /// The guest bytes the host socket has taken, which is our `fwd_cnt`.
+    /// Our `fwd_cnt`, the guest bytes the host socket took or that were dropped
+    /// for a host that had gone.
     pub(super) fwd_cnt: u32,
     /// Guest bytes the host socket has not taken yet.
     pub(super) to_host: VecDeque<u8>,
-    /// Host bytes not yet framed for the guest.
-    pub(super) backlog: VecDeque<u8>,
-    /// Whether a read found EOF, so the host sends nothing more and
-    /// `OP_SHUTDOWN` follows the backlog.
+    /// Whether the host's end was found on the socket, so the host sends
+    /// nothing more.
     pub(super) host_eof: bool,
     /// Whether the host stream can neither read nor write.
     ///
-    /// The guest's `OP_SHUTDOWN` then says that the host receives nothing more
-    /// either. A host that shut down only its write half still reads. It is
-    /// checked at EOF, before the `OP_SHUTDOWN` that follows the backlog, and
-    /// when the poll reports a close while the host is half open.
+    /// A host that shut down only its write half still reads.
     pub(super) host_hung_up: bool,
-    /// Whether the poll reported that the host closed its end.
-    pub(super) host_closed: bool,
+    /// What the poll reported of the host's end.
+    pub(super) host_end: HostEnd,
     /// Whether a send to the host failed because the host has gone.
-    ///
-    /// The guest then gets `OP_SHUTDOWN` with only the receive flag, so its
-    /// sends fail. Guest bytes already on their way are credited and dropped,
-    /// and `OP_RST` takes the place of the `OP_SHUTDOWN` that follows the
-    /// backlog.
     pub(super) host_gone: bool,
     /// Whether the host stream's write half was shut down.
     pub(super) host_write_shut: bool,
     /// Whether the guest receives nothing more.
-    ///
-    /// While the guest still sends, the host socket is not read and the host's
-    /// writes back up. Once the guest sends nothing more either, host bytes are
-    /// read and dropped, so a host that writes before it reads gets to the
-    /// guest's last bytes.
     pub(super) guest_rcv_shut: bool,
     /// Whether the guest sends nothing more, so the host stream's write half
     /// shuts down once `to_host` drains.
@@ -134,18 +125,13 @@ pub(super) struct Connection {
     pub(super) peer_buf_alloc: u32,
     /// The bytes the guest has consumed, from the last header it sent.
     pub(super) peer_fwd_cnt: u32,
-    /// The bytes we have framed for the guest.
+    /// The host bytes sent to the guest.
     pub(super) tx_cnt: u32,
 }
 
 impl Drop for Connection {
-    // The client reads the end of the stream even while another process holds
-    // a copy of the descriptor.
     fn drop(&mut self) {
-        if self.stream.shutdown(Shutdown::Both).is_err() {
-            let _ = self.stream.shutdown(Shutdown::Write);
-            let _ = self.stream.shutdown(Shutdown::Read);
-        }
+        end_stream(&self.stream);
     }
 }
 
@@ -187,21 +173,18 @@ impl Connection {
     }
 }
 
-/// The connections between host clients and the guest's agent, and the packets
-/// framed for the guest.
+/// The connections between host clients and the guest's agent, and the control
+/// packets framed for the guest.
 ///
-/// It touches no queue. [`VirtioVsock`](super::VirtioVsock) moves packets
-/// between it and the guest's queues.
+/// It touches no queue, and it reads no host byte for the guest.
 pub(super) struct Muxer {
-    /// Host-to-guest packets waiting for an RX buffer.
+    /// Control packets for the guest that wait for an RX buffer, each a header
+    /// long.
     pub(super) pending: VecDeque<Vec<u8>>,
     /// The live connections, keyed by host port.
     pub(super) connections: HashMap<u32, Connection>,
     /// The host port the next connection gets.
     pub(super) next_port: u32,
-    /// The port whose backlog `frame_backlog` serves first, so connections
-    /// take turns.
-    pub(super) next_turn: u32,
 }
 
 impl Muxer {
@@ -210,8 +193,7 @@ impl Muxer {
         Self {
             pending: VecDeque::new(),
             connections: HashMap::new(),
-            next_port: 40000,
-            next_turn: 0,
+            next_port: FIRST_HOST_PORT,
         }
     }
 
@@ -226,9 +208,11 @@ impl Muxer {
     /// Errors if the stream refuses non-blocking mode. The connection is not
     /// registered then.
     pub(super) fn add_connection(&mut self, stream: UnixStream) -> std::io::Result<u32> {
-        stream.set_nonblocking(true)?;
-        let port = self.next_port;
-        self.next_port += 1;
+        if let Err(e) = stream.set_nonblocking(true) {
+            end_stream(&stream);
+            return Err(e);
+        }
+        let port = self.allocate_port();
         self.connections.insert(
             port,
             Connection {
@@ -236,10 +220,9 @@ impl Muxer {
                 state: ConnectionState::New,
                 fwd_cnt: 0,
                 to_host: VecDeque::new(),
-                backlog: VecDeque::new(),
                 host_eof: false,
                 host_hung_up: false,
-                host_closed: false,
+                host_end: HostEnd::Open,
                 host_gone: false,
                 host_write_shut: false,
                 guest_rcv_shut: false,
@@ -253,6 +236,21 @@ impl Muxer {
             },
         );
         Ok(port)
+    }
+
+    /// Returns a host port no connection has.
+    ///
+    /// The counter starts again at [`FIRST_HOST_PORT`] when it wraps, since the
+    /// worker's poll reports a connection by its port and takes the low values
+    /// for its other tokens.
+    fn allocate_port(&mut self) -> u32 {
+        loop {
+            let port = self.next_port;
+            self.next_port = port.checked_add(1).unwrap_or(FIRST_HOST_PORT);
+            if !self.connections.contains_key(&port) {
+                return port;
+            }
+        }
     }
 
     /// Queues a connection REQUEST to the guest agent for `host_port`.
@@ -274,127 +272,109 @@ impl Muxer {
         self.pending.push_back(hdr.to_bytes().to_vec());
     }
 
-    /// Adds host bytes to the backlog of `host_port`, and returns whether it
-    /// took them.
-    ///
-    /// It takes none for a connection that is gone or whose guest receives
-    /// nothing more.
-    pub(super) fn host_data(&mut self, host_port: u32, data: &[u8]) -> bool {
-        match self.connections.get_mut(&host_port) {
-            Some(connection) if !connection.guest_rcv_shut => {
-                connection.backlog.extend(data);
-                true
+    /// Returns what a read of the host socket of `host_port` is for now.
+    pub(super) fn read_mode(&self, host_port: u32) -> ReadMode {
+        let Some(connection) = self.connections.get(&host_port) else {
+            return ReadMode::Wait;
+        };
+        if connection.host_eof {
+            return ReadMode::Wait;
+        }
+        if connection.guest_rcv_shut {
+            return if connection.guest_send_shut || connection.host_end == HostEnd::Closed {
+                ReadMode::Discard
+            } else {
+                ReadMode::Wait
+            };
+        }
+        match connection.credit() {
+            credit if connection.state == ConnectionState::Connected && credit > 0 => {
+                ReadMode::Deliver(credit as usize)
             }
-            _ => false,
+            _ if connection.host_end != HostEnd::Open => ReadMode::Probe,
+            _ => ReadMode::Wait,
         }
     }
 
-    /// Returns whether the host socket of `host_port` should be read now.
+    /// Returns whether the poll reported that the host of `host_port` sends
+    /// nothing more.
+    pub(super) fn is_host_finished(&self, host_port: u32) -> bool {
+        self.connections
+            .get(&host_port)
+            .is_some_and(|connection| connection.host_end != HostEnd::Open)
+    }
+
+    /// Records that the poll reported that the host of `host_port` sends
+    /// nothing more.
     ///
-    /// It should not while the backlog is full, while a guest that receives
-    /// nothing more still sends to a host that has not closed its end, or once
-    /// the host has sent its last byte.
-    pub(super) fn wants_host_data(&self, host_port: u32) -> bool {
-        let Some(connection) = self.connections.get(&host_port) else {
-            return false;
-        };
-        if connection.host_eof {
-            return false;
+    /// [`read_mode`](Self::read_mode) then returns [`ReadMode::Probe`] while
+    /// the guest takes nothing.
+    pub(super) fn record_host_finished(&mut self, host_port: u32) {
+        if let Some(connection) = self.connections.get_mut(&host_port) {
+            if connection.host_end == HostEnd::Open {
+                connection.host_end = HostEnd::Finished;
+            }
         }
-        if connection.guest_rcv_shut {
-            connection.guest_send_shut || connection.host_closed
-        } else {
-            connection.backlog.len() < HOST_BACKLOG_MAX
+    }
+
+    /// Returns the header of an `OP_RW` packet that carries `len` host bytes of
+    /// `host_port` to the guest.
+    ///
+    /// The bytes count against the guest's credit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the connection is gone.
+    pub(super) fn rw_header(&mut self, host_port: u32, len: usize) -> [u8; HDR_LEN] {
+        let connection = self
+            .connections
+            .get_mut(&host_port)
+            .expect("the connection a read is for should be there");
+        connection.tx_cnt = connection.tx_cnt.wrapping_add(len as u32);
+        Hdr {
+            src_cid: HOST_CID,
+            dst_cid: GUEST_CID,
+            src_port: host_port,
+            dst_port: AGENT_PORT,
+            len: len as u32,
+            typ: TYPE_STREAM,
+            op: OP_RW,
+            buf_alloc: HOST_BUF_ALLOC,
+            fwd_cnt: connection.fwd_cnt,
+            ..Hdr::default()
         }
+        .to_bytes()
+    }
+
+    /// Returns the host stream of `host_port`.
+    pub(super) fn stream(&self, host_port: u32) -> Option<&UnixStream> {
+        self.connections
+            .get(&host_port)
+            .map(|connection| &connection.stream)
     }
 
     /// Records that the host of `host_port` closed its end.
     ///
-    /// A guest that receives nothing more hears of it once the socket is read
-    /// to its end, so the read goes on for it. A host that had sent its last
-    /// byte already is recorded as
-    /// [`record_host_hung_up`](Self::record_host_hung_up) does.
+    /// A guest that receives nothing more hears of the close only once the
+    /// socket is read to its end, so [`read_mode`](Self::read_mode) then
+    /// discards the host's bytes. The close of a host that had already sent its
+    /// last byte is recorded by
+    /// [`record_host_hung_up`](Self::record_host_hung_up).
     pub(super) fn record_host_closed(&mut self, host_port: u32) {
         if let Some(connection) = self.connections.get_mut(&host_port) {
-            connection.host_closed = true;
+            connection.host_end = HostEnd::Closed;
         }
         self.record_host_hung_up(host_port);
     }
 
-    /// Reads the host socket of `host_port` into its backlog, without waiting,
-    /// until the socket has no more, the backlog is full or [`READ_BURST`]
-    /// reads are done.
-    ///
-    /// At the host's last byte it records the end, as
-    /// [`record_host_eof`](Self::record_host_eof) does. A read that fails
-    /// counts as that end.
-    pub(super) fn read_host(&mut self, host_port: u32, buf: &mut [u8]) -> HostRead {
-        for _ in 0..READ_BURST {
-            if !self.wants_host_data(host_port) {
-                return if self
-                    .connections
-                    .get(&host_port)
-                    .is_some_and(|connection| !connection.host_eof)
-                {
-                    HostRead::Stalled
-                } else {
-                    HostRead::Ended
-                };
-            }
-            let read = match self.connections.get(&host_port) {
-                Some(connection) => (&connection.stream).read(buf),
-                None => return HostRead::Ended,
-            };
-            match read {
-                Ok(0) => {
-                    self.record_host_eof(host_port);
-                    return HostRead::Ended;
-                }
-                Ok(n) => {
-                    self.host_data(host_port, &buf[..n]);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return HostRead::Drained,
-                Err(_) => {
-                    self.record_host_eof(host_port);
-                    return HostRead::Ended;
-                }
-            }
-        }
-        HostRead::Stalled
+    /// Returns whether a control packet waits for the guest.
+    pub(super) fn has_packet(&self) -> bool {
+        !self.pending.is_empty()
     }
 
-    /// Returns whether a packet is ready for the guest, framing one from a
-    /// backlog when none is.
-    pub(super) fn has_packet(&mut self) -> bool {
-        !self.pending.is_empty() || self.frame_backlog()
-    }
-
-    /// Returns the length of the next packet for the guest, or 0 with none.
-    pub(super) fn next_packet_len(&self) -> usize {
-        self.pending.front().map_or(0, Vec::len)
-    }
-
-    /// Takes the next packet for the guest, cut to `cap` bytes when it is
-    /// longer. The rest stays first in line.
-    ///
-    /// # Panics
-    ///
-    /// Panics with no packet ready.
-    pub(super) fn take_packet(&mut self, cap: usize) -> Vec<u8> {
-        let packet = self.pending.pop_front().expect("a packet should be ready");
-        if packet.len() > cap {
-            self.split_pending(packet, cap)
-        } else {
-            packet
-        }
-    }
-
-    /// Returns the descriptor of the host stream of `host_port`.
-    pub(super) fn stream_fd(&self, host_port: u32) -> Option<RawFd> {
-        self.connections
-            .get(&host_port)
-            .map(|connection| connection.stream.as_raw_fd())
+    /// Takes the next control packet for the guest.
+    pub(super) fn take_packet(&mut self) -> Option<Vec<u8>> {
+        self.pending.pop_front()
     }
 
     /// Returns the number of connections.
@@ -402,7 +382,7 @@ impl Muxer {
         self.connections.len()
     }
 
-    /// Drops every connection and every packet framed for the guest.
+    /// Drops every connection and every control packet for the guest.
     pub(super) fn clear(&mut self) {
         self.pending.clear();
         self.connections.clear();
@@ -416,23 +396,24 @@ impl Muxer {
             return false;
         };
         connection.host_eof = true;
-        connection.host_hung_up = peer_hung_up(&connection.stream);
+        // The poll reports a close once, and it may have reported it before the
+        // host's end was found.
+        connection.host_hung_up =
+            connection.host_end == HostEnd::Closed || peer_hung_up(&connection.stream);
         self.settle(host_port);
         true
     }
 
-    /// Records that the half-open host of `host_port` has closed its end, and
-    /// returns whether there was such a connection.
-    pub(super) fn record_host_hung_up(&mut self, host_port: u32) -> bool {
+    /// Records that the half-open host of `host_port` has closed its end.
+    pub(super) fn record_host_hung_up(&mut self, host_port: u32) {
         let Some(connection) = self.connections.get_mut(&host_port) else {
-            return false;
+            return;
         };
         if !connection.host_half_open() {
-            return false;
+            return;
         }
         connection.host_hung_up = true;
         self.settle(host_port);
-        true
     }
 
     /// Ends what is finished of connection `host_port`.
@@ -465,23 +446,12 @@ impl Muxer {
         }
         let guest_open =
             !connection.guest_reset && !connection.reset_sent && !connection.guest_full_close();
-        if guest_open
-            && connection.host_eof
-            && connection.backlog.is_empty()
-            && connection.told != SHUTDOWN_BOTH
-        {
+        if guest_open && connection.host_eof && connection.told != SHUTDOWN_BOTH {
             if connection.host_gone {
                 connection.reset_sent = true;
                 let packet = Self::control_packet(host_port, OP_RST, 0, connection.fwd_cnt);
                 self.pending.push_back(packet);
             } else {
-                // The host may have closed while the guest read the backlog. A
-                // guest that receives nothing more hears only of a full close,
-                // which the worker's poll reports, so the host stream is not
-                // polled here on each of the guest's packets.
-                if connection.told == 0 && !connection.host_hung_up && !connection.guest_rcv_shut {
-                    connection.host_hung_up = peer_hung_up(&connection.stream);
-                }
                 // A guest that receives nothing more needs to hear only that
                 // the host receives nothing more either.
                 let mut flags = if connection.guest_rcv_shut {
@@ -544,11 +514,11 @@ impl Muxer {
         let dropped = connection.to_host.len();
         connection.to_host.clear();
         connection.fwd_cnt = connection.fwd_cnt.wrapping_add(dropped as u32);
-        // The `OP_SHUTDOWN` carries the credit for the dropped bytes. Any other
-        // guest needs none: it sends nothing more, already knows that the host
-        // receives nothing more, or gets the reset `settle` sends right away,
-        // which carries the credit too.
-        let reset_due = connection.host_eof && connection.backlog.is_empty();
+        // The `OP_SHUTDOWN` carries the credit for the dropped bytes. No other
+        // guest needs one: it sends nothing more, already knows that the host
+        // receives nothing more, or gets the reset that `settle` sends right
+        // away, which carries the credit too.
+        let reset_due = connection.host_eof;
         let guest_sends = !connection.guest_send_shut && !connection.reset_sent;
         if guest_sends && connection.told & SHUTDOWN_RCV == 0 && !reset_due {
             connection.told |= SHUTDOWN_RCV;
@@ -625,60 +595,9 @@ impl Muxer {
         self.connections.contains_key(&host_port)
     }
 
-    /// Frames one RW packet from a connection's backlog into `pending`, and
-    /// returns whether it queued anything.
+    /// Returns whether `h` is a stream header from the guest to the host.
     ///
-    /// Connections take turns, and a packet never exceeds the guest's credit.
-    /// A connection whose host end closed gets its `OP_SHUTDOWN` right after
-    /// its last byte, see [`Muxer::settle`].
-    pub(super) fn frame_backlog(&mut self) -> bool {
-        let turn = self.next_turn;
-        let Some(port) = self
-            .connections
-            .iter()
-            .filter(|(_, c)| {
-                c.state == ConnectionState::Connected && !c.backlog.is_empty() && c.credit() > 0
-            })
-            .map(|(&port, _)| port)
-            .min_by_key(|&port| port.wrapping_sub(turn))
-        else {
-            return false;
-        };
-        self.next_turn = port.wrapping_add(1);
-        let connection = self.connections.get_mut(&port).unwrap();
-        let n = connection
-            .backlog
-            .len()
-            .min(RX_BUFFER_PAYLOAD)
-            .min(connection.credit() as usize);
-        let hdr = Hdr {
-            src_cid: HOST_CID,
-            dst_cid: GUEST_CID,
-            src_port: port,
-            dst_port: AGENT_PORT,
-            len: n as u32,
-            typ: TYPE_STREAM,
-            op: OP_RW,
-            buf_alloc: HOST_BUF_ALLOC,
-            fwd_cnt: connection.fwd_cnt,
-            ..Hdr::default()
-        };
-        let mut packet = hdr.to_bytes().to_vec();
-        // `Vec::extend` copies a `VecDeque` drain one byte at a time.
-        let (front, back) = connection.backlog.as_slices();
-        let from_front = n.min(front.len());
-        packet.extend_from_slice(&front[..from_front]);
-        packet.extend_from_slice(&back[..n - from_front]);
-        connection.backlog.drain(..n);
-        connection.tx_cnt = connection.tx_cnt.wrapping_add(n as u32);
-        self.pending.push_back(packet);
-        self.settle(port);
-        true
-    }
-
-    /// Every packet we act on must be a stream packet the guest agent sent to
-    /// us. The guest chooses all of these fields, so this is where a forged one
-    /// is dropped rather than routed.
+    /// The guest chooses every field, so a header that fails is forged.
     pub(super) fn addressed_to_us(h: &Hdr) -> bool {
         h.typ == TYPE_STREAM && h.dst_cid == HOST_CID && h.src_cid == GUEST_CID
     }
@@ -786,7 +705,6 @@ impl Muxer {
                     connection.guest_reset |= header.op == OP_RST;
                     if flags & SHUTDOWN_RCV != 0 {
                         connection.guest_rcv_shut = true;
-                        connection.backlog.clear();
                     }
                     if flags & SHUTDOWN_SEND != 0 {
                         connection.guest_send_shut = true;
@@ -829,33 +747,42 @@ impl Muxer {
         let packet = Self::control_packet(host_port, OP_CREDIT_UPDATE, 0, fwd_cnt);
         self.pending.push_back(packet);
     }
+}
 
-    /// Trims `packet` to the `cap` bytes the guest's buffer holds and re-queues
-    /// the rest as the next RW packet.
-    ///
-    /// A stream connection carries bytes, not messages, so cutting one RW
-    /// packet into two is invisible to the guest. What it must never see is a
-    /// header promising more payload than the buffer received. Only RW packets
-    /// carry a payload, so nothing else can outgrow a buffer that holds a
-    /// header at all.
-    pub(super) fn split_pending(&mut self, packet: Vec<u8>, cap: usize) -> Vec<u8> {
-        let keep = cap - HDR_LEN;
-        // Every producer of `pending` frames its packet with `Hdr::to_bytes`,
-        // and `fill_rx` reaches this only for a packet longer than a buffer
-        // that already holds a header, so the parse cannot fail. Saying so
-        // here keeps a silent short write from ever standing in for it.
-        let mut h = Hdr::parse(&packet).expect("a pending packet always carries a header");
-        let mut tail_hdr = h;
-        tail_hdr.len = (packet.len() - HDR_LEN - keep) as u32;
-        let mut tail = tail_hdr.to_bytes().to_vec();
-        tail.extend_from_slice(&packet[HDR_LEN + keep..]);
-        self.pending.push_front(tail);
-
-        h.len = keep as u32;
-        let mut head = packet;
-        head.truncate(HDR_LEN + keep);
-        head[..HDR_LEN].copy_from_slice(&h.to_bytes());
-        head
+/// Ends `stream`, which is about to close, so that its client reads the end of
+/// the stream.
+///
+/// The stream is shut down in both directions. The client then reads the end
+/// even while another process holds a copy of the descriptor, as a child does
+/// between its fork and its exec. The bytes nobody read are then taken off the
+/// socket: Linux fails the client's next read with `ECONNRESET` when a socket
+/// closes with bytes in its receive queue. The read does not wait, and it stops
+/// at [`MAX_DISCARD_LEN`], so a client that wrote much does not hold the
+/// worker.
+pub(super) fn end_stream(stream: &UnixStream) {
+    if stream.shutdown(Shutdown::Both).is_err() {
+        let _ = stream.shutdown(Shutdown::Write);
+        let _ = stream.shutdown(Shutdown::Read);
+    }
+    let mut buffer = [0u8; 16 * 1024];
+    let mut taken = 0;
+    while taken < MAX_DISCARD_LEN {
+        // SAFETY: the buffer is live for its whole length, and `MSG_DONTWAIT`
+        // keeps the call from waiting on a stream that is still blocking.
+        let read = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        match read {
+            n if n > 0 => taken += n as usize,
+            0 => break,
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => break,
+        }
     }
 }
 
@@ -869,9 +796,7 @@ impl Muxer {
 /// as soon as our own write half is shut down. After a read of EOF the two mean
 /// the same. The poll does not wait.
 ///
-/// A failed poll reads as a half-close. A full close misread that way is found
-/// when the worker's poll reports it or by the next send to the host, see
-/// [`Muxer::record_host_gone`].
+/// A failed poll reads as a half-close.
 pub(super) fn peer_hung_up(stream: &UnixStream) -> bool {
     let mut poll = Poll::new();
     let token = poll.add(stream.as_fd(), Interest::WRITABLE);
@@ -879,14 +804,40 @@ pub(super) fn peer_hung_up(stream: &UnixStream) -> bool {
         .is_ok_and(|ready| ready.is_hung_up(token) || ready.is_error(token))
 }
 
+/// Returns whether the host of `stream` has sent its last byte and the socket
+/// holds none of them, without taking a byte off the socket.
+///
+/// A socket that cannot be looked at counts as ended, as a read that fails
+/// does.
+pub(super) fn host_has_ended(stream: &UnixStream) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: `recv` writes at most 1 byte, into `byte`, which is live.
+    let peeked = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            std::ptr::from_mut(&mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    match peeked {
+        0 => true,
+        n if n > 0 => false,
+        _ => !matches!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::Read;
     use std::net::Shutdown;
     use std::time::Duration;
 
     use super::super::packet::*;
-    use super::super::worker::{Active, MAX_TX_PACKET, RX_QUEUE, TX_QUEUE};
+    use super::super::worker::{Active, Delivery, RxChain, MAX_TX_PACKET, RX_QUEUE, TX_QUEUE};
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
@@ -894,9 +845,6 @@ mod tests {
     };
     use crate::memory::GuestRam;
 
-    /// A muxer and the queues of an activation, driven as one turn of the
-    /// worker drives them: each call changes the muxer and then fills the
-    /// receive queue.
     /// Closes `stream` so that its other end sees the close at once.
     ///
     /// A child process that another test starts holds a copy of every
@@ -905,6 +853,10 @@ mod tests {
     fn close(stream: UnixStream) {
         let _ = stream.shutdown(Shutdown::Both);
     }
+    /// A muxer and the queues of an activation.
+    ///
+    /// A method that changes the muxer then moves its control packets to the
+    /// receive queue, as a turn of the worker does. No host socket is read.
     struct Fixture {
         muxer: Muxer,
         active: Active,
@@ -933,15 +885,6 @@ mod tests {
             self.fill_rx_buffers(mem);
         }
 
-        /// Hands host bytes to the muxer, and returns whether the host socket
-        /// should not be read for now.
-        fn host_data(&mut self, mem: &GuestRam, port: u32, data: &[u8]) -> bool {
-            if self.muxer.host_data(port, data) {
-                self.fill_rx_buffers(mem);
-            }
-            self.muxer.connections.contains_key(&port) && !self.muxer.wants_host_data(port)
-        }
-
         /// Records that the host's end was found on the socket of `port`.
         ///
         /// Returns whether the host is half open.
@@ -968,23 +911,17 @@ mod tests {
         fn fill_rx_buffers(&mut self, mem: &GuestRam) -> bool {
             let mut used = false;
             while self.muxer.has_packet() {
-                let delivery = self.active.deliver(mem, &mut self.muxer);
-                used |= delivery.used;
-                if !delivery.delivered {
+                let (delivery, buffer_used) = self.active.deliver(mem, &mut self.muxer);
+                used |= buffer_used;
+                if delivery == Delivery::Refused {
                     break;
                 }
             }
             used
         }
 
-        /// Drops the queues, the connections and the packets framed for the
-        /// guest, as a reset of the device and the worker's next turn do.
-        fn reset(&mut self) {
-            self.active.queues = [None, None, None];
-            self.muxer.clear();
-        }
-
-        /// Serves `queue` as the worker does after its notification.
+        /// Takes at most a queue's worth of packets off `queue`, when it is the
+        /// transmit queue, and then fills the receive queue.
         fn notify(&mut self, mem: &GuestRam, queue: u16) {
             if queue == TX_QUEUE {
                 let size = self.active.queues[usize::from(TX_QUEUE)]
@@ -1101,60 +1038,6 @@ mod tests {
         mem.write_u16(avail + 4 + u64::from(avail_idx % 8) * 2, idx)
             .unwrap();
         mem.write_u16(avail + 2, avail_idx.wrapping_add(1)).unwrap();
-    }
-
-    // A packet queued before the reset must not reach the ring the guest
-    // programs after it.
-    #[test]
-    fn reset_drops_the_sessions_and_closes_their_host_ends() {
-        const BASE: u64 = 0x4000_0000;
-        let mem = mem_of(0x8000);
-        let mut dev = Fixture::new();
-        set_ready_queue(&mut dev, &mem, RX_QUEUE, BASE, BASE + 0x1000, BASE + 0x2000);
-        post_rx_buffer(&mem, BASE, BASE + 0x1000, 0, BASE + 0x3000);
-
-        let (first, mut first_peer) = UnixStream::pair().unwrap();
-        let (second, mut second_peer) = UnixStream::pair().unwrap();
-        // Timeouts are set before the reset, since macOS refuses the option on
-        // a socket whose peer has shut down.
-        for socket in [&first_peer, &second_peer] {
-            socket
-                .set_read_timeout(Some(Duration::from_millis(200)))
-                .unwrap();
-        }
-        let first_port = dev.add_connection(first).unwrap();
-        dev.connect(&mem, first_port);
-        assert_eq!(
-            mem.read_u16(BASE + 0x2000 + 2).unwrap(),
-            1,
-            "the first REQUEST took the one RX buffer"
-        );
-        // No buffer is left, so this REQUEST waits in `pending`.
-        let second_port = dev.add_connection(second).unwrap();
-        dev.connect(&mem, second_port);
-
-        dev.reset();
-        for socket in [&mut first_peer, &mut second_peer] {
-            assert_eq!(socket.read(&mut [0u8; 1]).unwrap(), 0, "the socket saw EOF");
-        }
-
-        set_ready_queue(
-            &mut dev,
-            &mem,
-            RX_QUEUE,
-            BASE + 0x4000,
-            BASE + 0x5000,
-            BASE + 0x6000,
-        );
-        post_rx_buffer(&mem, BASE + 0x4000, BASE + 0x5000, 0, BASE + 0x7000);
-        post_rx_buffer(&mem, BASE + 0x4000, BASE + 0x5000, 1, BASE + 0x7100);
-        dev.notify(&mem, RX_QUEUE);
-        dev.host_data(&mem, first_port, b"late");
-        assert_eq!(
-            mem.read_u16(BASE + 0x6000 + 2).unwrap(),
-            0,
-            "nothing from before the reset reached the fresh ring"
-        );
     }
 
     fn recv(s: &mut UnixStream, n: usize) -> Option<Vec<u8>> {
@@ -1476,64 +1359,6 @@ mod tests {
         (h, buf[HDR_LEN..].to_vec())
     }
 
-    // A host write larger than the guest's receive buffer is split across
-    // buffers instead of being cut to the first one. The tail used to be
-    // dropped with no error anywhere, taking the frame that closes stdin with
-    // it, so a guest command waited on a stdin that never ended.
-    //
-    // The buffers are deliberately smaller than a framed packet. At the
-    // guest's usual 44 + 4096 they are exactly as large as one, so nothing
-    // would be longer than a buffer and `split_pending` would never run: the
-    // test would pass against a device that truncates.
-    #[test]
-    fn host_data_larger_than_one_rx_buffer_is_split_not_truncated() {
-        const BASE: u64 = 0x4000_0000;
-        // Under `RX_BUFFER_PAYLOAD` + `HDR_LEN`, so every framed packet has to
-        // be split.
-        const RXBUF: u32 = 2048;
-        const PAYLOAD: usize = 5000;
-        const BUFFERS: u16 = 8;
-
-        let mem = mem_of(0x8000);
-        let mut dev = Fixture::new();
-        let (desc, avail, used, data) = (BASE, BASE + 0x200, BASE + 0x400, BASE + 0x1000);
-        program_rx_buffers(&mut dev, &mem, (desc, avail, used, data), BUFFERS, RXBUF);
-
-        let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_connection(dev_side).unwrap();
-        dev.connect(&mem, port); // REQUEST takes used slot 0
-        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
-
-        dev.host_data(&mem, port, &vec![b'x'; PAYLOAD]);
-
-        let completed = mem.read_u16(used + 2).unwrap();
-        assert!(
-            completed > 3,
-            "{PAYLOAD} bytes over {RXBUF}-byte buffers took {completed} \
-             completions, so nothing was split"
-        );
-        let mut carried = Vec::new();
-        for slot in 1..u64::from(completed) {
-            let (hdr, body) = delivered(&mem, used, slot, data, RXBUF);
-            assert_eq!(hdr.op, OP_RW);
-            assert_eq!(
-                hdr.len as usize,
-                body.len(),
-                "the header of packet {slot} describes {} bytes but {} landed",
-                hdr.len,
-                body.len()
-            );
-            assert!(body.len() <= RXBUF as usize - HDR_LEN);
-            carried.extend_from_slice(&body);
-        }
-        assert_eq!(
-            carried.len(),
-            PAYLOAD,
-            "every byte the host wrote reached the guest"
-        );
-        assert!(carried.iter().all(|&b| b == b'x'));
-    }
-
     // An RX chain that never clears NEXT is refused. Its segments would repeat
     // one descriptor as many times as the queue has entries.
     #[test]
@@ -1552,7 +1377,7 @@ mod tests {
         mem.write_u16(BASE + 14, 0).unwrap();
         let chain = pop(&mut dev, &mem, RX_QUEUE, avail, 0);
         assert_eq!(
-            Active::rx_chain(&mem, chain),
+            RxChain::new(&mem, chain).map(|chain| chain.segments),
             None,
             "a cycle yields no segments"
         );
@@ -1561,7 +1386,7 @@ mod tests {
         mem.write_u16(BASE + 12, VIRTQ_DESC_F_WRITE).unwrap();
         let chain = pop(&mut dev, &mem, RX_QUEUE, avail, 0);
         assert_eq!(
-            Active::rx_chain(&mem, chain),
+            RxChain::new(&mem, chain).map(|chain| chain.segments),
             Some(vec![(BASE + 0x4000, 4140)])
         );
     }
@@ -1619,90 +1444,6 @@ mod tests {
         assert_rx_buffer_goes_back_empty(|data| (data, HDR_LEN as u32 - 1, VIRTQ_DESC_F_WRITE));
     }
 
-    // A buffer with room for a header and nothing else is left for the guest to
-    // repost, rather than split into a packet that carries no payload.
-    // `split_pending` would take `keep = 0`, deliver an RW header describing an
-    // empty payload and push the whole of the original back to the front of the
-    // queue, so every buffer the guest posted would be consumed and not one
-    // payload byte would move.
-    #[test]
-    fn buffer_that_holds_only_a_header_carries_no_payload() {
-        const BASE: u64 = 0x4000_0000;
-        let mem = mem_of(0x8000);
-        let mut dev = Fixture::new();
-        let (desc, avail, used, data) = (BASE, BASE + 0x200, BASE + 0x400, BASE + 0x1000);
-        program_rx_buffers(&mut dev, &mem, (desc, avail, used, data), 4, HDR_LEN as u32);
-
-        let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_connection(dev_side).unwrap();
-        dev.connect(&mem, port); // REQUEST is header-only and fits exactly
-        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 1, "the REQUEST landed");
-
-        dev.host_data(&mem, port, b"payload");
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            1,
-            "no buffer is completed for a packet none of them can carry"
-        );
-        assert_eq!(
-            dev.muxer.pending.len(),
-            1,
-            "the packet waits for a buffer with room for a payload"
-        );
-    }
-
-    // A guest that splits the header off into its own descriptor still gets the
-    // whole packet: the RX walker follows the chain the way the transmit walker
-    // always has.
-    #[test]
-    fn chained_rx_buffer_receives_the_whole_packet() {
-        const BASE: u64 = 0x4000_0000;
-        const BODY: usize = 900;
-
-        let mem = mem_of(0x8000);
-        let mut dev = Fixture::new();
-        let (desc, avail, used, data) = (BASE, BASE + 0x200, BASE + 0x400, BASE + 0x1000);
-
-        // Two chains of two descriptors each: a 44-byte header buffer and a
-        // 4096-byte body buffer, as pre-6.4 Linux posts them.
-        for i in 0..2u64 {
-            let (hd, bd) = (desc + i * 32, desc + i * 32 + 16);
-            let base = data + i * 0x2000;
-            mem.write_u64(hd, base).unwrap();
-            mem.write_u32(hd + 8, HDR_LEN as u32).unwrap();
-            mem.write_u16(hd + 12, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT)
-                .unwrap();
-            mem.write_u16(hd + 14, (i * 2 + 1) as u16).unwrap();
-            mem.write_u64(bd, base + HDR_LEN as u64).unwrap();
-            mem.write_u32(bd + 8, 4096).unwrap();
-            mem.write_u16(bd + 12, 2).unwrap();
-            mem.write_u16(bd + 14, 0).unwrap();
-            mem.write_u16(avail + 4 + i * 2, (i * 2) as u16).unwrap();
-        }
-        mem.write_u16(avail + 2, 2).unwrap();
-        set_ready_queue(&mut dev, &mem, RX_QUEUE, desc, avail, used);
-
-        let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_connection(dev_side).unwrap();
-        dev.connect(&mem, port); // REQUEST takes the first chain
-        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
-        dev.host_data(&mem, port, &vec![b'y'; BODY]);
-
-        let entry = used + 4 + 8;
-        assert_eq!(mem.read_u32(entry).unwrap(), 2, "the second chain was used");
-        assert_eq!(
-            mem.read_u32(entry + 4).unwrap() as usize,
-            HDR_LEN + BODY,
-            "header and body both landed"
-        );
-        let mut buf = vec![0u8; HDR_LEN + BODY];
-        mem.read(data + 0x2000, &mut buf).unwrap();
-        let h = Hdr::parse(&buf).unwrap();
-        assert_eq!((h.op, h.len as usize), (OP_RW, BODY));
-        assert!(buf[HDR_LEN..].iter().all(|&b| b == b'y'));
-    }
-
     const BASE: u64 = 0x4000_0000;
     /// A receive buffer the size a Linux guest posts.
     const RXBUF: u32 = (HDR_LEN + RX_BUFFER_PAYLOAD) as u32;
@@ -1726,24 +1467,6 @@ mod tests {
             &credit_packet(OP_RESPONSE, port, buf_alloc, 0),
         );
         (dev, port, peer)
-    }
-
-    /// Feeds `port` host bytes 8 KiB at a time, the way the worker reads them,
-    /// until the muxer wants no more.
-    ///
-    /// # Panics
-    ///
-    /// Panics once more than `HOST_BACKLOG_MAX` went in and the muxer still
-    /// wants more.
-    fn fill_until_stalled(dev: &mut Fixture, mem: &GuestRam, port: u32) {
-        let mut queued = 0;
-        loop {
-            assert!(queued < HOST_BACKLOG_MAX, "the backlog has no bound");
-            queued += 8192;
-            if dev.host_data(mem, port, &[0u8; 8192]) {
-                return;
-            }
-        }
     }
 
     /// Returns the headers of the packets in used slots `1..`.
@@ -1827,84 +1550,6 @@ mod tests {
             delivered_hdrs(&mem).last().map(|hdr| hdr.op),
             Some(OP_CREDIT_UPDATE)
         );
-    }
-
-    // A Linux guest resets a connection whose RW packets overrun its
-    // buf_alloc. The guest then sees ENOBUFS and the host EPIPE.
-    #[test]
-    fn host_data_waits_for_the_guests_credit() {
-        let mem = mem_of(0x10000);
-        let (mut dev, port, _peer) = fixture_with_connection(&mem, 8192);
-
-        assert!(!dev.host_data(&mem, port, &[b'z'; 12000]));
-        assert_eq!(
-            delivered_since_request(&mem),
-            [(OP_RW, 4096), (OP_RW, 4096)],
-            "only the 8 KiB the guest has room for went out"
-        );
-
-        // The guest consumed those 8 KiB.
-        transmit(
-            &mut dev,
-            &mem,
-            &credit_packet(OP_CREDIT_UPDATE, port, 8192, 8192),
-        );
-        assert_eq!(
-            delivered_since_request(&mem),
-            [(OP_RW, 4096), (OP_RW, 4096), (OP_RW, 12000 - 8192)]
-        );
-    }
-
-    // Without the stop a guest that grants no credit makes hvi buffer all that
-    // the host writes.
-    #[test]
-    fn full_backlog_stops_the_read_until_the_guest_takes_bytes() {
-        let mem = mem_of(0x10000);
-        let (mut dev, port, _peer) = fixture_with_connection(&mem, 0);
-
-        fill_until_stalled(&mut dev, &mem, port);
-        assert!(delivered_since_request(&mem).is_empty());
-        assert!(!dev.muxer.wants_host_data(port), "read on without credit");
-
-        transmit(
-            &mut dev,
-            &mem,
-            &credit_packet(OP_CREDIT_UPDATE, port, GUEST_BUF_ALLOC, 0),
-        );
-        assert!(!delivered_since_request(&mem).is_empty());
-        assert!(
-            dev.muxer.wants_host_data(port),
-            "taking backlog left the read stopped"
-        );
-    }
-
-    // The host closing its end must not drop the bytes the guest has no credit
-    // for yet.
-    #[test]
-    fn host_close_delivers_the_backlog_before_the_shutdown() {
-        let mem = mem_of(0x10000);
-        let (mut dev, port, peer) = fixture_with_connection(&mem, 4096);
-
-        assert!(!dev.host_data(&mem, port, &[b'q'; 6000]));
-        close(peer);
-        assert!(
-            !dev.record_host_eof(&mem, port),
-            "a full close read as half"
-        );
-        assert!(dev.muxer.connections.contains_key(&port));
-        assert_eq!(delivered_since_request(&mem), [(OP_RW, 4096)]);
-
-        transmit(
-            &mut dev,
-            &mem,
-            &credit_packet(OP_CREDIT_UPDATE, port, 4096, 4096),
-        );
-        assert_eq!(
-            delivered_since_request(&mem),
-            [(OP_RW, 4096), (OP_RW, 6000 - 4096), (OP_SHUTDOWN, 0)]
-        );
-        assert_eq!(last_delivered(&mem).flags, SHUTDOWN_BOTH);
-        assert!(!dev.muxer.connections.contains_key(&port));
     }
 
     #[test]
@@ -2041,47 +1686,6 @@ mod tests {
         );
     }
 
-    // A guest write after a full host close used to reset the connection
-    // while host bytes still waited for the guest, which then read a short
-    // input and a plain EOF.
-    #[test]
-    fn guest_write_after_the_host_has_gone_keeps_the_backlog() {
-        let mem = mem_of(0x10000);
-        let (mut dev, port, peer) = fixture_with_connection(&mem, 4096);
-        assert!(!dev.host_data(&mem, port, &[b'q'; 6000]));
-        close(peer);
-
-        // The guest still advertises its 4 KiB, so the write grants nothing.
-        transmit(
-            &mut dev,
-            &mem,
-            &guest_packet(OP_RW, port, (4096, 0), b"echo"),
-        );
-        dev.record_host_eof(&mem, port);
-        assert!(
-            dev.muxer.connections.contains_key(&port),
-            "the backlog was dropped"
-        );
-
-        // The guest consumed the first 4 KiB.
-        transmit(
-            &mut dev,
-            &mem,
-            &credit_packet(OP_CREDIT_UPDATE, port, 4096, 4096),
-        );
-        let got = delivered_since_request(&mem);
-        let host_bytes: usize = got
-            .iter()
-            .filter(|&&(op, _)| op == OP_RW)
-            .map(|&(_, n)| n)
-            .sum();
-        assert_eq!(host_bytes, 6000);
-        assert_eq!(got.last(), Some(&(OP_RST, 0)));
-        assert!(!dev.muxer.connections.contains_key(&port));
-    }
-
-    // A guest that wrote and closed used to lose what the host socket had not
-    // taken yet, and the host read a clean EOF.
     #[test]
     fn guest_close_waits_for_the_host_to_take_its_bytes() {
         let mem = mem_of(0x1000);
@@ -2225,45 +1829,8 @@ mod tests {
             .count()
     }
 
-    // A guest `shutdown(SHUT_WR)` used to end both directions. The host could
-    // no longer write, and the guest was never told.
-    #[test]
-    fn guest_shut_wr_keeps_host_bytes_flowing_to_the_guest() {
-        let mem = mem_of(0x10000);
-        let (mut dev, port, mut peer) = fixture_with_connection(&mem, GUEST_BUF_ALLOC);
-        transmit(&mut dev, &mem, &packet(OP_RW, port, b"req"));
-        transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(
-            dev.muxer.connections.contains_key(&port),
-            "both directions ended"
-        );
-        assert_eq!(recv(&mut peer, 3).as_deref(), Some(&b"req"[..]));
-        assert_eq!(
-            peer.read(&mut [0u8; 1]).unwrap(),
-            0,
-            "the host did not see EOF"
-        );
-
-        // The host writes after the guest's half-close, and the guest gets it.
-        peer.write_all(b"answer").unwrap();
-        assert!(!dev.host_data(&mem, port, b"answer"));
-        assert_eq!(
-            delivered_since_request(&mem).last(),
-            Some(&(OP_RW, 6)),
-            "the host bytes did not reach the guest"
-        );
-
-        // The host closes too, so the connection ends without a reset.
-        close(peer);
-        dev.record_host_eof(&mem, port);
-        assert_eq!(last_delivered(&mem).op, OP_SHUTDOWN);
-        assert_eq!(last_delivered(&mem).flags, SHUTDOWN_BOTH);
-        assert!(!dev.muxer.connections.contains_key(&port));
-        assert_eq!(resets_delivered(&mem), 0);
-    }
-
-    // A guest that half-closed first still gets every host byte. The write half
-    // shuts down only once the host socket has taken the guest's tail.
+    // The host stream's write half shuts down only once the host socket has
+    // taken the guest's tail.
     #[test]
     fn guest_shut_wr_waits_for_the_host_to_take_the_tail() {
         let mem = mem_of(0x1000);
@@ -2279,40 +1846,6 @@ mod tests {
             "the host did not see EOF"
         );
         assert!(dev.muxer.connections.contains_key(&port));
-    }
-
-    // A host `shutdown(SHUT_WR)` used to reach the guest as a shutdown of both
-    // directions, so the guest's reply failed with EPIPE.
-    #[test]
-    fn host_shut_wr_lets_the_guest_reply() {
-        let mem = mem_of(0x10000);
-        let (mut dev, port, mut peer) = fixture_with_connection(&mem, GUEST_BUF_ALLOC);
-        transmit(&mut dev, &mem, &packet(OP_RW, port, b"hi"));
-        assert_eq!(recv(&mut peer, 2).as_deref(), Some(&b"hi"[..]));
-        assert!(!dev.host_data(&mem, port, b"REQ\n"));
-        peer.shutdown(Shutdown::Write).unwrap();
-        dev.record_host_eof(&mem, port);
-        assert_eq!(
-            delivered_since_request(&mem),
-            [(OP_CREDIT_UPDATE, 0), (OP_RW, 4), (OP_SHUTDOWN, 0)]
-        );
-        // The guest takes this header's credit, and a zero would stop the reply
-        // below in a real guest.
-        let shutdown = last_delivered(&mem);
-        assert_eq!((shutdown.flags, shutdown.fwd_cnt), (SHUTDOWN_SEND, 2));
-        assert!(
-            dev.muxer.connections.contains_key(&port),
-            "the host end was dropped"
-        );
-
-        transmit(&mut dev, &mem, &packet(OP_RW, port, b"REPLY 4\n"));
-        assert_eq!(recv(&mut peer, 8).as_deref(), Some(&b"REPLY 4\n"[..]));
-
-        transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(!dev.muxer.connections.contains_key(&port));
-        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
-        assert_eq!(last_delivered(&mem).op, OP_RST, "the guest close waits 8 s");
-        assert_eq!(resets_delivered(&mem), 1);
     }
 
     // Both sides shut down their sends, so neither direction carries more. The
@@ -2366,63 +1899,6 @@ mod tests {
         assert_eq!(resets_delivered(&mem), 0);
     }
 
-    // A read stopped at a full backlog stays stopped too.
-    #[test]
-    fn guest_shut_rd_keeps_a_stopped_read_stopped() {
-        let mem = mem_of(0x10000);
-        let (mut dev, port, _peer) = fixture_with_connection(&mem, 0);
-        fill_until_stalled(&mut dev, &mem, port);
-        transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_RCV));
-        assert!(dev.muxer.connections[&port].backlog.is_empty());
-        assert!(!dev.muxer.wants_host_data(port), "the read goes on");
-
-        transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(!dev.muxer.connections.contains_key(&port));
-    }
-
-    // A guest that closed while its last bytes still waited for the host kept
-    // the reader gate closed. A host that writes before it reads then blocked
-    // in its write and never got to those bytes.
-    #[test]
-    fn guest_close_with_a_tail_keeps_reading_host_bytes() {
-        let mem = mem_of(0x1000);
-        let (mut dev, port, mut peer, filled) = host_socket_full();
-        transmit(&mut dev, &mem, &packet(OP_RW, port, b"tail"));
-        transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(
-            dev.muxer.connections.contains_key(&port),
-            "the tail was dropped"
-        );
-        assert!(
-            !dev.host_data(&mem, port, b"more"),
-            "the read of host bytes stops"
-        );
-        assert!(dev.muxer.connections[&port].backlog.is_empty());
-
-        assert!(recv(&mut peer, filled).is_some());
-        assert!(!dev.send_to_host(&mem, port), "the connection did not end");
-        assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"tail"[..]));
-        assert!(!dev.muxer.connections.contains_key(&port));
-    }
-
-    // A read stopped after a guest `SHUT_RD` goes on once the guest sends
-    // nothing more either.
-    #[test]
-    fn guest_close_after_shut_rd_resumes_the_read() {
-        let mem = mem_of(0x1000);
-        let (mut dev, port, _peer, _filled) = host_socket_full();
-        transmit(&mut dev, &mem, &packet(OP_RW, port, b"tail"));
-        transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_RCV));
-        assert!(dev.host_data(&mem, port, b"more"), "the read goes on");
-
-        transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(
-            dev.muxer.connections.contains_key(&port),
-            "the tail was dropped"
-        );
-        assert!(dev.muxer.wants_host_data(port), "the read stays stopped");
-    }
-
     // A connection dropped while the host is half open, as on a device reset,
     // gives the host its EOF.
     #[test]
@@ -2464,27 +1940,6 @@ mod tests {
         assert_eq!(delivered_hdrs(&mem).len(), 1);
     }
 
-    // The host closes while the guest still reads its backlog. The shutdown
-    // after the last byte says so, rather than leaving it to the watch.
-    #[test]
-    fn host_close_while_the_backlog_drains_goes_out_with_the_shutdown() {
-        let mem = mem_of(0x10000);
-        let (mut dev, port, peer) = fixture_with_connection(&mem, 4096);
-        assert!(!dev.host_data(&mem, port, &[b'q'; 6000]));
-        peer.shutdown(Shutdown::Write).unwrap();
-        assert!(dev.record_host_eof(&mem, port), "the host is half open");
-        close(peer);
-
-        transmit(
-            &mut dev,
-            &mem,
-            &credit_packet(OP_CREDIT_UPDATE, port, 4096, 4096),
-        );
-        let last = last_delivered(&mem);
-        assert_eq!((last.op, last.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
-        assert!(!dev.muxer.connections.contains_key(&port));
-    }
-
     #[test]
     fn peer_hung_up_tells_a_half_close_from_a_full_close() {
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -2510,162 +1965,114 @@ mod tests {
         h.to_bytes().to_vec()
     }
 
-    /// Returns the `(id, len)` of used slot `u`.
-    fn used_entry(mem: &GuestRam, used: u64, u: u64) -> (u32, u32) {
-        let entry = used + 4 + u * 8;
-        (
-            mem.read_u32(entry).unwrap(),
-            mem.read_u32(entry + 4).unwrap(),
-        )
+    /// Returns a muxer with one connection in `state`, and the socket's peer.
+    fn muxer_with(state: ConnectionState) -> (Muxer, u32, UnixStream) {
+        let mut muxer = Muxer::new();
+        let (ours, peer) = UnixStream::pair().unwrap();
+        let port = muxer.add_connection(ours).unwrap();
+        let connection = muxer.connections.get_mut(&port).unwrap();
+        connection.state = state;
+        connection.peer_buf_alloc = GUEST_BUF_ALLOC;
+        (muxer, port, peer)
     }
 
-    /// Returns a device with three RX buffers and a connected connection on the
-    /// returned port.
-    ///
-    /// The connection's `OP_REQUEST` takes buffer 0.
-    fn connected_with_three_buffers(mem: &GuestRam) -> (Fixture, u32, UnixStream) {
-        let mut dev = Fixture::new();
-        program_rx_buffers(&mut dev, mem, RINGS, 3, RXBUF);
-        let (dev_side, peer) = UnixStream::pair().unwrap();
-        let port = dev.add_connection(dev_side).unwrap();
-        dev.connect(mem, port);
-        dev.muxer.handle_packet(&packet(OP_RESPONSE, port, &[]));
-        (dev, port, peer)
-    }
-
+    // Host bytes written before the guest answers stay in the socket.
     #[test]
-    fn rx_buffer_outside_guest_ram_is_returned_and_the_packet_kept() {
-        let (desc, _, used, data) = RINGS;
-        let mem = mem_of(0x8_0000);
-        let (mut dev, port, _peer) = connected_with_three_buffers(&mem);
-        // Buffer 1 now points past the end of guest RAM.
-        mem.write_u64(desc + 16, BASE + 0x10_0000).unwrap();
-
-        dev.host_data(&mem, port, b"intact");
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
-        assert_eq!(used_entry(&mem, used, 1), (1, 0), "returned empty");
-        let (hdr, body) = delivered(&mem, used, 2, data, RXBUF);
-        assert_eq!((hdr.op, hdr.len), (OP_RW, 6));
-        assert_eq!(body, b"intact");
-        assert!(dev.muxer.pending.is_empty());
-    }
-
-    #[test]
-    fn packet_waits_while_every_rx_buffer_is_outside_guest_ram() {
-        let (desc, avail, used, data) = RINGS;
-        let mem = mem_of(0x8_0000);
-        let (mut dev, port, _peer) = connected_with_three_buffers(&mem);
-        mem.write_u64(desc + 16, BASE + 0x10_0000).unwrap();
-        mem.write_u64(desc + 32, BASE + 0x20_0000).unwrap();
-
-        dev.host_data(&mem, port, b"intact");
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
-        assert_eq!(used_entry(&mem, used, 1), (1, 0));
-        assert_eq!(used_entry(&mem, used, 2), (2, 0));
-        assert_eq!(dev.muxer.pending.len(), 1, "the packet is still queued");
-
-        // The guest reposts buffer 1 inside guest RAM.
-        post_rx_buffer(&mem, desc, avail, 1, data + 0x4000);
-        dev.notify(&mem, RX_QUEUE);
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 4);
-        let (id, len) = used_entry(&mem, used, 3);
-        assert_eq!((id, len as usize), (1, HDR_LEN + 6));
-        let mut buf = vec![0u8; HDR_LEN + 6];
-        mem.read(data + 0x4000, &mut buf).unwrap();
-        assert_eq!(Hdr::parse(&buf).unwrap().op, OP_RW);
-        assert_eq!(&buf[HDR_LEN..], b"intact");
-        assert!(dev.muxer.pending.is_empty());
-    }
-
-    // A packet longer than the bad buffer is not cut to its size: the buffer
-    // is rejected before anything is popped, so the packet reaches the next
-    // good buffer whole.
-    #[test]
-    fn long_packet_reaches_the_next_buffer_whole() {
-        const SMALL: u32 = HDR_LEN as u32 + 16;
-        let (desc, _, used, data) = RINGS;
-        let mem = mem_of(0x8_0000);
-        let mut dev = Fixture::new();
-        program_rx_buffers(&mut dev, &mem, RINGS, 3, SMALL);
-        let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_connection(dev_side).unwrap();
-        dev.connect(&mem, port);
-        dev.muxer.handle_packet(&packet(OP_RESPONSE, port, &[]));
-        // Buffer 1 has room for 16 bytes but lies outside guest RAM, and
-        // buffer 2 holds a whole packet.
-        mem.write_u64(desc + 16, BASE + 0x10_0000).unwrap();
-        mem.write_u64(desc + 32, data + 0x4000).unwrap();
-        mem.write_u32(desc + 40, RXBUF).unwrap();
-
-        let sent: Vec<u8> = (0..40u8).collect();
-        dev.host_data(&mem, port, &sent);
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
-        assert_eq!(used_entry(&mem, used, 1), (1, 0));
-        assert_eq!(used_entry(&mem, used, 2), (2, (HDR_LEN + 40) as u32));
-        let mut buf = vec![0u8; HDR_LEN + 40];
-        mem.read(data + 0x4000, &mut buf).unwrap();
-        let hdr = Hdr::parse(&buf).unwrap();
-        assert_eq!((hdr.op, hdr.len), (OP_RW, 40), "whole, not head and tail");
-        assert_eq!(&buf[HDR_LEN..], &sent[..]);
-        assert!(dev.muxer.pending.is_empty());
-    }
-
-    // A header-only buffer outside guest RAM goes back empty like any other
-    // buffer that cannot be written, and the packets behind it flow. It used
-    // to stall the queue through the header-only guard, with nothing logged.
-    #[test]
-    fn header_only_rx_buffer_outside_guest_ram_goes_back_empty() {
-        let (desc, _, used, _) = RINGS;
-        let mem = mem_of(0x8_0000);
-        let mut dev = Fixture::new();
-        program_rx_buffers(&mut dev, &mem, RINGS, 6, RXBUF);
-        let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_connection(dev_side).unwrap();
-        dev.connect(&mem, port);
-        dev.muxer.handle_packet(&packet(OP_RESPONSE, port, &[]));
-        // Buffer 4 is the fifth in line: 44 bytes, outside guest RAM.
-        mem.write_u64(desc + 4 * 16, BASE + 0x10_0000).unwrap();
-        mem.write_u32(desc + 4 * 16 + 8, HDR_LEN as u32).unwrap();
-
-        for _ in 0..4 {
-            dev.host_data(&mem, port, b"x");
+    fn nothing_is_read_before_the_guest_accepts() {
+        for state in [ConnectionState::New, ConnectionState::Offered] {
+            let (muxer, port, _peer) = muxer_with(state);
+            assert_eq!(muxer.read_mode(port), ReadMode::Wait, "{state:?}");
         }
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            6,
-            "the queue did not stall"
-        );
-        assert_eq!(used_entry(&mem, used, 4), (4, 0), "returned empty");
-        assert_eq!(used_entry(&mem, used, 5), (5, (HDR_LEN + 1) as u32));
-        assert!(dev.muxer.pending.is_empty());
     }
 
-    // The check covers the whole buffer, not just the part a packet reaches.
-    // A 2-byte packet fits the 64 bytes in RAM, and the buffer still goes back
-    // empty because the segment behind them lies outside guest RAM.
+    // A read takes no more than the guest has room for, so the guest's receive
+    // buffer is never overrun.
     #[test]
-    fn rx_buffer_with_a_bad_segment_the_packet_does_not_reach_goes_back_empty() {
-        let (desc, _, used, data) = RINGS;
-        let mem = mem_of(0x8_0000);
-        let (mut dev, port, _peer) = connected_with_three_buffers(&mem);
-        // Buffer 1 chains 64 bytes in RAM to 4 KiB outside it.
-        mem.write_u64(desc + 16, data + 0x4000).unwrap();
-        mem.write_u32(desc + 24, 64).unwrap();
-        mem.write_u16(desc + 28, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT)
-            .unwrap();
-        mem.write_u16(desc + 30, 3).unwrap();
-        mem.write_u64(desc + 48, BASE + 0x10_0000).unwrap();
-        mem.write_u32(desc + 56, 4096).unwrap();
-        mem.write_u16(desc + 60, VIRTQ_DESC_F_WRITE).unwrap();
-        mem.write_u16(desc + 62, 0).unwrap();
+    fn read_is_bounded_by_the_guests_credit() {
+        let (mut muxer, port, _peer) = muxer_with(ConnectionState::Connected);
+        assert_eq!(
+            muxer.read_mode(port),
+            ReadMode::Deliver(GUEST_BUF_ALLOC as usize)
+        );
 
-        dev.host_data(&mem, port, b"ab");
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
-        assert_eq!(used_entry(&mem, used, 1), (1, 0), "returned empty");
-        let (hdr, body) = delivered(&mem, used, 2, data, RXBUF);
-        assert_eq!((hdr.op, hdr.len), (OP_RW, 2));
-        assert_eq!(body, b"ab");
-        assert!(dev.muxer.pending.is_empty());
+        let _ = muxer.rw_header(port, 1000);
+        assert_eq!(
+            muxer.read_mode(port),
+            ReadMode::Deliver(GUEST_BUF_ALLOC as usize - 1000)
+        );
+
+        let _ = muxer.rw_header(port, GUEST_BUF_ALLOC as usize - 1000);
+        assert_eq!(muxer.read_mode(port), ReadMode::Wait, "read with no credit");
+
+        // The guest consumed 4096 bytes.
+        muxer.handle_packet(&credit_packet(
+            OP_CREDIT_UPDATE,
+            port,
+            GUEST_BUF_ALLOC,
+            4096,
+        ));
+        assert_eq!(muxer.read_mode(port), ReadMode::Deliver(4096));
+    }
+
+    #[test]
+    fn nothing_is_read_after_the_hosts_last_byte() {
+        let (mut muxer, port, _peer) = muxer_with(ConnectionState::Connected);
+        muxer.record_host_eof(port);
+        assert_eq!(muxer.read_mode(port), ReadMode::Wait);
+    }
+
+    #[test]
+    fn guest_shut_rd_stops_the_read_until_it_sends_nothing_more() {
+        let (mut muxer, port, peer, _filled) = {
+            let (dev, port, peer, filled) = host_socket_full();
+            (dev.muxer, port, peer, filled)
+        };
+        muxer.handle_packet(&packet(OP_RW, port, b"tail"));
+        muxer.handle_packet(&shutdown_from_guest(port, SHUTDOWN_RCV));
+        assert_eq!(muxer.read_mode(port), ReadMode::Wait, "the read goes on");
+
+        muxer.handle_packet(&shutdown_from_guest(port, SHUTDOWN_SEND));
+        assert!(
+            muxer.connections.contains_key(&port),
+            "the tail was dropped"
+        );
+        assert_eq!(muxer.read_mode(port), ReadMode::Discard);
+        close(peer);
+    }
+
+    // The read stops for a guest that receives nothing more and still sends. A
+    // host that closes then is read to its end, or the guest goes on sending
+    // into nothing.
+    #[test]
+    fn host_close_resumes_the_read_for_a_guest_that_receives_nothing_more() {
+        let (mut muxer, port, _peer) = muxer_with(ConnectionState::Connected);
+        muxer.handle_packet(&shutdown_from_guest(port, SHUTDOWN_RCV));
+        assert_eq!(muxer.read_mode(port), ReadMode::Wait);
+
+        muxer.record_host_closed(port);
+        assert_eq!(muxer.read_mode(port), ReadMode::Discard);
+    }
+
+    // A child process holds a copy of every descriptor until it execs. A copy
+    // of a dropped connection's descriptor does not keep the client from
+    // reading the end.
+    #[test]
+    fn client_reads_the_end_while_a_copy_of_the_descriptor_is_open() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let copy = ours.try_clone().unwrap();
+        let mut muxer = Muxer::new();
+        let port = muxer.add_connection(ours).unwrap();
+        theirs.write_all(b"unread").unwrap();
+
+        muxer.remove(port);
+
+        theirs.set_nonblocking(true).unwrap();
+        let mut buffer = [0u8; 16];
+        assert_eq!(theirs.read(&mut buffer).unwrap(), 0);
+        // With the last copy closed, the bytes nobody read do not turn the end
+        // into an error.
+        drop(copy);
+        assert_eq!(theirs.read(&mut buffer).unwrap(), 0);
     }
 
     // A connection dropped before the guest was asked for it leaves the guest
@@ -2680,5 +2087,23 @@ mod tests {
 
         assert_eq!(muxer.len(), 0);
         assert!(!muxer.has_packet());
+    }
+
+    // The counter of host ports wraps after 2^32 connections. A port is also
+    // the token the worker's poll reports a connection by, so a port must
+    // neither fall among the low values the poll's other tokens take nor
+    // repeat one in use.
+    #[test]
+    fn host_ports_wrap_to_the_first_port_and_skip_one_in_use() {
+        let mut muxer = Muxer::new();
+        let first = muxer.next_port;
+        let (kept, _peer) = UnixStream::pair().unwrap();
+        assert_eq!(muxer.add_connection(kept).unwrap(), first);
+
+        muxer.next_port = u32::MAX;
+        let (last, _peer) = UnixStream::pair().unwrap();
+        assert_eq!(muxer.add_connection(last).unwrap(), u32::MAX);
+        let (wrapped, _peer) = UnixStream::pair().unwrap();
+        assert_eq!(muxer.add_connection(wrapped).unwrap(), first + 1);
     }
 }

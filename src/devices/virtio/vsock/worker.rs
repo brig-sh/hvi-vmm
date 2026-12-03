@@ -14,7 +14,7 @@
 
 //! The vsock device's worker thread, and the state it shares with the device.
 
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Token};
 
-use super::muxer::{HostRead, Muxer};
+use super::muxer::{end_stream, host_has_ended, Muxer, ReadMode, RX_BUFFER_PAYLOAD};
 use super::packet::HDR_LEN;
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{worker, DescriptorChain, Queue};
@@ -62,23 +62,31 @@ pub(crate) const BRIDGE_DESCRIPTORS: usize = MAX_HOST_CONNECTIONS * DESCRIPTORS_
 /// a descriptor.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
-/// Guest to device: ceiling on the packet a transmit chain may assemble.
+/// The largest packet a transmit chain may assemble.
 ///
 /// Descriptor lengths are guest-controlled, so without a ceiling the guest
 /// decides how much the host allocates and zeroes for one packet.
 ///
-/// The bound is the guest's own per-packet limit, which Linux spells
-/// `VIRTIO_VSOCK_MAX_PKT_BUF_SIZE`: a guest with credit to spare sends 64 KiB
-/// at a time, and a chain is completed whether or not it gave a packet, so a
-/// packet refused here would look to the guest like a write that succeeded.
+/// The ceiling is the guest's own per-packet limit, which Linux spells
+/// `VIRTIO_VSOCK_MAX_PKT_BUF_SIZE`. A guest with credit to spare sends 64 KiB
+/// at a time. A chain goes on the used ring whether or not it gave a packet, so
+/// a packet refused here looks to the guest like a write that succeeded.
 pub(super) const MAX_TX_PACKET: usize = HDR_LEN + 64 * 1024;
 
-/// The bytes one read of a host socket takes.
-const READ_LEN: usize = 8192;
+/// The most receive chains one read of a host socket fills.
+const READ_CHAINS: usize = 16;
+
+/// The most reads of one host socket in a turn of the worker, so one busy
+/// connection does not hold the others up.
+const READ_BURST: usize = 16;
 
 /// The most connections accepted in a turn of the worker, so a host that
 /// connects without pause does not hold the open connections up.
 const ACCEPT_BURST: usize = 16;
+
+/// How long the end of a run spends on the clients still queued on the agent
+/// socket, so a host that connects without pause does not hold the stop up.
+const FINISH_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The poll's token for the I/O threads' stop.
 const STOP: Token = Token(0);
@@ -138,13 +146,153 @@ impl Active {
             .filter(|buf| buf.len() >= HDR_LEN)
     }
 
-    /// Returns the writable segments of a receive chain, or `None` when the
-    /// chain is incomplete, has a segment outside guest RAM or has less
-    /// writable room than a header.
-    pub(super) fn rx_chain(
-        ram: &GuestRam,
-        mut chain: DescriptorChain<'_>,
-    ) -> Option<Vec<(u64, u32)>> {
+    /// Pops the next well-formed chain off the receive queue in `ram`.
+    ///
+    /// The malformed chains ahead of it go back to the guest empty, at most a
+    /// queue's worth per call. Returns the chain, or `None` when the queue has
+    /// none, and whether a buffer went on the used ring.
+    fn pop_rx(&mut self, ram: &GuestRam) -> (Option<RxChain>, bool) {
+        let Some(rx) = self.queues[usize::from(RX_QUEUE)].as_mut() else {
+            return (None, false);
+        };
+        let mut used = false;
+        for _ in 0..rx.size() {
+            let Some(chain) = rx.pop(ram) else {
+                break;
+            };
+            let head = chain.head_index();
+            if let Some(chain) = RxChain::new(ram, chain) {
+                return (Some(chain), used);
+            }
+            if rx.add_used(ram, head, 0) {
+                used = true;
+                self.malformed_rx = true;
+            }
+        }
+        (None, used)
+    }
+
+    /// Writes `header` and then `payload` into `chain` in `ram` and puts the
+    /// chain on the used ring.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the chain has less room than the two take.
+    fn fill(&mut self, ram: &GuestRam, chain: &RxChain, header: &[u8], payload: &[u8]) {
+        let mut parts = [header, payload];
+        let mut written = 0u32;
+        for &(addr, len) in &chain.segments {
+            let mut addr = addr;
+            let mut room = len as usize;
+            for part in &mut parts {
+                let n = part.len().min(room);
+                if n == 0 {
+                    continue;
+                }
+                // `RxChain::new` checked every segment with the same lookup, so
+                // a failure here is a bug in that check, not a guest's buffer.
+                ram.write(addr, &part[..n])
+                    .expect("a segment of a receive chain should be in guest RAM");
+                *part = &part[n..];
+                addr += n as u64;
+                room -= n;
+                written += n as u32;
+            }
+        }
+        assert!(
+            parts.iter().all(|part| part.is_empty()),
+            "a receive chain should have room for the packet written to it"
+        );
+        if let Some(rx) = self.queues[usize::from(RX_QUEUE)].as_mut() {
+            rx.add_used(ram, chain.head, written);
+        }
+    }
+
+    /// Moves the next control packet `muxer` has into a buffer of the receive
+    /// queue in `ram`.
+    ///
+    /// Returns what became of the packet, and whether a buffer went on the used
+    /// ring.
+    pub(super) fn deliver(&mut self, ram: &GuestRam, muxer: &mut Muxer) -> (Delivery, bool) {
+        let (chain, used) = self.pop_rx(ram);
+        let Some(chain) = chain else {
+            return (Delivery::Refused, used);
+        };
+        match muxer.take_packet() {
+            Some(packet) => {
+                self.fill(ram, &chain, &packet, &[]);
+                (Delivery::Delivered, true)
+            }
+            None => {
+                self.undo_pop(1);
+                (Delivery::Refused, used)
+            }
+        }
+    }
+
+    /// Pops into `chains` up to `most` chains of the receive queue in `ram`
+    /// that have room for host bytes.
+    ///
+    /// The chains are the last ones popped, in order, so
+    /// [`undo_pop`](Self::undo_pop) can put back the ones a read leaves unused.
+    /// The pops stop at a chain that has no room past a header, or at a
+    /// malformed chain after the first chain taken. That chain stays in the
+    /// queue. Returns whether a buffer went on the used ring.
+    fn pop_read_chains(&mut self, ram: &GuestRam, most: usize, chains: &mut Vec<RxChain>) -> bool {
+        chains.clear();
+        let (first, used) = self.pop_rx(ram);
+        let Some(first) = first else {
+            return used;
+        };
+        if first.payload_room() == 0 {
+            self.undo_pop(1);
+            return used;
+        }
+        chains.push(first);
+        while chains.len() < most {
+            let Some(rx) = self.queues[usize::from(RX_QUEUE)].as_mut() else {
+                break;
+            };
+            let Some(chain) = rx.pop(ram) else {
+                break;
+            };
+            match RxChain::new(ram, chain) {
+                Some(chain) if chain.payload_room() > 0 => chains.push(chain),
+                _ => {
+                    rx.undo_pop();
+                    break;
+                }
+            }
+        }
+        used
+    }
+
+    /// Puts the last `count` chains popped off the receive queue back, so the
+    /// next pops return them again.
+    fn undo_pop(&mut self, count: usize) {
+        if let Some(rx) = self.queues[usize::from(RX_QUEUE)].as_mut() {
+            for _ in 0..count {
+                rx.undo_pop();
+            }
+        }
+    }
+}
+
+/// A receive chain popped off the queue.
+pub(super) struct RxChain {
+    /// The index of the chain's head descriptor.
+    head: u16,
+    /// The chain's writable segments, each an address and a length in guest
+    /// RAM.
+    pub(super) segments: Vec<(u64, u32)>,
+}
+
+impl RxChain {
+    /// Returns the receive chain `chain` with its writable segments, or `None`
+    /// when the chain is incomplete, has a segment outside guest RAM or has
+    /// less writable room than a header.
+    pub(super) fn new(ram: &GuestRam, mut chain: DescriptorChain<'_>) -> Option<Self> {
+        let head = chain.head_index();
         let segments: Vec<(u64, u32)> = chain
             .by_ref()
             .filter(|descriptor| descriptor.is_write_only())
@@ -163,80 +311,37 @@ impl Active {
             return None;
         }
         let room: usize = segments.iter().map(|&(_, len)| len as usize).sum();
-        (room >= HDR_LEN).then_some(segments)
+        (room >= HDR_LEN).then_some(Self { head, segments })
     }
 
-    /// Moves the next packet `muxer` has ready into a buffer of the receive
-    /// queue in `ram`.
-    ///
-    /// The muxer has a packet ready, and gives it without a call to the host.
-    /// A packet longer than the buffer is cut, and the rest stays first in
-    /// line.
-    pub(super) fn deliver(&mut self, ram: &GuestRam, muxer: &mut Muxer) -> Delivery {
-        let Some(rx) = self.queues[usize::from(RX_QUEUE)].as_mut() else {
-            return Delivery::default();
-        };
-        let mut used = false;
-        // A malformed buffer goes back to the guest empty, and the packet waits
-        // for the next buffer. At most a queue's worth go back per call.
-        for _ in 0..rx.size() {
-            // No guest RX buffer: keep the packet pending.
-            let Some(chain) = rx.pop(ram) else {
-                break;
-            };
-            let head = chain.head_index();
-            let Some(segments) = Self::rx_chain(ram, chain) else {
-                if rx.add_used(ram, head, 0) {
-                    used = true;
-                    self.malformed_rx = true;
-                }
-                continue;
-            };
-            let cap: usize = segments.iter().map(|&(_, l)| l as usize).sum();
-            // A buffer that holds exactly a header cannot carry a payload:
-            // splitting there would hand the guest a zero-payload RW packet and
-            // push the whole of the original back, consuming every buffer it
-            // posts without moving a byte. Such a head blocks the packets
-            // behind it. As in the NIC's delivery, leave the queue alone rather
-            // than complete it with a partial packet.
-            if muxer.next_packet_len() > cap && cap == HDR_LEN {
-                rx.undo_pop();
-                break;
-            }
-            let packet = muxer.take_packet(cap);
-            let mut off = 0usize;
-            for (addr, len) in segments {
-                if off == packet.len() {
-                    break;
-                }
-                let n = (packet.len() - off).min(len as usize);
-                // `rx_chain` checked every segment with the same lookup, so a
-                // failure here is a bug in that check, not a guest's buffer.
-                ram.write(addr, &packet[off..off + n])
-                    .expect("a segment rx_chain checked should be in guest RAM");
-                off += n;
-            }
-            rx.add_used(ram, head, off as u32);
-            return Delivery {
-                delivered: true,
-                used: true,
-            };
-        }
-        Delivery {
-            delivered: false,
-            used,
-        }
+    /// Returns the room the chain has past a packet header, in bytes.
+    fn payload_room(&self) -> usize {
+        let room: usize = self.segments.iter().map(|&(_, len)| len as usize).sum();
+        room - HDR_LEN
     }
 }
 
-/// What [`Active::deliver`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Delivery {
-    /// Whether a buffer took the packet. When none did, the packet waits for
-    /// the guest's next buffer.
-    pub(super) delivered: bool,
-    /// Whether a buffer went on the used ring.
-    pub(super) used: bool,
+/// How a read of a connection's host socket ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostRead {
+    /// The socket has no more for now, or the connection ended. The poll
+    /// reports the next bytes.
+    Done,
+    /// The socket is not to be read now, as [`Muxer::read_mode`] decides, or
+    /// the guest has no receive buffer. The guest's next packet or receive
+    /// buffer wakes the worker.
+    Blocked,
+    /// The burst is done and the socket may have more.
+    More,
+}
+
+/// What became of a control packet that [`Active::deliver`] was to move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Delivery {
+    /// A receive buffer took the packet.
+    Delivered,
+    /// The guest has no receive buffer, or the muxer has no packet.
+    Refused,
 }
 
 impl Shared {
@@ -247,10 +352,25 @@ impl Shared {
     pub(super) fn wait_for_last_transmit(&self, ram: &GuestRam) {
         self.wait_for_last_pass(|active| active.has_packets(ram), worker::LAST_PASS_TIMEOUT);
     }
+
+    /// Returns what `f` returns for the queues of `activation` in `ram`, under
+    /// the lock, or `None` when the device is no longer in that activation.
+    fn with_active<R>(
+        &self,
+        ram: &GuestRam,
+        activation: Option<u64>,
+        f: impl FnOnce(&mut Active, &GuestRam) -> R,
+    ) -> Option<R> {
+        self.lock()
+            .active
+            .as_mut()
+            .filter(|active| Some(active.activation) == activation)
+            .map(|active| f(active, ram))
+    }
 }
 
-/// The thread that serves the vsock device's queues, accepts the connections
-/// on the agent socket and relays each to the guest's agent.
+/// The thread that serves the vsock device's queues, accepts the connections on
+/// the agent socket and relays each to the guest's agent.
 ///
 /// It never takes the transport's device lock.
 pub(crate) struct Worker {
@@ -276,13 +396,22 @@ pub(crate) struct Worker {
     /// The connections whose host socket may have bytes the worker has not
     /// read.
     readable_ports: Vec<u32>,
+    /// The port the next turn starts its reads from.
+    read_turn: u32,
+    /// The buffer every read of a host socket goes through.
+    read_buffer: Box<[u8]>,
+    /// The receive chains popped for the read in progress.
+    read_chains: Vec<RxChain>,
     /// The connections whose host socket reported room since the last turn.
     writable_ports: Vec<u32>,
+    /// The connections whose host shut down its write half or closed its end
+    /// since the last turn.
+    finished_ports: Vec<u32>,
     /// The connections whose host closed its end, or whose socket reported an
     /// error, since the last turn.
     closed_ports: Vec<u32>,
     /// Whether a malformed receive buffer was reported, so only the first is.
-    malformed_rx_reported: bool,
+    malformed_reported: bool,
     /// The clients accepted while the device was being reset, which wait for
     /// the next activation.
     parked: Vec<UnixStream>,
@@ -294,6 +423,16 @@ pub(crate) struct Worker {
     bound_refusal_reported: bool,
     /// Whether a failed relay was reported since the last one that succeeded.
     relay_failure_reported: bool,
+}
+
+impl Drop for Worker {
+    /// Takes the unread bytes off the sockets of the parked clients, with
+    /// [`end_stream`].
+    fn drop(&mut self) {
+        for stream in &self.parked {
+            end_stream(stream);
+        }
+    }
 }
 
 impl Worker {
@@ -320,9 +459,13 @@ impl Worker {
             accepting: false,
             accept_retry: None,
             readable_ports: Vec::new(),
+            read_turn: 0,
+            read_buffer: vec![0; READ_CHAINS * RX_BUFFER_PAYLOAD].into_boxed_slice(),
+            read_chains: Vec::with_capacity(READ_CHAINS),
             writable_ports: Vec::new(),
+            finished_ports: Vec::new(),
             closed_ports: Vec::new(),
-            malformed_rx_reported: false,
+            malformed_reported: false,
             parked: Vec::new(),
             accept_failure_reported: false,
             bound_refusal_reported: false,
@@ -356,7 +499,32 @@ impl Worker {
         while self.wait(&mut events, more) {
             more = self.serve();
         }
+        self.finish();
+    }
+
+    /// Ends the worker's run: drops every connection, and accepts and closes
+    /// the clients still queued on the agent socket, for up to
+    /// [`FINISH_TIMEOUT`].
+    ///
+    /// A client left in the backlog of a listener that closes has its
+    /// connection reset. One that is accepted first, and closed with nothing
+    /// unread, reads the end of the stream.
+    fn finish(&mut self) {
         self.muxer.clear();
+        let deadline = Instant::now() + FINISH_TIMEOUT;
+        while Instant::now() < deadline {
+            match self.listener.accept() {
+                Ok((stream, _)) => end_stream(&stream),
+                // The client has gone already, or a signal came.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                    ) => {}
+                // The backlog is empty, or the host refuses a descriptor.
+                Err(_) => break,
+            }
+        }
     }
 
     /// Watches the I/O threads' stop and the queues' wakes.
@@ -377,11 +545,10 @@ impl Worker {
         Ok(())
     }
 
-    /// Waits for work, without limit unless `more` says the last turn left
-    /// some or an accept is to be tried again, and notes what the poll
-    /// reports.
+    /// Waits for the poll as long as [`timeout`](Self::timeout) allows, and
+    /// notes what it reports.
     ///
-    /// Returns `false` at the stop of the run.
+    /// Returns `false` at the I/O threads' stop.
     ///
     /// # Panics
     ///
@@ -411,6 +578,9 @@ impl Worker {
                     }
                     if event.is_writable() {
                         self.writable_ports.push(port);
+                    }
+                    if event.is_read_closed() {
+                        self.finished_ports.push(port);
                     }
                     if event.is_write_closed() || event.is_error() {
                         self.closed_ports.push(port);
@@ -446,11 +616,15 @@ impl Worker {
     ///
     /// It takes the guest's packets first and hands them to the muxer, which
     /// writes to the host sockets. That ends a last pass. It then writes what
-    /// the host sockets have room for, accepts, and moves the host's bytes to
-    /// the guest.
+    /// the host sockets have room for, accepts, and reads the host sockets into
+    /// the guest's receive buffers. Control packets go to the guest before and
+    /// after the reads.
     pub(super) fn serve(&mut self) -> bool {
-        self.follow_activation();
+        // The pending last pass is read before the activation. A pass asked for
+        // after this point is for an activation the turn may not follow yet,
+        // and the next turn ends it.
         let last_pass = self.shared.pending_last_pass();
+        self.follow_activation();
         let (mut used, more_to_send) = self.transmit();
         if let Some(pass) = last_pass {
             self.shared.end_last_pass(pass);
@@ -458,38 +632,33 @@ impl Worker {
         for port in std::mem::take(&mut self.writable_ports) {
             self.muxer.send_to_host(port);
         }
+        // A finished host's end is found by a read, or by a probe while the
+        // guest has no credit or no receive buffer.
+        for port in std::mem::take(&mut self.finished_ports) {
+            self.muxer.record_host_finished(port);
+            self.readable_ports.push(port);
+        }
         // A host that shut down only its write half and then closed its end
-        // sends no byte to say so. One that closed while the guest takes
-        // nothing is read to its end.
+        // sends no byte to say so. Only the poll reports the close.
         for port in std::mem::take(&mut self.closed_ports) {
             self.muxer.record_host_closed(port);
             self.readable_ports.push(port);
         }
         let more_to_accept = self.accept();
         used |= self.fill_rx();
-        self.read_hosts();
+        let (read_used, more_to_read) = self.read_hosts();
+        used |= read_used;
         used |= self.fill_rx();
-        // The fill made room in the backlogs. A connection that still has no
-        // room waits for the guest's credit or receive buffers, which wake the
-        // worker.
-        let more_to_read = self
-            .readable_ports
-            .iter()
-            .any(|&port| self.muxer.wants_host_data(port));
-        // A malformed buffer went on the used ring, so the lock is taken here.
-        let malformed = used && {
-            let state = self.shared.lock();
-            state
-                .active
-                .as_ref()
-                .filter(|active| Some(active.activation) == self.activation)
-                .is_some_and(|active| {
+        // A malformed buffer always goes on the used ring, so its flag is read
+        // only when the interrupt is raised, under the same lock.
+        let malformed = used
+            && self
+                .with_active(|active, _| {
                     active.interrupt.signal_used_buffer();
                     active.malformed_rx
                 })
-        };
-        if malformed && !self.malformed_rx_reported {
-            self.malformed_rx_reported = true;
+                .unwrap_or(false);
+        if malformed && !std::mem::replace(&mut self.malformed_reported, true) {
             stderrln!(
                 "{LOG_PREFIX} virtio-vsock: a receive buffer is malformed or lies outside guest \
                  RAM; it goes back to the guest empty, and later ones are not reported"
@@ -513,6 +682,7 @@ impl Worker {
         self.muxer.clear();
         self.readable_ports.clear();
         self.writable_ports.clear();
+        self.finished_ports.clear();
         self.closed_ports.clear();
         let fd = self.listener.as_raw_fd();
         if self.activation.is_some() {
@@ -560,57 +730,48 @@ impl Worker {
         let mut used = false;
         let mut left = None;
         loop {
-            let packet = {
-                let mut state = self.shared.lock();
-                let Some(active) = state
-                    .active
-                    .as_mut()
-                    .filter(|active| Some(active.activation) == self.activation)
-                else {
-                    return (used, false);
-                };
-                let Some(size) = active.queues[usize::from(TX_QUEUE)]
+            let taken = self.with_active(|active, ram| {
+                let size = active.queues[usize::from(TX_QUEUE)]
                     .as_ref()
-                    .map(Queue::size)
-                else {
-                    return (used, false);
-                };
+                    .map(Queue::size)?;
                 let left = left.get_or_insert(size);
                 if *left == 0 {
-                    return (used, active.has_packets(&self.ram));
+                    return Some(Err(active.has_packets(ram)));
                 }
                 *left -= 1;
-                let Some((packet, on_used_ring)) = active.take_transmitted(&self.ram) else {
-                    return (used, false);
-                };
-                used |= on_used_ring;
-                packet
-            };
-            if let Some(packet) = packet {
-                self.muxer.handle_packet(&packet);
+                active.take_transmitted(ram).map(Ok)
+            });
+            match taken.flatten() {
+                Some(Ok((packet, on_used_ring))) => {
+                    used |= on_used_ring;
+                    if let Some(packet) = packet {
+                        self.muxer.handle_packet(&packet);
+                    }
+                }
+                Some(Err(more)) => return (used, more),
+                None => return (used, false),
             }
         }
     }
 
-    /// Moves the muxer's packets into the receive queue, as far as the queue
-    /// has buffers, and returns whether a buffer went on the used ring.
+    /// Moves the muxer's control packets into the receive queue, as far as the
+    /// queue has buffers.
     ///
-    /// The muxer frames each packet with no lock held, since that can end a
-    /// connection. The lock is held only for the copy into guest RAM.
+    /// Returns whether a buffer went on the used ring.
     fn fill_rx(&mut self) -> bool {
         let mut used = false;
         while self.muxer.has_packet() {
-            let mut state = self.shared.lock();
-            let Some(active) = state
-                .active
-                .as_mut()
-                .filter(|active| Some(active.activation) == self.activation)
-            else {
+            let muxer = &mut self.muxer;
+            let delivery = self
+                .shared
+                .with_active(&self.ram, self.activation, |active, ram| {
+                    active.deliver(ram, muxer)
+                });
+            let Some((delivery, buffer_used)) = delivery else {
                 break;
             };
-            let delivery = active.deliver(&self.ram, &mut self.muxer);
-            used |= delivery.used;
-            if !delivery.delivered {
+            used |= buffer_used;
+            if delivery == Delivery::Refused {
                 break;
             }
         }
@@ -682,6 +843,7 @@ impl Worker {
                     self.bound
                 );
             }
+            end_stream(&stream);
             return;
         }
         self.bound_refusal_reported = false;
@@ -705,11 +867,11 @@ impl Worker {
         let port = self.muxer.add_connection(stream)?;
         let fd = self
             .muxer
-            .stream_fd(port)
-            .expect("a connection just added should be there");
+            .stream(port)
+            .expect("a connection just added should be there")
+            .as_raw_fd();
         let token = Token(port as usize);
         if let Err(e) = self.register(fd, token, Interest::READABLE | Interest::WRITABLE) {
-            // The guest was not asked for it yet, so it hears nothing.
             self.muxer.remove(port);
             return Err(e);
         }
@@ -717,19 +879,163 @@ impl Worker {
         Ok(())
     }
 
-    /// Reads each host socket that may have bytes into its connection's
-    /// backlog, and keeps the ones whose read stopped before the socket was
-    /// empty.
-    fn read_hosts(&mut self) {
-        let mut buf = [0u8; READ_LEN];
+    /// Reads each host socket that may have bytes into the guest's receive
+    /// buffers.
+    ///
+    /// The sockets the poll will not report again stay on the list: those the
+    /// guest takes nothing from now, and those whose burst is done. Returns
+    /// whether a buffer went on the used ring, and whether a burst is done with
+    /// more to read.
+    ///
+    /// Each turn starts one connection after the one the last turn started
+    /// with, so a connection with much to send does not take every receive
+    /// buffer of every turn.
+    fn read_hosts(&mut self) -> (bool, bool) {
         let mut ports = std::mem::take(&mut self.readable_ports);
         ports.sort_unstable();
         ports.dedup();
-        ports.retain(|&port| match self.muxer.read_host(port, &mut buf) {
-            HostRead::Stalled => true,
-            HostRead::Drained | HostRead::Ended => false,
+        let first = ports.partition_point(|&port| port < self.read_turn);
+        ports.rotate_left(first);
+        if let Some(&port) = ports.first() {
+            self.read_turn = port.wrapping_add(1);
+        }
+        let mut used = false;
+        let mut more = false;
+        ports.retain(|&port| {
+            let (read_used, read) = self.read_host(port);
+            used |= read_used;
+            more |= read == HostRead::More;
+            read != HostRead::Done
         });
         self.readable_ports = ports;
+        (used, more)
+    }
+
+    /// Reads the host socket of `port` into the guest's receive buffers,
+    /// without waiting, until the socket has no more, the guest takes no more
+    /// or [`READ_BURST`] reads are done.
+    ///
+    /// Returns whether a buffer went on the used ring, and how the read ended.
+    ///
+    /// A read takes no more than the guest has credit and receive buffers for.
+    /// The buffers are popped under the lock, and the socket is read into the
+    /// worker's buffer with no lock held. The bytes then go to guest RAM under
+    /// the lock again, unless the device was reset in between. The first read
+    /// pops one buffer, and a read that filled its buffers pops up to
+    /// [`READ_CHAINS`] for the next.
+    fn read_host(&mut self, port: u32) -> (bool, HostRead) {
+        let mut used = false;
+        let mut most = 1;
+        for _ in 0..READ_BURST {
+            let credit = match self.muxer.read_mode(port) {
+                ReadMode::Probe if self.muxer.stream(port).is_some_and(host_has_ended) => {
+                    self.muxer.record_host_eof(port);
+                    return (used, HostRead::Done);
+                }
+                ReadMode::Probe | ReadMode::Wait => {
+                    let ended = self.muxer.stream(port).is_none();
+                    return (
+                        used,
+                        if ended {
+                            HostRead::Done
+                        } else {
+                            HostRead::Blocked
+                        },
+                    );
+                }
+                ReadMode::Discard => match self.read_socket(port, self.read_buffer.len()) {
+                    None => return (used, HostRead::Done),
+                    Some(0) => {
+                        self.muxer.record_host_eof(port);
+                        return (used, HostRead::Done);
+                    }
+                    Some(_) => continue,
+                },
+                ReadMode::Deliver(credit) => credit,
+            };
+            let mut chains = std::mem::take(&mut self.read_chains);
+            let popped =
+                self.with_active(|active, ram| active.pop_read_chains(ram, most, &mut chains));
+            used |= popped.unwrap_or(false);
+            if chains.is_empty() {
+                self.read_chains = chains;
+                // No buffer holds a host byte, so no read finds the end of a
+                // host that sends nothing more.
+                if self.muxer.is_host_finished(port)
+                    && self.muxer.stream(port).is_some_and(host_has_ended)
+                {
+                    self.muxer.record_host_eof(port);
+                    return (used, HostRead::Done);
+                }
+                return (used, HostRead::Blocked);
+            }
+            let room: usize = chains.iter().map(RxChain::payload_room).sum();
+            let room = room.min(credit).min(self.read_buffer.len());
+            let read = self.read_socket(port, room);
+            let len = read.unwrap_or(0);
+            let muxer = &mut self.muxer;
+            let buffer = &self.read_buffer[..len];
+            let delivered = self
+                .shared
+                .with_active(&self.ram, self.activation, |active, ram| {
+                    let mut rest = buffer;
+                    let mut filled = 0;
+                    for chain in &chains {
+                        if rest.is_empty() {
+                            break;
+                        }
+                        let (payload, tail) = rest.split_at(rest.len().min(chain.payload_room()));
+                        let header = muxer.rw_header(port, payload.len());
+                        active.fill(ram, chain, &header, payload);
+                        rest = tail;
+                        filled += 1;
+                    }
+                    active.undo_pop(chains.len() - filled);
+                    filled > 0
+                });
+            used |= delivered.unwrap_or(false);
+            chains.clear();
+            self.read_chains = chains;
+            match read {
+                None => return (used, HostRead::Done),
+                Some(0) => {
+                    self.muxer.record_host_eof(port);
+                    return (used, HostRead::Done);
+                }
+                Some(len) => most = if len == room { READ_CHAINS } else { 1 },
+            }
+            // The device was reset under the read, and the worker's next turn
+            // drops the connection.
+            if delivered.is_none() {
+                return (used, HostRead::Done);
+            }
+        }
+        (used, HostRead::More)
+    }
+
+    /// Reads up to `len` bytes of the host socket of `port` into the worker's
+    /// buffer, without waiting.
+    ///
+    /// Returns the number of bytes read, which is 0 at the end of the stream or
+    /// when the read fails, or `None` when the socket has none for now or the
+    /// connection is gone.
+    fn read_socket(&mut self, port: u32, len: usize) -> Option<usize> {
+        let mut stream = self.muxer.stream(port)?;
+        loop {
+            match stream.read(&mut self.read_buffer[..len]) {
+                Ok(read) => return Some(read),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
+                Err(_) => return Some(0),
+            }
+        }
+    }
+
+    /// Returns what `f` returns for the queues of the activation the worker
+    /// follows, under the lock, or `None` when the device is no longer in that
+    /// activation.
+    fn with_active<R>(&mut self, f: impl FnOnce(&mut Active, &GuestRam) -> R) -> Option<R> {
+        self.shared.with_active(&self.ram, self.activation, f)
     }
 }
 
@@ -741,11 +1047,10 @@ mod tests {
     use std::path::PathBuf;
 
     use super::super::device::bind;
-    use super::super::muxer::{HOST_BACKLOG_MAX, RX_BUFFER_PAYLOAD};
     use super::super::packet::*;
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, Rings};
-    use crate::devices::virtio::{QUEUE_MAX_SIZE, VIRTQ_DESC_F_WRITE};
+    use crate::devices::virtio::{QUEUE_MAX_SIZE, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::teardown::StopSource;
 
     /// The first address of guest RAM.
@@ -766,8 +1071,14 @@ mod tests {
         ram: Arc<GuestRam>,
         /// The first address of the activation's rings and buffers.
         base: u64,
+        /// The size of each receive buffer.
+        rx_size: u64,
+        /// The receive buffers made available so far.
+        rx_posted: u16,
         /// The used receive buffers taken so far.
         rx_seen: u16,
+        /// The receive buffers that came back with nothing written.
+        returned_empty: usize,
         /// The transmit chains made available so far.
         tx_sent: u16,
     }
@@ -782,24 +1093,61 @@ mod tests {
         const TX_USED: u64 = 0xa400;
         const TX_DATA: u64 = 0xb000;
 
-        /// Returns a guest whose rings are at `base`, with every receive
-        /// buffer posted.
+        /// Returns a guest whose rings are at `base`, with eight receive
+        /// buffers of the size a Linux guest posts.
         fn new(ram: &Arc<GuestRam>, base: u64) -> Self {
-            for i in 0..u64::from(RING) {
-                let descriptor = base + Self::RX_DESC + i * 16;
-                ram.write_u64(descriptor, base + Self::RX_DATA + i * RXBUF)
-                    .unwrap();
-                ram.write_u32(descriptor + 8, RXBUF as u32).unwrap();
-                ram.write_u16(descriptor + 12, VIRTQ_DESC_F_WRITE).unwrap();
-                ram.write_u16(descriptor + 14, 0).unwrap();
+            Self::with_buffers(ram, base, RXBUF, false)
+        }
+
+        /// Returns a guest whose rings are at `base`, with receive buffers of
+        /// `size` bytes posted.
+        ///
+        /// With `split_header` it posts four, each a chain of a descriptor for
+        /// the header and one for the payload, as Linux before 6.4 does.
+        /// Otherwise it posts eight of one descriptor each.
+        fn with_buffers(ram: &Arc<GuestRam>, base: u64, size: u64, split_header: bool) -> Self {
+            assert!(size <= RXBUF);
+            let count = if split_header { RING / 2 } else { RING };
+            let describe = |index: u64, addr: u64, len: u64, flags: u16, next: u64| {
+                let descriptor = base + Self::RX_DESC + index * 16;
+                ram.write_u64(descriptor, addr).unwrap();
+                ram.write_u32(descriptor + 8, len as u32).unwrap();
+                ram.write_u16(descriptor + 12, flags).unwrap();
+                ram.write_u16(descriptor + 14, next as u16).unwrap();
+            };
+            for i in 0..u64::from(count) {
+                let buffer = base + Self::RX_DATA + i * size;
+                if split_header {
+                    let header = HDR_LEN as u64;
+                    let payload = u64::from(count) + i;
+                    describe(
+                        i,
+                        buffer,
+                        header,
+                        VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+                        payload,
+                    );
+                    describe(
+                        payload,
+                        buffer + header,
+                        size - header,
+                        VIRTQ_DESC_F_WRITE,
+                        0,
+                    );
+                } else {
+                    describe(i, buffer, size, VIRTQ_DESC_F_WRITE, 0);
+                }
                 ram.write_u16(base + Self::RX_AVAIL + 4 + i * 2, i as u16)
                     .unwrap();
             }
-            ram.write_u16(base + Self::RX_AVAIL + 2, RING).unwrap();
+            ram.write_u16(base + Self::RX_AVAIL + 2, count).unwrap();
             Self {
                 ram: Arc::clone(ram),
                 base,
+                rx_size: size,
+                rx_posted: count,
                 rx_seen: 0,
+                returned_empty: 0,
                 tx_sent: 0,
             }
         }
@@ -844,8 +1192,10 @@ mod tests {
                 .unwrap();
         }
 
-        /// Returns the packets the device delivered since the last call, and
-        /// posts their buffers again.
+        /// Returns the packets the device delivered since the last call.
+        ///
+        /// Each used buffer is posted again. One that came back empty is
+        /// counted in `returned_empty`.
         fn take_received(&mut self) -> Vec<(Hdr, Vec<u8>)> {
             let used = self.ram.read_u16(self.base + Self::RX_USED + 2).unwrap();
             let mut packets = Vec::new();
@@ -853,21 +1203,27 @@ mod tests {
                 let entry = self.base + Self::RX_USED + 4 + u64::from(self.rx_seen % RING) * 8;
                 let id = u64::from(self.ram.read_u32(entry).unwrap());
                 let len = self.ram.read_u32(entry + 4).unwrap() as usize;
-                let mut packet = vec![0u8; len];
-                self.ram
-                    .read(self.base + Self::RX_DATA + id * RXBUF, &mut packet)
-                    .unwrap();
-                let header = Hdr::parse(&packet).expect("a delivered packet has a header");
-                packets.push((header, packet[HDR_LEN..].to_vec()));
-                let posted = RING.wrapping_add(self.rx_seen);
+                if len == 0 {
+                    self.returned_empty += 1;
+                } else {
+                    let mut packet = vec![0u8; len];
+                    self.ram
+                        .read(self.base + Self::RX_DATA + id * self.rx_size, &mut packet)
+                        .unwrap();
+                    let header =
+                        Hdr::parse(&packet).expect("a delivered packet should have a header");
+                    assert_eq!(header.len as usize, len - HDR_LEN, "the header's length");
+                    packets.push((header, packet[HDR_LEN..].to_vec()));
+                }
                 self.ram
                     .write_u16(
-                        self.base + Self::RX_AVAIL + 4 + u64::from(posted % RING) * 2,
+                        self.base + Self::RX_AVAIL + 4 + u64::from(self.rx_posted % RING) * 2,
                         id as u16,
                     )
                     .unwrap();
+                self.rx_posted = self.rx_posted.wrapping_add(1);
                 self.ram
-                    .write_u16(self.base + Self::RX_AVAIL + 2, posted.wrapping_add(1))
+                    .write_u16(self.base + Self::RX_AVAIL + 2, self.rx_posted)
                     .unwrap();
                 self.rx_seen = self.rx_seen.wrapping_add(1);
             }
@@ -875,8 +1231,23 @@ mod tests {
         }
     }
 
-    /// Returns a packet from the guest's agent to host port `port`, which
-    /// advertises `credit` as `(buf_alloc, fwd_cnt)`.
+    /// Returns `len` bytes that differ from one place to the next, so a lost or
+    /// reordered byte shows.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Returns the payloads of the `OP_RW` packets in `packets`, joined.
+    fn host_bytes(packets: &[(Hdr, Vec<u8>)]) -> Vec<u8> {
+        packets
+            .iter()
+            .filter(|(header, _)| header.op == OP_RW)
+            .flat_map(|(_, body)| body.iter().copied())
+            .collect()
+    }
+
+    /// Returns a packet of `op` from the guest's agent to host port `port`,
+    /// with `credit` as its `(buf_alloc, fwd_cnt)`.
     fn guest_packet(op: u16, port: u32, flags: u32, credit: (u32, u32), body: &[u8]) -> Vec<u8> {
         let header = Hdr {
             src_cid: GUEST_CID,
@@ -913,8 +1284,6 @@ mod tests {
         }
     }
 
-    /// A worker on a bound agent socket, its device's shared state, and the
-    /// guest's side of the activation in force.
     /// Closes `stream` so that its other end sees the close at once.
     ///
     /// A child process that another test starts holds a copy of every
@@ -923,6 +1292,27 @@ mod tests {
     fn close(stream: UnixStream) {
         let _ = stream.shutdown(Shutdown::Both);
     }
+    /// Returns whether `client` reads the end of its stream now.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stream ends in an error, as one that was reset does.
+    fn reads_end(client: &mut UnixStream) -> bool {
+        client.set_nonblocking(true).unwrap();
+        let mut buffer = [0u8; 8192];
+        loop {
+            match client.read(&mut buffer) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => panic!("the stream ended in an error: {e}"),
+            }
+        }
+    }
+
+    /// A worker on a bound agent socket, its device's shared state, and the
+    /// guest's side of the activation in force.
     struct Fixture {
         worker: Worker,
         shared: Arc<Shared>,
@@ -935,10 +1325,17 @@ mod tests {
     }
 
     impl Fixture {
-        /// Returns a worker on a new agent socket, named after `name`, with the
-        /// device activated once.
-        #[allow(clippy::disallowed_methods)]
+        /// Returns a fixture whose worker is on a new agent socket, named after
+        /// `name`, with the device activated once by a guest that
+        /// [`Guest::new`] describes.
         fn new(name: &str) -> Self {
+            Self::with_buffers(name, RXBUF, false)
+        }
+
+        /// Returns a fixture as [`new`](Self::new) does, activated by a guest
+        /// that [`Guest::with_buffers`] describes.
+        #[allow(clippy::disallowed_methods)]
+        fn with_buffers(name: &str, size: u64, split_header: bool) -> Self {
             let path =
                 std::env::temp_dir().join(format!("hvi-vsock-{name}-{}", std::process::id()));
             let _ = std::fs::remove_file(&path);
@@ -952,7 +1349,7 @@ mod tests {
             let worker = Worker::new(listener, &ram, &shared).unwrap();
             let stop = StopSource::new().unwrap();
             worker.watch(&stop.token()).unwrap();
-            let guest = Guest::new(&ram, BASE);
+            let guest = Guest::with_buffers(&ram, BASE, size, split_header);
             let mut fixture = Self {
                 worker,
                 shared,
@@ -963,13 +1360,18 @@ mod tests {
                 path,
                 _stop: stop,
             };
-            fixture.activate(BASE);
+            fixture.activate_guest();
             fixture
         }
 
         /// Activates the device with new rings at `base`, as a driver does.
         fn activate(&mut self, base: u64) {
             self.guest = Guest::new(&self.ram, base);
+            self.activate_guest();
+        }
+
+        /// Activates the device with the guest's rings.
+        fn activate_guest(&mut self) {
             self.activations += 1;
             self.shared.activate(Some(Active {
                 queues: self.guest.queues(),
@@ -1006,8 +1408,53 @@ mod tests {
             self.step();
         }
 
-        /// Connects a client, has the guest accept it with `buf_alloc` of
-        /// credit, and returns the client with its host port.
+        /// Returns the packets the guest takes as `client` writes `data` from
+        /// `written` on, until a round moves nothing.
+        ///
+        /// Each round writes what the socket takes, steps the worker and has
+        /// the guest take what arrived. The guest's buffers are posted again as
+        /// it takes them, so only its credit holds the host's bytes back.
+        fn feed(
+            &mut self,
+            client: &mut UnixStream,
+            data: &[u8],
+            written: &mut usize,
+        ) -> Vec<(Hdr, Vec<u8>)> {
+            client.set_nonblocking(true).unwrap();
+            let mut taken = Vec::new();
+            for _ in 0..10_000 {
+                let before = *written;
+                while *written < data.len() {
+                    match client.write(&data[*written..]) {
+                        Ok(n) => *written += n,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => panic!("the host's write failed: {e}"),
+                    }
+                }
+                self.step();
+                let packets = self.guest.take_received();
+                if packets.is_empty() && *written == before {
+                    return taken;
+                }
+                taken.extend(packets);
+            }
+            panic!("the host's bytes never stopped moving");
+        }
+
+        /// Has the guest grant credit for `taken` bytes consumed, with a
+        /// receive buffer of `buf_alloc`.
+        fn grant(&mut self, port: u32, buf_alloc: u32, taken: usize) {
+            self.send(&guest_packet(
+                OP_CREDIT_UPDATE,
+                port,
+                0,
+                (buf_alloc, taken as u32),
+                &[],
+            ));
+        }
+
+        /// Returns a new client and its host port, after the guest accepts it
+        /// with `buf_alloc` of credit.
         fn accept_client(&mut self, buf_alloc: u32) -> (UnixStream, u32) {
             let client = self.connect();
             self.step();
@@ -1045,12 +1492,12 @@ mod tests {
         assert_eq!(read_ready(&mut client), (b"pong".to_vec(), false));
     }
 
-    // The poll reports a socket's bytes once. A read that stops at a full
-    // backlog has to go on when the guest grants credit, with no new byte from
-    // the host to report.
+    // The poll reports a socket's bytes once. A read that stops for want of
+    // credit has to go on when the guest grants some, with no new byte from the
+    // host to report.
     #[test]
     fn stalled_read_resumes_on_credit_alone() {
-        const TOTAL: usize = 4 * HOST_BACKLOG_MAX;
+        const TOTAL: usize = 256 * 1024;
         let mut fixture = Fixture::new("stalled");
         let (mut client, port) = fixture.accept_client(RX_BUFFER_PAYLOAD as u32);
 
@@ -1231,8 +1678,42 @@ mod tests {
         assert_eq!(fixture.worker.muxer.len(), BOUND);
     }
 
-    // More than `ACCEPT_BURST` clients queue at once. The worker takes them
-    // over several turns and loses none.
+    // A client past the bound wrote its request before hvi closed it. It reads
+    // the end of the stream, as a client the guest refused does.
+    #[test]
+    fn client_past_the_bound_that_wrote_reads_the_end() {
+        let mut fixture = Fixture::new("bound-wrote");
+        fixture.worker.bound = 1;
+        let _first = fixture.connect();
+        fixture.step();
+        let mut past = fixture.connect();
+        past.write_all(b"request").unwrap();
+
+        fixture.step();
+
+        assert_eq!(fixture.worker.muxer.len(), 1);
+        assert!(reads_end(&mut past));
+    }
+
+    // A client that wrote is accepted while the guest resets the device, and
+    // the VM stops before the device is activated again.
+    #[test]
+    fn parked_client_that_wrote_reads_the_end_when_the_worker_is_dropped() {
+        let mut fixture = Fixture::new("parked-wrote");
+        fixture.step();
+        let mut client = fixture.connect();
+        client.write_all(b"request").unwrap();
+        assert!(fixture.worker.wait(&mut fixture.events, true));
+        fixture.worker.follow_activation();
+        fixture.shared.reset();
+        fixture.worker.accept();
+        assert_eq!(fixture.worker.parked.len(), 1);
+
+        drop(fixture);
+
+        assert!(reads_end(&mut client));
+    }
+
     #[test]
     fn burst_of_clients_is_accepted_over_turns() {
         const CLIENTS: usize = 3 * ACCEPT_BURST + 1;
@@ -1277,6 +1758,378 @@ mod tests {
         });
     }
 
+    // Every exec has this shape: the client writes its request as soon as it
+    // connects, before the guest's agent has answered.
+    #[test]
+    fn host_bytes_before_the_guests_answer_arrive_after_it() {
+        let mut fixture = Fixture::new("early");
+        let mut client = fixture.connect();
+        client.write_all(b"early").unwrap();
+        fixture.step();
+        let request = fixture.guest.take_received();
+        assert_eq!(request.len(), 1, "only the REQUEST before the answer");
+        assert_eq!(request[0].0.op, OP_REQUEST);
+        assert!(!fixture.worker.serve(), "the worker spins on the wait");
+
+        let port = request[0].0.src_port;
+        fixture.send(&guest_packet(
+            OP_RESPONSE,
+            port,
+            0,
+            (GUEST_BUF_ALLOC, 0),
+            &[],
+        ));
+        assert_eq!(host_bytes(&fixture.guest.take_received()), b"early");
+    }
+
+    #[test]
+    fn host_bytes_span_small_receive_buffers() {
+        const SIZE: u64 = 2048;
+        let mut fixture = Fixture::with_buffers("small", SIZE, false);
+        let (mut client, _port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        let data = pattern(12_000);
+        let taken = fixture.feed(&mut client, &data, &mut 0);
+        assert!(taken
+            .iter()
+            .all(|(_, body)| body.len() <= SIZE as usize - HDR_LEN));
+        assert_eq!(host_bytes(&taken), data);
+    }
+
+    // Linux before 6.4 posts the header and the payload as two descriptors.
+    #[test]
+    fn split_receive_buffers_take_host_bytes() {
+        let mut fixture = Fixture::with_buffers("split", RXBUF, true);
+        let (mut client, _port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        let data = pattern(3 * RX_BUFFER_PAYLOAD + 100);
+        let taken = fixture.feed(&mut client, &data, &mut 0);
+        assert_eq!(host_bytes(&taken), data);
+    }
+
+    // A buffer that holds exactly a header cannot carry a payload. It takes the
+    // control packets, and the host's bytes wait in the socket.
+    #[test]
+    fn header_only_receive_buffers_get_no_host_bytes() {
+        let mut fixture = Fixture::with_buffers("header-only", HDR_LEN as u64, false);
+        let (mut client, port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        fixture.guest.take_received();
+        client.write_all(b"waits").unwrap();
+        fixture.step();
+        assert!(
+            fixture.guest.take_received().is_empty(),
+            "a header-only buffer was used for the host's bytes"
+        );
+        assert!(!fixture.worker.serve(), "the worker spins on the buffers");
+        assert_eq!(fixture.guest.returned_empty, 0);
+        assert!(fixture.worker.muxer.connections.contains_key(&port));
+    }
+
+    // A Linux guest resets a connection that overruns its receive buffer, so a
+    // read never takes more than the guest has room for, however many buffers
+    // it posted.
+    #[test]
+    fn reads_stay_within_the_guests_credit_and_put_back_unfilled_buffers() {
+        const CREDIT: usize = 6000;
+        let mut fixture = Fixture::new("credit");
+        let (mut client, port) = fixture.accept_client(CREDIT as u32);
+        let data = pattern(20_000);
+        let mut written = 0;
+        let mut taken = Vec::new();
+        while taken.len() < data.len() {
+            let round = host_bytes(&fixture.feed(&mut client, &data, &mut written));
+            let left = data.len() - taken.len();
+            assert_eq!(round.len(), left.min(CREDIT), "at {} bytes", taken.len());
+            assert!(!fixture.worker.serve(), "the worker spins without credit");
+            taken.extend(round);
+            fixture.grant(port, CREDIT as u32, taken.len());
+        }
+        assert_eq!(taken, data);
+
+        // A read pops more buffers than a short credit fills, and puts back the
+        // ones it leaves. With credit for all eight, eight packets arrive
+        // before the guest posts any again.
+        fixture.grant(port, GUEST_BUF_ALLOC, taken.len());
+        fixture.guest.take_received();
+        let mut arrived = 0;
+        for _ in 0..100 {
+            let _ = client.write(&[0u8; RX_BUFFER_PAYLOAD]);
+            fixture.step();
+            let used = fixture.ram.read_u16(BASE + Guest::RX_USED + 2).unwrap();
+            arrived = used.wrapping_sub(fixture.guest.rx_seen);
+            if arrived == RING {
+                break;
+            }
+        }
+        assert_eq!(arrived, RING, "a read lost receive buffers");
+    }
+
+    // With every receive buffer used and none posted again, the host's bytes
+    // wait in the socket, and the worker waits for the guest.
+    #[test]
+    fn host_bytes_wait_for_a_receive_buffer() {
+        let mut fixture = Fixture::new("no-buffer");
+        let (mut client, _port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        client.set_nonblocking(true).unwrap();
+        let data = pattern(16 * RX_BUFFER_PAYLOAD);
+        let mut written = 0;
+        // `accept_client` posted the REQUEST's buffer again, so all eight
+        // buffers are available. This loop posts none again.
+        loop {
+            match client.write(&data[written..]) {
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("the host's write failed: {e}"),
+            }
+            fixture.step();
+            if written == data.len() {
+                break;
+            }
+        }
+        assert!(!fixture.worker.serve(), "the worker spins without a buffer");
+        let mut taken = host_bytes(&fixture.guest.take_received());
+        assert!(
+            taken.len() <= 8 * RX_BUFFER_PAYLOAD,
+            "more packets than buffers"
+        );
+
+        // `take_received` above posted the buffers again, and the guest
+        // notifies the worker.
+        fixture.shared.wake(RX_QUEUE).signal();
+        taken.extend(host_bytes(&fixture.feed(&mut client, &data, &mut written)));
+        assert_eq!(taken, data);
+    }
+
+    // A read pops several buffers at once. A malformed buffer ends that run,
+    // stays in the queue and goes back empty at the next pop. The bytes on both
+    // sides of it keep their order.
+    #[test]
+    fn malformed_buffer_amid_a_read_goes_back_empty() {
+        let mut fixture = Fixture::new("malformed");
+        let (mut client, _port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        // The REQUEST took buffer 0 and the guest posted it again, behind the
+        // seven others. Buffer 3 is the third the next reads pop.
+        let descriptor = BASE + Guest::RX_DESC + 3 * 16;
+        fixture.ram.write_u64(descriptor, BASE - 0x1000).unwrap();
+        let data = pattern(6 * RX_BUFFER_PAYLOAD);
+        let taken = fixture.feed(&mut client, &data, &mut 0);
+        assert_eq!(host_bytes(&taken), data);
+        assert!(fixture.guest.returned_empty >= 1, "the buffer was kept");
+    }
+
+    // The host's close must not drop the bytes the guest has no credit for yet.
+    // The shutdown after the last of them carries both flags.
+    #[test]
+    fn host_close_delivers_every_byte_before_the_shutdown() {
+        let mut fixture = Fixture::new("close");
+        let (mut client, port) = fixture.accept_client(RX_BUFFER_PAYLOAD as u32);
+        let data = pattern(6000);
+        let mut written = 0;
+        let first = fixture.feed(&mut client, &data, &mut written);
+        assert_eq!(written, data.len());
+        assert_eq!(host_bytes(&first).len(), RX_BUFFER_PAYLOAD);
+        close(client);
+        fixture.step();
+        assert!(
+            fixture.guest.take_received().is_empty(),
+            "a shutdown before the bytes"
+        );
+        assert!(fixture.worker.muxer.connections.contains_key(&port));
+
+        fixture.grant(port, RX_BUFFER_PAYLOAD as u32, RX_BUFFER_PAYLOAD);
+        let rest = fixture.guest.take_received();
+        let mut taken = host_bytes(&first);
+        taken.extend(host_bytes(&rest));
+        assert_eq!(taken, data);
+        let last = &rest.last().expect("the guest should receive a shutdown").0;
+        assert_eq!((last.op, last.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
+        assert!(!fixture.worker.muxer.connections.contains_key(&port));
+    }
+
+    // A guest write after a full host close must not reset the connection while
+    // host bytes still wait for the guest. The guest would read a short input
+    // and a plain EOF.
+    #[test]
+    fn guest_write_after_the_host_has_gone_keeps_the_unread_bytes() {
+        let mut fixture = Fixture::new("gone");
+        let (mut client, port) = fixture.accept_client(RX_BUFFER_PAYLOAD as u32);
+        let data = pattern(6000);
+        let mut written = 0;
+        let mut taken = host_bytes(&fixture.feed(&mut client, &data, &mut written));
+        assert_eq!(written, data.len());
+        close(client);
+
+        // The guest still advertises its 4 KiB, so the write grants nothing.
+        fixture.send(&guest_packet(
+            OP_RW,
+            port,
+            0,
+            (RX_BUFFER_PAYLOAD as u32, 0),
+            b"echo",
+        ));
+        assert!(
+            fixture.worker.muxer.connections.contains_key(&port),
+            "the unread bytes were dropped"
+        );
+        let between = fixture.guest.take_received();
+        assert!(host_bytes(&between).is_empty());
+
+        fixture.grant(port, RX_BUFFER_PAYLOAD as u32, RX_BUFFER_PAYLOAD);
+        let rest = fixture.guest.take_received();
+        taken.extend(host_bytes(&rest));
+        assert_eq!(taken, data);
+        assert_eq!(
+            rest.last().expect("the guest should receive a reset").0.op,
+            OP_RST
+        );
+        assert!(!fixture.worker.muxer.connections.contains_key(&port));
+    }
+
+    #[test]
+    fn guest_shut_wr_keeps_host_bytes_flowing_to_the_guest() {
+        let mut fixture = Fixture::new("shut-wr");
+        let (mut client, port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        fixture.send(&guest_packet(OP_RW, port, 0, (GUEST_BUF_ALLOC, 0), b"req"));
+        fixture.send(&guest_packet(
+            OP_SHUTDOWN,
+            port,
+            SHUTDOWN_SEND,
+            (GUEST_BUF_ALLOC, 0),
+            &[],
+        ));
+        assert!(
+            fixture.worker.muxer.connections.contains_key(&port),
+            "both directions ended"
+        );
+        assert_eq!(read_ready(&mut client), (b"req".to_vec(), true));
+        fixture.guest.take_received();
+
+        let taken = fixture.feed(&mut client, b"answer", &mut 0);
+        assert_eq!(host_bytes(&taken), b"answer");
+
+        // The host closes too, so the connection ends without a reset.
+        close(client);
+        fixture.step();
+        let end = fixture.guest.take_received();
+        assert_eq!(end.len(), 1);
+        assert_eq!((end[0].0.op, end[0].0.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
+        assert!(!fixture.worker.muxer.connections.contains_key(&port));
+    }
+
+    // A host `shutdown(SHUT_WR)` reaches the guest as a shutdown of the host's
+    // sends only. A shutdown of both directions fails the guest's reply with
+    // EPIPE.
+    #[test]
+    fn host_shut_wr_lets_the_guest_reply() {
+        let mut fixture = Fixture::new("host-shut-wr");
+        let (mut client, port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        fixture.send(&guest_packet(OP_RW, port, 0, (GUEST_BUF_ALLOC, 0), b"hi"));
+        assert_eq!(read_ready(&mut client), (b"hi".to_vec(), false));
+        let mut seen = fixture.guest.take_received();
+
+        client.write_all(b"REQ\n").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        fixture.step();
+        seen.extend(fixture.guest.take_received());
+        let ops: Vec<_> = seen
+            .iter()
+            .map(|(header, body)| (header.op, body.len()))
+            .collect();
+        assert_eq!(ops, [(OP_CREDIT_UPDATE, 0), (OP_RW, 4), (OP_SHUTDOWN, 0)]);
+        // The guest takes this header's credit, and a zero would stop the reply
+        // below in a real guest.
+        let shutdown = &seen.last().unwrap().0;
+        assert_eq!((shutdown.flags, shutdown.fwd_cnt), (SHUTDOWN_SEND, 2));
+        assert!(
+            fixture.worker.muxer.connections.contains_key(&port),
+            "the host end was dropped"
+        );
+
+        fixture.send(&guest_packet(
+            OP_RW,
+            port,
+            0,
+            (GUEST_BUF_ALLOC, 4),
+            b"REPLY 4\n",
+        ));
+        assert_eq!(read_ready(&mut client), (b"REPLY 4\n".to_vec(), false));
+
+        fixture.send(&guest_packet(
+            OP_SHUTDOWN,
+            port,
+            SHUTDOWN_BOTH,
+            (GUEST_BUF_ALLOC, 4),
+            &[],
+        ));
+        assert!(!fixture.worker.muxer.connections.contains_key(&port));
+        assert!(read_ready(&mut client).1, "the host saw no end");
+        let end = fixture.guest.take_received();
+        assert_eq!(
+            end.last().expect("the guest should receive a reset").0.op,
+            OP_RST,
+            "no reset, so the guest's close waits for its timeout"
+        );
+    }
+
+    #[test]
+    fn guest_shut_rd_gets_no_host_bytes_and_keeps_writing() {
+        let mut fixture = Fixture::new("shut-rd-writes");
+        let (mut client, port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        fixture.send(&guest_packet(
+            OP_SHUTDOWN,
+            port,
+            SHUTDOWN_RCV,
+            (GUEST_BUF_ALLOC, 0),
+            &[],
+        ));
+        fixture.guest.take_received();
+        let taken = fixture.feed(&mut client, b"more", &mut 0);
+        assert!(host_bytes(&taken).is_empty());
+        assert!(
+            !fixture.worker.serve(),
+            "the worker spins on the unread bytes"
+        );
+
+        fixture.send(&guest_packet(
+            OP_RW,
+            port,
+            0,
+            (GUEST_BUF_ALLOC, 0),
+            b"still",
+        ));
+        assert_eq!(read_ready(&mut client), (b"still".to_vec(), false));
+    }
+
+    // A connection with much to send finds a receive buffer free before the
+    // others do. Without turns it would take every buffer of every turn, and
+    // the others would wait until it had sent everything.
+    #[test]
+    fn connections_take_turns_at_the_receive_buffers() {
+        let mut fixture = Fixture::new("turns");
+        let (mut first, first_port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        let (mut second, second_port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        fixture.guest.take_received();
+        // Each has more to send than two rounds of the guest's eight buffers
+        // carry.
+        let data = pattern(32 * RX_BUFFER_PAYLOAD);
+        for client in [&mut first, &mut second] {
+            client.set_nonblocking(true).unwrap();
+            let _ = client.write(&data);
+        }
+
+        let mut ports = Vec::new();
+        for _ in 0..2 {
+            fixture.step();
+            ports.extend(
+                fixture
+                    .guest
+                    .take_received()
+                    .iter()
+                    .map(|(header, _)| header.src_port),
+            );
+        }
+        assert!(ports.contains(&first_port), "the first got no turn");
+        assert!(ports.contains(&second_port), "the second got no turn");
+    }
+
     // The guest resets the device while the worker is in a turn, after the
     // worker looked at the activation and before it accepts. The client it
     // accepts then is one the agent of the next activation has to be asked
@@ -1307,10 +2160,88 @@ mod tests {
         assert_eq!(read_ready(&mut client), (Vec::new(), false));
     }
 
-    // A second activation with a malformed receive buffer prints nothing more:
-    // the report says that later ones are not reported.
+    // A client writes its request before the guest refuses the connection. The
+    // client reads the end of the stream, not an error: the bytes nobody read
+    // are taken off the socket before it closes.
     #[test]
-    fn malformed_receive_buffer_is_reported_once_for_the_run() {
+    fn client_that_wrote_reads_the_end_when_the_guest_refuses() {
+        let mut fixture = Fixture::new("refused-wrote");
+        let mut client = fixture.connect();
+        client.write_all(b"request").unwrap();
+        fixture.step();
+        let request = fixture.guest.take_received();
+        assert_eq!(request[0].0.op, OP_REQUEST);
+        let port = request[0].0.src_port;
+
+        fixture.send(&guest_packet(OP_RST, port, 0, (0, 0), &[]));
+
+        assert_eq!(fixture.worker.muxer.len(), 0);
+        assert!(reads_end(&mut client));
+    }
+
+    #[test]
+    fn client_reads_the_end_when_the_guest_resets_with_bytes_waiting() {
+        let mut fixture = Fixture::new("reset-waiting");
+        let (mut client, port) = fixture.accept_client(4);
+        let data = pattern(1000);
+        let mut written = 0;
+        let taken = fixture.feed(&mut client, &data, &mut written);
+        assert_eq!(taken.iter().map(|(_, body)| body.len()).sum::<usize>(), 4);
+
+        fixture.send(&guest_packet(OP_RST, port, 0, (4, 4), &[]));
+
+        assert_eq!(fixture.worker.muxer.len(), 0);
+        assert!(reads_end(&mut client));
+    }
+
+    #[test]
+    fn client_reads_the_end_when_the_device_is_reset_with_bytes_waiting() {
+        let mut fixture = Fixture::new("device-reset-waiting");
+        let (mut client, _port) = fixture.accept_client(4);
+        let data = pattern(1000);
+        let mut written = 0;
+        fixture.feed(&mut client, &data, &mut written);
+
+        fixture.shared.reset();
+        fixture.step();
+
+        assert_eq!(fixture.worker.muxer.len(), 0);
+        assert!(reads_end(&mut client));
+    }
+
+    // The guest has credit, and every receive buffer it posted holds a header
+    // and no more. No host byte fits, so no read finds that the host has
+    // closed. The close still has to reach the guest in one of those buffers.
+    #[test]
+    fn host_close_reaches_a_guest_whose_buffers_hold_only_a_header() {
+        let mut fixture = Fixture::new("header-only-close");
+        let (client, port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        fixture.guest.take_received();
+        for i in 0..u64::from(RING) {
+            let descriptor = BASE + Guest::RX_DESC + i * 16;
+            fixture
+                .ram
+                .write_u32(descriptor + 8, HDR_LEN as u32)
+                .unwrap();
+        }
+
+        close(client);
+        fixture.step();
+
+        let received = fixture.guest.take_received();
+        assert!(
+            received
+                .iter()
+                .any(|(header, _)| header.src_port == port && header.op == OP_SHUTDOWN),
+            "the guest never heard of the host's close: {} packets",
+            received.len()
+        );
+    }
+
+    // The report says that later malformed buffers are not reported, so a reset
+    // of the device does not clear it.
+    #[test]
+    fn malformed_buffer_report_is_not_due_again_after_a_reset() {
         let mut fixture = Fixture::new("malformed-once");
         let (mut client, _port) = fixture.accept_client(GUEST_BUF_ALLOC);
         fixture.guest.take_received();
@@ -1320,12 +2251,69 @@ mod tests {
         }
         client.write_all(b"bytes").unwrap();
         fixture.step();
-        assert!(fixture.worker.malformed_rx_reported);
+        assert!(fixture.worker.malformed_reported);
 
         fixture.shared.reset();
         fixture.activate(BASE + ACTIVATION_STRIDE);
         fixture.step();
 
-        assert!(fixture.worker.malformed_rx_reported);
+        assert!(fixture.worker.malformed_reported);
+    }
+
+    // A client connects while no device is activated, so it waits in the
+    // listener's backlog, and the VM stops. The client reads the end of the
+    // stream, as one the worker had accepted does.
+    #[test]
+    fn client_in_the_backlog_reads_the_end_when_the_run_ends() {
+        let mut fixture = Fixture::new("backlog-stop");
+        fixture.shared.reset();
+        fixture.step();
+        let mut client = fixture.connect();
+        client.write_all(b"request").unwrap();
+        fixture.step();
+        assert_eq!(fixture.worker.muxer.len(), 0);
+
+        fixture.worker.finish();
+        drop(fixture);
+
+        assert!(reads_end(&mut client));
+    }
+
+    #[test]
+    fn end_of_a_run_returns_while_clients_keep_connecting() {
+        let mut fixture = Fixture::new("finish-flood");
+        fixture.shared.reset();
+        fixture.step();
+        let path = fixture.path.clone();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flood: Vec<_> = (0..8)
+            .map(|_| {
+                let (done, path) = (Arc::clone(&done), path.clone());
+                std::thread::spawn(move || {
+                    // The clients stop by themselves too, so an end that waits
+                    // for them fails the test and does not hang it.
+                    let limit = Instant::now() + Duration::from_secs(3);
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < limit
+                    {
+                        drop(UnixStream::connect(&path));
+                    }
+                })
+            })
+            .collect();
+        // The clients are queued before the end starts.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let start = Instant::now();
+        fixture.worker.finish();
+        let took = start.elapsed();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        // A client waiting on a full backlog is refused once the listener
+        // closes.
+        drop(fixture);
+        for thread in flood {
+            thread.join().unwrap();
+        }
+
+        assert!(took < Duration::from_secs(1), "the end took {took:?}");
     }
 }

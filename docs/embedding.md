@@ -328,19 +328,23 @@ in the process it runs in. See [cli.md](cli.md#environment-variables).
 
 ## What the guest agent must provide
 
-With `agent_sock` set, hvi stands up a host `UnixListener` at that path. It
-accepts on it while the guest's driver has the vsock device set up, so a client
-that connects earlier, or while the guest re-initializes the device, waits until
-then. Each accepted connection opens a vsock stream to the guest and relays
-bytes both ways. When either side closes, the other reads EOF: a host client that closes
-ends the guest stream, and a guest that closes, or a guest driver that resets
-the device, ends the host connection.
+With `agent_sock` set, hvi stands up a host `UnixListener` at that path. hvi
+accepts on it only while the guest's driver has the vsock device set up. A
+client that connects before then, or while the guest re-initializes the device,
+waits in the listener's backlog, as long as the backlog has room. Each accepted
+connection opens a vsock stream to the guest and relays bytes both ways. When
+either side closes, the other reads EOF: a host client that closes ends the
+guest stream, and a guest that closes, or a guest driver that resets the device,
+ends the host connection. Before hvi closes a connection, it reads up to 1 MiB
+of the bytes the client wrote and the guest did not take, since Linux would
+otherwise fail the client's read with ECONNRESET. A client that wrote more than
+that still gets the error. What a client writes once hvi has closed the
+connection is lost, and on Linux the write fails with `EPIPE`.
 
 hvi relays at most 1023 connections at once. A connection past the bound is
 accepted and closed at once, and hvi logs that it reached the bound. The client
-reads EOF, as it does for a session the agent lost, or on Linux gets ECONNRESET
-if it wrote before the close. Either way it cannot know that its request did not
-run.
+reads EOF, as it does for a connection the agent lost, so it cannot know that
+its request did not run.
 
 Each connection holds one host descriptor until it ends, and no thread: one
 worker thread serves them all. When it sets up the agent socket, hvi raises its
