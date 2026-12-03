@@ -54,7 +54,6 @@ use crate::devices::virtio::vsock;
 use crate::events::Ledger;
 use crate::io_threads::HostWork;
 use crate::memory::GuestRam;
-use crate::sandbox::Thread;
 
 /// The error an attach returns.
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -335,10 +334,7 @@ impl<C: irq::Chip> DeviceManager<C> {
             .allocate()
             .map_err(|e| format!("virtio-vsock: {e}"))?;
         self.attach_virtio(DeviceKind::Vsock, slot, &agent.device)?;
-        let bridge = agent.bridge;
-        self.devices
-            .host
-            .spawn("agent bridge", Thread::Vmm, move |stop| bridge.run(&stop));
+        agent.worker.queue_thread(&mut self.devices.host);
         Ok(())
     }
 

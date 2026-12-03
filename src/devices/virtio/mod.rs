@@ -141,6 +141,7 @@ pub(crate) trait Device: Send {
 }
 
 /// The activation state of a device, with the interrupt it raises while active.
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) enum DeviceState {
     /// The state from build or reset until a successful activation.
     Inactive,
@@ -149,6 +150,7 @@ pub(crate) enum DeviceState {
     Active(Arc<Interrupt>),
 }
 
+#[cfg(any(test, target_os = "macos"))]
 impl DeviceState {
     /// Returns whether the device serves its queues.
     pub(crate) fn is_active(&self) -> bool {

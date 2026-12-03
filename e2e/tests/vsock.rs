@@ -192,7 +192,7 @@ fn least_open_file_limit_holds_the_agent_bridge() {
         .boot()
         .power_off();
     assert!(
-        !ended.stderr.contains("could not raise the open-file limit"),
+        !ended.stderr.contains("raising the open-file limit"),
         "the agent bridge reported a shortfall at --max-open-files {least}:\n{}",
         ended.stderr
     );

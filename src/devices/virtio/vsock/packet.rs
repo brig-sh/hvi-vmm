@@ -14,11 +14,14 @@
 
 //! The virtio-vsock addresses and packet header.
 
+/// The host's context ID.
 pub const HOST_CID: u64 = 2;
+/// The guest's context ID.
 pub const GUEST_CID: u64 = 3;
+/// The guest vsock port the agent serves connections on.
 pub const AGENT_PORT: u32 = 1024;
 
-/// virtio_vsock_hdr, 44 bytes, little-endian.
+/// The length of a packet header, Linux's `struct virtio_vsock_hdr`.
 pub(super) const HDR_LEN: usize = 44;
 pub(super) const TYPE_STREAM: u16 = 1;
 pub(super) const OP_REQUEST: u16 = 1;
@@ -35,6 +38,7 @@ pub(super) const SHUTDOWN_SEND: u32 = 2;
 /// Both `OP_SHUTDOWN` flags, as a guest `close` sends them.
 pub(super) const SHUTDOWN_BOTH: u32 = SHUTDOWN_RCV | SHUTDOWN_SEND;
 
+/// A virtio-vsock packet header, little-endian on the wire.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Hdr {
     pub(super) src_cid: u64,
@@ -50,6 +54,8 @@ pub(super) struct Hdr {
 }
 
 impl Hdr {
+    /// Returns the header at the start of `b`, or `None` when `b` is shorter
+    /// than a header.
     pub(super) fn parse(b: &[u8]) -> Option<Hdr> {
         if b.len() < HDR_LEN {
             return None;
@@ -70,6 +76,8 @@ impl Hdr {
             fwd_cnt: u32a(40),
         })
     }
+
+    /// Returns the header as the wire carries it.
     pub(super) fn to_bytes(self) -> [u8; HDR_LEN] {
         let mut b = [0u8; HDR_LEN];
         b[0..8].copy_from_slice(&self.src_cid.to_le_bytes());

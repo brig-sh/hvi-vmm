@@ -193,29 +193,6 @@ impl Queue {
         self.inner.size()
     }
 
-    /// Puts each chain the driver made available on the used ring, with the
-    /// device-written length `f` returns for it, at most a queue's worth per
-    /// call.
-    ///
-    /// Returns whether it put a chain on the used ring. The bound means a
-    /// driver that adds chains during the call cannot hold the caller here.
-    pub(crate) fn serve<'r>(
-        &mut self,
-        ram: &'r GuestRam,
-        mut f: impl FnMut(DescriptorChain<'r>) -> u32,
-    ) -> bool {
-        let mut served = false;
-        for _ in 0..self.size() {
-            let Some(chain) = self.pop(ram) else {
-                break;
-            };
-            let head = chain.head_index();
-            let len = f(chain);
-            served |= self.add_used(ram, head, len);
-        }
-        served
-    }
-
     /// Returns the next chain the driver made available, or `None` when there
     /// is none or the avail ring claims more than the queue holds.
     pub(crate) fn pop<'r>(&mut self, ram: &'r GuestRam) -> Option<DescriptorChain<'r>> {
@@ -555,28 +532,6 @@ mod tests {
         assert!(config.is_ready(), "the same queue elsewhere is ready");
     }
 
-    // A driver on another vCPU can make chains available while they are served.
-    // Here each served chain makes another available, up to 20 more.
-    #[test]
-    fn serve_takes_at_most_the_queue_size() {
-        let mem = ram();
-        let mut queue = ready(&mem, 8);
-        write_descriptor(&mem, DESC, 0, BASE + 0x3000, 16, 0, 0);
-        make_available(&mem, 8, 0);
-        let mut refills = 20;
-
-        let served = queue.serve(&mem, |_| {
-            if refills > 0 {
-                refills -= 1;
-                make_available(&mem, 8, 0);
-            }
-            0
-        });
-
-        assert!(served);
-        assert_eq!(mem.read_u16(USED + 2).unwrap(), 8);
-    }
-
     // The flags field of the used ring is its first 16 bits.
     #[test]
     fn notifications_are_off_until_enabled_again() {
@@ -826,16 +781,6 @@ mod tests {
         assert!(!chain.is_complete());
 
         assert!(!queue.add_used(&mem, head, 0));
-        assert_eq!(mem.read_u16(USED + 2).unwrap(), 0);
-    }
-
-    #[test]
-    fn serve_of_a_head_outside_the_ring_puts_nothing_on_the_used_ring() {
-        let mem = ram();
-        let mut queue = ready(&mem, 8);
-        make_available(&mem, 8, 8);
-
-        assert!(!queue.serve(&mem, |_| 0));
         assert_eq!(mem.read_u16(USED + 2).unwrap(), 0);
     }
 

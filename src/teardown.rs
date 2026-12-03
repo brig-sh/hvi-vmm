@@ -14,18 +14,17 @@
 
 //! Shutdown of the host-side helper threads when the run stops.
 //!
-//! `IoThreads` starts threads that block on host descriptors: the console, the
-//! agent listener and its connections, the gateway socket, the tap. Each polls
-//! its own descriptor beside a [`StopToken`]. `IoThreads::stop` requests the
-//! stop through its [`StopSource`] once the vCPU threads have exited or been
-//! left running, every poll returns, and it joins the threads before `boot`
-//! returns. Some helpers need more than the poll. A macOS virtio-fs device's
-//! readahead workers wait on no descriptor; each parks on a condition variable,
-//! and a stop action that `IoThreads::stop` runs wakes it. The console reader
-//! reads stdin, which the whole process shares, so a byte another reader took
-//! between the poll and the read would leave it blocked; `IoThreads::stop`
-//! sends it the kick signal until it has finished, with
-//! `IoThread::kick_until_finished`.
+//! `IoThreads` starts threads that block on host descriptors: the console
+//! reader and the devices' workers. Each polls its own descriptor beside a
+//! [`StopToken`]. `IoThreads::stop` requests the stop through its
+//! [`StopSource`] once the vCPU threads have exited or been left running, every
+//! poll returns, and it joins the threads before `boot` returns. Some helpers
+//! need more than the poll. A macOS virtio-fs device's readahead workers wait
+//! on no descriptor; each parks on a condition variable, and a stop action that
+//! `IoThreads::stop` runs wakes it. The console reader reads stdin, which the
+//! whole process shares, so a byte another reader took between the poll and the
+//! read would leave it blocked; `IoThreads::stop` sends it the kick signal
+//! until it has finished, with `IoThread::kick_until_finished`.
 //!
 //! Every join is bounded by [`STOP_TIMEOUT`]. A helper that has not exited by
 //! the deadline is left running and `boot` returns an error naming it, since a
@@ -302,9 +301,8 @@ mod tests {
         assert!(source.token().wait(reader.as_fd()).expect("poll"));
     }
 
-    // A peer that wrote and then closed leaves data and a hangup together. The
-    // vsock bridge reader relies on seeing the hangup, so it stops waiting for
-    // the guest and reads the rest of the socket.
+    // A peer that wrote and then closed leaves data and a hangup together, and
+    // the wait ends on the hangup.
     #[test]
     fn keep_waiting_ends_on_hangup_and_on_stop() {
         let source = StopSource::new().expect("pair");

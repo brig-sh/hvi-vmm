@@ -15,10 +15,9 @@
 //! The host-side I/O threads a backend runs beside its vCPUs.
 //!
 //! [`IoThreads`] starts the console reader, the threads a plugin asked for in
-//! `on_attach`, and the threads that serve the guest from the host, such as the
-//! agent bridge and a device's worker, which each device queues in a
-//! [`HostWork`]. Each thread polls a stop token beside its own descriptor. Once
-//! the vCPUs have exited or been left running, [`IoThreads::stop`] requests the
+//! `on_attach`, and the threads queued in a [`HostWork`], such as each device's
+//! worker. Each thread polls a stop token beside its own descriptor. Once the
+//! vCPUs have exited or been left running, [`IoThreads::stop`] requests the
 //! stop and joins every thread, as `teardown` describes.
 
 use std::error::Error;

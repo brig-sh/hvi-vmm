@@ -286,7 +286,7 @@ pub struct SelftestFixtures {
     /// and the block backing file).
     pre_opened: std::fs::File,
     /// A Unix listener bound before entry (stands in for the control socket and
-    /// the agent bridge).
+    /// the agent socket).
     pre_bound: std::os::unix::net::UnixListener,
     /// Guest RAM mapped from a shared-memory object before entry.
     pre_mapped: GuestRam,
@@ -577,10 +577,8 @@ fn probes() -> Vec<Probe> {
             },
         },
         Probe {
-            // The vsock bridge clones every connection it accepts, so this
-            // runs once per `exec`-style session -- after entry, on a
-            // descriptor obtained after entry. Deriving a descriptor from one
-            // we already hold has to keep working for that to be true.
+            // The macOS virtio-fs server duplicates a directory handle's
+            // descriptor to read the directory's listing.
             what: "duplicate a descriptor opened before entry",
             expect_ok: true,
             run: |f| f.pre_opened.try_clone().map(|_| ()),

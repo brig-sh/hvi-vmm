@@ -358,16 +358,23 @@ sequenceDiagram
     participant B as Backend run loop
     participant R as Bus
     participant T as virtio-mmio transport
-    participant D as Device (vsock/fs)
+    participant D as Device
+    participant W as Device worker
     participant M as GuestRam
     G->>B: MMIO/PIO exit @ device range
     B->>R: read/write(address, data)
     R->>T: read/write(offset, data)
     T->>D: notify(queue) / configuration space
-    D->>M: read/write descriptors + buffers
-    D->>G: raise its interrupt (GIC SPI / IOAPIC GSI)
+    D->>W: wake
     B->>G: resume
+    W->>M: read/write descriptors + buffers
+    W->>G: raise its interrupt (GIC SPI / IOAPIC GSI)
 ```
+
+A disk, the NIC and the vsock device serve their queues on a worker thread, as
+the diagram shows. On KVM a queue notification reaches the worker through the
+queue's ioeventfd, with no exit to hvi. A macOS virtio-fs device serves its
+requests on the vCPU thread up to a budget, and leaves the rest to its worker.
 
 Every virtio device sits behind the virtio-mmio transport in
 `devices/virtio/mmio.rs`, which decodes the common registers as virtio 1.2
@@ -462,7 +469,8 @@ can reach it as one interrupt.
   thread of its own serves both queues and the backend. See [The NIC's
   worker](#the-nics-worker).
 - **virtio-vsock** (`devices/virtio/vsock/`, id 19) is the exec channel. Host
-  CID 2, guest CID 3, port 1024.
+  CID 2, guest CID 3, port 1024. A thread of its own serves the queues, the
+  agent socket and every connection. See [The vsock worker](#the-vsock-worker).
 - **virtio-fs** (`devices/virtio/fs/`, id 26) has one device per export, each
   with a hiprio and a request queue. On macOS (`fs/server.rs`) the VMM answers
   the guest's FUSE messages itself. On Linux (`fs/vhost_user.rs`) the device is
@@ -556,6 +564,38 @@ down with a configuration change notification. From then on it takes the guest's
 frames, records them and drops them. See
 [networking.md](networking.md#link-status).
 
+### The vsock worker
+
+`vsock/worker.rs` runs one thread for the device, under the `vsock` seccomp
+filter. It serves the three queues, accepts on the agent socket and relays every
+connection. A vCPU that notifies a queue only wakes it, on Linux through the
+queue's ioeventfd without leaving the kernel's exit path for the device model.
+
+The worker waits in one poll (epoll on Linux, kqueue on macOS) on the stop, the
+queues' wakes, the agent socket and every connection. Each connection is
+registered once, and the poll reports a change of its state once. The worker
+therefore remembers a connection whose read it stopped early, at a full backlog
+or after a burst, and reads it again when the guest grants credit or posts a
+buffer.
+
+One turn takes the guest's packets and hands them to the muxer
+(`vsock/muxer.rs`), which holds the connections and writes to the host sockets
+without waiting. The turn then sends what the host sockets have room for,
+accepts, reads the host sockets and fills the receive queue. A turn takes at
+most a queue's worth of packets and a bounded number of reads and accepts, so no
+connection holds the others up.
+
+The worker shares the queues with the device under one lock, as a disk's and the
+NIC's workers do. It holds the lock only to copy one packet between guest RAM
+and its own memory, never across a call to a host socket, and it never takes the
+transport's lock. A reset or the vCPUs' stop waits up to 100 ms for the worker
+to take the packets the guest made available just before, so the last bytes of a
+session reach the host socket when it has room. The worker listens on the agent
+socket only while the driver has the device activated, and drops every
+connection when the device is reset: the agent that initializes the device again
+has never seen them. A client that connects in between waits in the socket's
+backlog.
+
 ### Used-ring ordering
 
 `Queue::add_used` writes the used element and then stores the index with release
@@ -602,8 +642,7 @@ each vCPU thread writes it when the thread exits, whatever ended the loop: a
 guest-requested stop, a failed entry, an unhandled exit, a failed run, or a
 panic. Each of these is reported to `Vcpus` as the run's outcome. A thread
 `IoThreads` started, a plugin's among them, reports its panic there too and asks
-for the stop. The vsock bridge starts its per-connection threads itself, outside
-`IoThreads`. A stop request through a `StopHandle` or `VmHandle::request_stop`
+for the stop. A stop request through a `StopHandle` or `VmHandle::request_stop`
 writes the same pipe. `boot` returns the guest's `Stop`, or an error that names
 the vCPU or thread and the failure. The first report is kept, except that a
 failure replaces an earlier stop. A failure that is not kept is printed. With no
@@ -672,7 +711,7 @@ how it works.
 | arm64 guest support | `arch/aarch64/`: `loader.rs`, `layout.rs`, `fdt.rs`, `esr.rs`, `psci.rs` |
 | x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs` |
 | Guest memory | `memory/`: `guest.rs`, `shared.rs`, `region.rs`, `io.rs` |
-| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `vsock/bridge.rs`, `wake.rs`, `worker.rs`, `fs/server.rs`, `fs/budget.rs`, `fs/worker.rs`, `fs/vhost_user.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
+| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/server.rs`, `fs/budget.rs`, `fs/worker.rs`, `fs/vhost_user.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
 | Host terminal | `terminal/`: `filter.rs`, `raw.rs`, `input.rs` |
 | Confinement | `sandbox/seatbelt.rs` (macOS), `sandbox/seccomp/` (Linux): `mod.rs`, `allowlists.rs`, `selftest.rs` |
 | Extension and observation | `plugin/mod.rs`, `plugin/api.rs`, `hypervisor/guest.rs`, `plugin/builtin.rs`, `events.rs`, `examples/watch_guest.rs` |

@@ -68,7 +68,7 @@ report(sample);
 ```
 
 A pause parks the vCPUs only. The host side keeps writing guest RAM while they
-are parked. The NIC's worker and the agent bridge deliver what arrives for the
+are parked. The NIC's worker and the vsock worker deliver what arrives for the
 guest, the NIC's worker also sends the frames already on its queue, a disk's
 worker thread completes the requests already on its queue, and a virtio-fs
 export answers the requests already on its queue, from hvi's worker thread on

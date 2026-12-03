@@ -93,7 +93,13 @@ pub(super) const KVM_IRQ_LINE: libc::Ioctl =
 
 impl Thread {
     /// Every kind of thread that has an allowlist.
-    pub(super) const ALL: [Thread; 4] = [Thread::Vmm, Thread::Vcpu, Thread::Block, Thread::Net];
+    pub(super) const ALL: [Thread; 5] = [
+        Thread::Vmm,
+        Thread::Vcpu,
+        Thread::Block,
+        Thread::Net,
+        Thread::Vsock,
+    ];
 
     /// Returns the rules of the allowlist a thread of this kind installs, the
     /// base's and then its own.
@@ -103,6 +109,7 @@ impl Thread {
             Thread::Vcpu => VCPU,
             Thread::Block => BLOCK,
             Thread::Net => NET,
+            Thread::Vsock => VSOCK,
         };
         BASE.iter().chain(own)
     }
@@ -155,12 +162,14 @@ const BASE: &[Rule] = &[
     Rule::syscall(libc::SYS_clock_gettime),
     // Safety net: the contention path of a lock.
     Rule::syscall(libc::SYS_sched_yield),
-    // std thread startup.
+    // Safety net: std thread startup, which runs before a thread's filter goes
+    // in.
     Rule::syscall(libc::SYS_sched_getaffinity),
     // The tgkill kick of the vCPUs, which the panic hook makes on any thread;
     // the fatal-signal handler raising its signal again.
     Rule::syscall(libc::SYS_getpid),
-    // std thread startup.
+    // Safety net: std thread startup, which runs before a thread's filter goes
+    // in.
     Rule::syscall(libc::SYS_gettid),
     // The panic hook kicking the vCPUs to stop, on any thread; the fatal-signal
     // handler raising its signal again.
@@ -169,7 +178,8 @@ const BASE: &[Rule] = &[
     Rule::syscall(libc::SYS_tkill),
     // glibc restartable sequences, per thread.
     Rule::syscall(libc::SYS_rseq),
-    // glibc thread startup.
+    // Safety net: glibc thread startup, which runs before a thread's filter
+    // goes in.
     Rule::syscall(libc::SYS_set_robust_list),
     // std thread startup and teardown.
     Rule::syscall(libc::SYS_sigaltstack),
@@ -297,6 +307,62 @@ const VCPU: &[Rule] = &[
     Rule::syscall(libc::SYS_sendmsg),
     // vhost-user: what the daemon answers during the handover and the reset.
     Rule::syscall(libc::SYS_recvmsg),
+];
+
+/// The calls of the vsock device's worker thread, beside [`BASE`].
+///
+/// Beyond the reasons the base gives, this thread makes:
+///
+/// - `write` for the stop request of a worker that panics and its lines about a
+///   malformed buffer, the agent socket and the connections. The irqfd write
+///   raises the device's interrupt.
+/// - `sendto` for the guest's bytes to a host socket, which std writes with a
+///   send.
+/// - `sendto` and `rt_sigreturn` when the worker takes the stop signal, since
+///   the I/O threads block none.
+/// - `futex` for the lock and the condition variable the worker shares with the
+///   device, and the interrupt's lock.
+/// - `poll` for the check, once a host socket reads EOF, of whether the host
+///   closed both halves of its end. The check does not wait.
+const VSOCK: &[Rule] = &[
+    // The worker clearing a queue's wake eventfd.
+    Rule::syscall(libc::SYS_read),
+    // The host's bytes, which std reads from a socket with a receive.
+    Rule::syscall(libc::SYS_recvfrom),
+    // A connection on the agent socket.
+    Rule::syscall(libc::SYS_accept4),
+    // A connection, or the listener, added to the worker's poll.
+    Rule::syscall(libc::SYS_epoll_ctl),
+    // The worker's wait, as glibc on x86-64 calls it.
+    #[cfg(target_arch = "x86_64")]
+    Rule::syscall(libc::SYS_epoll_wait),
+    // The worker's wait, as aarch64 and musl call it.
+    Rule::syscall(libc::SYS_epoll_pwait),
+    // The end of a connection, or of one of its directions.
+    Rule::syscall(libc::SYS_shutdown),
+    // An accepted connection put in non-blocking mode.
+    Rule::ioctl(libc::FIONBIO),
+    // Raising the device's interrupt with the in-kernel irqchip, on its IOAPIC
+    // pin.
+    #[cfg(target_arch = "x86_64")]
+    Rule::ioctl(KVM_IRQ_LINE),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // glibc's tcsetattr reads the settings around its write.
+    Rule::ioctl(libc::TCGETS),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcsetattr.
+    Rule::ioctl(libc::TCSETS),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcgetattr and tcsetattr of a glibc that uses the termios2 requests.
+    Rule::ioctl(libc::TCGETS2),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcsetattr of a glibc that uses the termios2 requests.
+    Rule::ioctl(libc::TCSETS2),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcflush.
+    Rule::ioctl(libc::TCFLSH),
+    // A connection that ended.
+    Rule::syscall(libc::SYS_close),
 ];
 
 /// The calls of a disk's worker thread, beside [`BASE`].
@@ -458,7 +524,7 @@ mod tests {
     #[test]
     fn all_holds_every_kind_of_thread() {
         let kinds = match Thread::Vmm {
-            Thread::Vmm | Thread::Vcpu | Thread::Block | Thread::Net => 4,
+            Thread::Vmm | Thread::Vcpu | Thread::Block | Thread::Net | Thread::Vsock => 5,
         };
         assert_eq!(Thread::ALL.len(), kinds);
         for (index, thread) in Thread::ALL.iter().enumerate() {
@@ -546,6 +612,42 @@ mod tests {
             SYS_shutdown,
         ] {
             assert!(!net.contains(&number), "net allows {name}");
+        }
+    }
+
+    // The vsock worker parses the guest's packets. Beside `vmm` it has only the
+    // calls of its poll. It starts no thread, opens no socket of its own, makes
+    // no eventfd, and neither sends nor takes a descriptor.
+    #[test]
+    fn vsock_adds_only_its_poll_to_vmm_and_has_no_thread_or_descriptor_calls() {
+        let vmm = numbers(Thread::Vmm);
+        let vsock = numbers(Thread::Vsock);
+        let poll = named![SYS_epoll_ctl, SYS_epoll_pwait];
+        #[cfg(target_arch = "x86_64")]
+        let poll = poll.into_iter().chain(named![SYS_epoll_wait]);
+        let poll: Vec<_> = poll.into_iter().map(|(_, number)| number).collect();
+        let extra: Vec<_> = vsock
+            .difference(&vmm)
+            .filter(|number| !poll.contains(number))
+            .collect();
+        assert!(
+            extra.is_empty(),
+            "vsock allows syscalls vmm does not: {extra:?}"
+        );
+        for (name, number) in named![
+            SYS_pwrite64,
+            SYS_socket,
+            SYS_connect,
+            SYS_bind,
+            SYS_listen,
+            SYS_recvmsg,
+            SYS_sendmsg,
+            SYS_eventfd2,
+            SYS_clone,
+            SYS_clone3,
+            SYS_fcntl,
+        ] {
+            assert!(!vsock.contains(&number), "vsock allows {name}");
         }
     }
 
