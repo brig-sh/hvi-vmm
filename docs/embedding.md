@@ -346,11 +346,11 @@ accepted and closed at once, and hvi logs that it reached the bound. The client
 reads EOF, as it does for a connection the agent lost, so it cannot know that
 its request did not run.
 
-Each connection holds one host descriptor until it ends, and no thread: one
-worker thread serves them all. When it sets up the agent socket, hvi raises its
-soft open-file limit by three descriptors for each connection at the bound, once
-for the process. If the limit that results is too low for them, hvi logs it and
-carries on.
+Each connection holds one host descriptor until it ends, and one worker thread
+serves them all. When it sets up the agent socket, hvi raises its soft open-file
+limit by what the connections hold at the bound and the few descriptors the
+worker holds itself, once for the process. If the limit that results is too low
+for them, hvi logs it and carries on.
 
 A program that embeds hvi keeps the raised limit after the VM stops, and the
 processes it starts inherit it. On macOS the `fs_shares` exports raise the soft

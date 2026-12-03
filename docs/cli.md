@@ -347,11 +347,11 @@ that.
 The line after it gives the budget of open files that the VM's shares draw on
 together: the VM's open-file limit, less what hvi reserves for itself. The
 reserve covers hvi's own descriptors, those of each disk and each share, and
-those of the connections the agent socket may relay. When the process's limit is
-smaller than the reserve and 64 for the shares, another line says so, and the
-shares get 64 anyway. When `--max-open-files` itself is that small, the boot
-fails before it sets anything up and names the least value that works. A VM with
-no share fails the same way below the reserve.
+those of the vsock worker and of the connections the agent socket may relay.
+When the process's limit is smaller than the reserve and 64 for the shares,
+another line says so, and the shares get 64 anyway. When `--max-open-files`
+itself is that small, the boot fails before it sets anything up and names the
+least value that works. A VM with no share fails the same way below the reserve.
 
 On a clean stop, macOS reports each share's peak handle count, and repeats the
 budget:
