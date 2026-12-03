@@ -50,11 +50,13 @@
 
 mod bridge;
 mod device;
+mod muxer;
 mod packet;
 
 pub(crate) use bridge::open;
 #[cfg(target_os = "macos")]
 pub(crate) use bridge::BRIDGE_DESCRIPTORS;
 pub use bridge::{retry_read, wait_host_close};
-pub use device::{HostGate, VirtioVsock};
+pub use device::VirtioVsock;
+pub use muxer::HostGate;
 pub use packet::{AGENT_PORT, GUEST_CID, HOST_CID};

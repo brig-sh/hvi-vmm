@@ -88,7 +88,7 @@ impl Hdr {
 
 #[cfg(test)]
 mod tests {
-    use super::super::device::OUR_BUF_ALLOC;
+    use super::super::muxer::OUR_BUF_ALLOC;
     use super::*;
 
     #[test]
