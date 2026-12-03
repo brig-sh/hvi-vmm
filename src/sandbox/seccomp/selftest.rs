@@ -27,6 +27,9 @@ struct Probe {
     thread: Thread,
     /// The outcome the filter is meant to give the syscall.
     expected: Outcome,
+    /// Whether the probe runs on a second thread of the child, which installs
+    /// the filter as it starts, as every thread of a run does.
+    spawned: bool,
     /// The code that makes the syscall in the child, after the filter is in. It
     /// returns when the syscall is allowed. A probe that expects a refusal ends
     /// the child with [`EXIT_REFUSED`] when its syscall fails with `EPERM`.
@@ -49,24 +52,28 @@ fn probes() -> Vec<Probe> {
             what: "open a file (vcpu)",
             thread: Thread::Vcpu,
             expected: OPEN_OUTCOME,
+            spawned: false,
             run: open_each_way,
         },
         Probe {
             what: "open a file (vmm)",
             thread: Thread::Vmm,
             expected: OPEN_OUTCOME,
+            spawned: false,
             run: open_each_way,
         },
         Probe {
             what: "open a file (block)",
             thread: Thread::Block,
             expected: OPEN_OUTCOME,
+            spawned: false,
             run: open_each_way,
         },
         Probe {
             what: "create a socket (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Trapped,
+            spawned: false,
             // SAFETY: socket(2) with constant arguments.
             run: || {
                 unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
@@ -76,6 +83,7 @@ fn probes() -> Vec<Probe> {
             what: "create a socket (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
+            spawned: false,
             // The vmm filter allows accept4 on a listener bound beforehand but
             // never socket(2): it cannot make a new one.
             // SAFETY: socket(2) with constant arguments.
@@ -87,6 +95,7 @@ fn probes() -> Vec<Probe> {
             what: "create a socket (block)",
             thread: Thread::Block,
             expected: Outcome::Trapped,
+            spawned: false,
             // SAFETY: socket(2) with constant arguments.
             run: || {
                 unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
@@ -96,6 +105,7 @@ fn probes() -> Vec<Probe> {
             what: "execute another program (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || {
                 let p = c"/bin/true";
                 let argv = [p.as_ptr(), std::ptr::null()];
@@ -107,8 +117,8 @@ fn probes() -> Vec<Probe> {
             what: "spawn a thread (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Trapped,
-            // clone is a vmm right (the agent bridge needs one per connection);
-            // a vCPU thread servicing guest MMIO has no business making threads.
+            spawned: false,
+            // A vCPU thread serves guest MMIO and starts no thread.
             run: || {
                 let _ = std::thread::spawn(|| 0u8).join();
             },
@@ -117,6 +127,7 @@ fn probes() -> Vec<Probe> {
             what: "spawn a thread (block)",
             thread: Thread::Block,
             expected: Outcome::Trapped,
+            spawned: false,
             // A disk's worker is queued before the filters go in and starts no
             // thread of its own.
             run: || {
@@ -127,6 +138,7 @@ fn probes() -> Vec<Probe> {
             what: "make an ioctl outside its requests (block)",
             thread: Thread::Block,
             expected: Outcome::Trapped,
+            spawned: false,
             // The rule matches the request number, whatever the descriptor.
             // SAFETY: an ioctl on a descriptor that is not open, which the
             // kernel refuses with EBADF once the filter has passed it.
@@ -138,12 +150,14 @@ fn probes() -> Vec<Probe> {
             what: "open a file (net)",
             thread: Thread::Net,
             expected: OPEN_OUTCOME,
+            spawned: false,
             run: open_each_way,
         },
         Probe {
             what: "create a socket (net)",
             thread: Thread::Net,
             expected: Outcome::Trapped,
+            spawned: false,
             // The gateway's socket is connected before the filters go in, and
             // the NIC's worker opens no other.
             // SAFETY: socket(2) with constant arguments.
@@ -155,6 +169,7 @@ fn probes() -> Vec<Probe> {
             what: "spawn a thread (net)",
             thread: Thread::Net,
             expected: Outcome::Trapped,
+            spawned: false,
             // The NIC's worker is queued before the filters go in and starts no
             // thread of its own.
             run: || {
@@ -165,6 +180,7 @@ fn probes() -> Vec<Probe> {
             what: "make an ioctl outside its requests (net)",
             thread: Thread::Net,
             expected: Outcome::Trapped,
+            spawned: false,
             // SAFETY: an ioctl on a descriptor that is not open, which the
             // kernel refuses with EBADF once the filter has passed it.
             run: || {
@@ -175,6 +191,7 @@ fn probes() -> Vec<Probe> {
             what: "write at an offset (net)",
             thread: Thread::Net,
             expected: Outcome::Trapped,
+            spawned: false,
             // The ledger's writer writes the file at an offset, and the NIC's
             // worker, which parses the guest's frames, cannot.
             run: || {
@@ -185,6 +202,7 @@ fn probes() -> Vec<Probe> {
             what: "unlink a file (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || {
                 let p = c"/tmp/hvi-seccomp-selftest-should-not-exist";
                 // SAFETY: a valid NUL-terminated path.
@@ -195,6 +213,7 @@ fn probes() -> Vec<Probe> {
             what: "change file mode (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || {
                 let p = c"/tmp";
                 // SAFETY: a valid NUL-terminated path.
@@ -205,6 +224,7 @@ fn probes() -> Vec<Probe> {
             what: "send a signal to another process (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
+            spawned: false,
             // kill(2) is absent; tgkill is allowed, and only reaches our own
             // threads because the filter cannot constrain the target beyond
             // what the caller passes.
@@ -219,12 +239,14 @@ fn probes() -> Vec<Probe> {
             what: "push a byte into terminal input, TIOCSTI (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || ioctl_on_no_descriptor(libc::TIOCSTI as libc::c_ulong),
         },
         Probe {
             what: "push a byte into terminal input, TIOCSTI (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || ioctl_on_no_descriptor(libc::TIOCSTI as libc::c_ulong),
         },
         // The kernel drops bits 32-63 of the request, so these still reach it
@@ -233,24 +255,28 @@ fn probes() -> Vec<Probe> {
             what: "push a byte into terminal input, TIOCSTI | 0xffffffff << 32 (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || ioctl_on_no_descriptor(0xffff_ffff_0000_0000 | libc::TIOCSTI as libc::c_ulong),
         },
         Probe {
             what: "push a byte into terminal input, TIOCSTI | 0xffffffff << 32 (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || ioctl_on_no_descriptor(0xffff_ffff_0000_0000 | libc::TIOCSTI as libc::c_ulong),
         },
         Probe {
             what: "paste a console selection, TIOCLINUX (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || ioctl_on_no_descriptor(libc::TIOCLINUX as libc::c_ulong),
         },
         Probe {
             what: "paste a console selection, TIOCLINUX (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || ioctl_on_no_descriptor(libc::TIOCLINUX as libc::c_ulong),
         },
         // A disk's requests run on its worker, so a vCPU thread reads and writes
@@ -260,6 +286,7 @@ fn probes() -> Vec<Probe> {
             what: "read at an offset (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || {
                 let _ = std::os::unix::fs::FileExt::read_at(&*inherited(0), &mut [], 0);
             },
@@ -268,6 +295,7 @@ fn probes() -> Vec<Probe> {
             what: "write at an offset (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || {
                 let _ = std::os::unix::fs::FileExt::write_at(&*inherited(1), &[], 0);
             },
@@ -276,6 +304,7 @@ fn probes() -> Vec<Probe> {
             what: "flush an inherited descriptor (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || {
                 // SAFETY: fdatasync on fd 1, which we inherited.
                 unsafe { libc::fdatasync(1) };
@@ -285,6 +314,7 @@ fn probes() -> Vec<Probe> {
             what: "read at an offset (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Trapped,
+            spawned: false,
             run: || {
                 let _ = std::os::unix::fs::FileExt::read_at(&*inherited(0), &mut [], 0);
             },
@@ -297,6 +327,7 @@ fn probes() -> Vec<Probe> {
             what: "flush an inherited descriptor (block)",
             thread: Thread::Block,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || {
                 // SAFETY: fdatasync on fd 1, which we inherited.
                 unsafe { libc::fdatasync(1) };
@@ -306,6 +337,7 @@ fn probes() -> Vec<Probe> {
             what: "write at an offset (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Allowed,
+            spawned: false,
             // The ledger writer writes the file at an offset. The probe writes
             // one empty buffer to fd 1, which we inherited, so the call is made
             // and writes nothing.
@@ -319,6 +351,7 @@ fn probes() -> Vec<Probe> {
             what: "read at an offset into buffers (block)",
             thread: Thread::Block,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || {
                 let mut empty = [0u8; 0];
                 let buffers = [vm_memory::VolatileSlice::from(&mut empty[..])];
@@ -331,6 +364,7 @@ fn probes() -> Vec<Probe> {
             what: "write at an offset from buffers (block)",
             thread: Thread::Block,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || {
                 let mut empty = [0u8; 0];
                 let buffers = [vm_memory::VolatileSlice::from(&mut empty[..])];
@@ -343,6 +377,7 @@ fn probes() -> Vec<Probe> {
             what: "poll an inherited descriptor (block)",
             thread: Thread::Block,
             expected: Outcome::Allowed,
+            spawned: false,
             // The worker waits in `poll` on its wake beside the stop token.
             run: || {
                 let mut fds = [libc::pollfd {
@@ -359,6 +394,7 @@ fn probes() -> Vec<Probe> {
             what: "restore the terminal (block)",
             thread: Thread::Block,
             expected: Outcome::Allowed,
+            spawned: false,
             run: restore_terminal,
         },
         #[cfg(target_arch = "x86_64")]
@@ -366,6 +402,7 @@ fn probes() -> Vec<Probe> {
             what: "raise an interrupt line (block)",
             thread: Thread::Block,
             expected: Outcome::Allowed,
+            spawned: false,
             // With the in-kernel irqchip, a worker raises its disk's IOAPIC pin
             // with KVM_IRQ_LINE.
             run: || {
@@ -379,6 +416,7 @@ fn probes() -> Vec<Probe> {
             what: "write to an inherited descriptor (block)",
             thread: Thread::Block,
             expected: Outcome::Allowed,
+            spawned: false,
             // A worker raises its disk's interrupt with a write to an irqfd on
             // arm64, and on x86-64 with the split irqchip.
             run: || {
@@ -391,6 +429,7 @@ fn probes() -> Vec<Probe> {
             what: "write to an inherited descriptor (net)",
             thread: Thread::Net,
             expected: Outcome::Allowed,
+            spawned: false,
             // The NIC's worker writes a frame to the tap, and raises the NIC's
             // interrupt with a write to an irqfd on arm64, and on x86-64 with
             // the split irqchip.
@@ -404,6 +443,7 @@ fn probes() -> Vec<Probe> {
             what: "receive from an inherited descriptor (net)",
             thread: Thread::Net,
             expected: Outcome::Allowed,
+            spawned: false,
             // The NIC's worker reads the gateway's socket with a receive.
             run: || {
                 // SAFETY: a zero-length receive on fd 0, which we inherited,
@@ -425,6 +465,7 @@ fn probes() -> Vec<Probe> {
             what: "poll an inherited descriptor (net)",
             thread: Thread::Net,
             expected: Outcome::Allowed,
+            spawned: false,
             // The worker waits in `poll` on its queues' wakes and its backend
             // beside the stop token.
             run: || {
@@ -442,6 +483,7 @@ fn probes() -> Vec<Probe> {
             what: "restore the terminal (net)",
             thread: Thread::Net,
             expected: Outcome::Allowed,
+            spawned: false,
             run: restore_terminal,
         },
         #[cfg(target_arch = "x86_64")]
@@ -449,6 +491,7 @@ fn probes() -> Vec<Probe> {
             what: "raise an interrupt line (net)",
             thread: Thread::Net,
             expected: Outcome::Allowed,
+            spawned: false,
             // With the in-kernel irqchip, the worker raises the NIC's IOAPIC
             // pin with KVM_IRQ_LINE.
             run: || {
@@ -462,14 +505,16 @@ fn probes() -> Vec<Probe> {
             what: "open a file (vsock)",
             thread: Thread::Vsock,
             expected: OPEN_OUTCOME,
+            spawned: false,
             run: open_each_way,
         },
         Probe {
             what: "create a socket (vsock)",
             thread: Thread::Vsock,
             expected: Outcome::Trapped,
-            // The agent socket is bound before the filters go in, and the
-            // vsock worker opens no other.
+            spawned: false,
+            // The agent socket is bound before the filters go in, and the vsock
+            // worker opens no other.
             // SAFETY: socket(2) with constant arguments.
             run: || {
                 unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
@@ -479,6 +524,7 @@ fn probes() -> Vec<Probe> {
             what: "spawn a thread (vsock)",
             thread: Thread::Vsock,
             expected: Outcome::Trapped,
+            spawned: false,
             // The vsock worker serves every connection itself and starts no
             // thread.
             run: || {
@@ -489,6 +535,7 @@ fn probes() -> Vec<Probe> {
             what: "make an ioctl outside its requests (vsock)",
             thread: Thread::Vsock,
             expected: Outcome::Trapped,
+            spawned: false,
             // SAFETY: an ioctl on a descriptor that is not open, which the
             // kernel refuses with EBADF once the filter has passed it.
             run: || {
@@ -499,6 +546,7 @@ fn probes() -> Vec<Probe> {
             what: "accept a connection (vsock)",
             thread: Thread::Vsock,
             expected: Outcome::Allowed,
+            spawned: false,
             // The vsock worker accepts the connections on the agent socket.
             // SAFETY: an accept on a descriptor that is not open, which the
             // kernel refuses with EBADF once the filter has passed it, so no
@@ -518,6 +566,7 @@ fn probes() -> Vec<Probe> {
             what: "wait on a poll (vsock)",
             thread: Thread::Vsock,
             expected: Outcome::Allowed,
+            spawned: false,
             // The vsock worker waits on its connections through epoll.
             run: || {
                 let mut event = libc::epoll_event { events: 0, u64: 0 };
@@ -531,12 +580,14 @@ fn probes() -> Vec<Probe> {
             what: "restore the terminal (vsock)",
             thread: Thread::Vsock,
             expected: Outcome::Allowed,
+            spawned: false,
             run: restore_terminal,
         },
         Probe {
             what: "write to an inherited descriptor (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || {
                 let msg = b"";
                 // SAFETY: writing zero bytes to fd 1, which we inherited.
@@ -551,6 +602,7 @@ fn probes() -> Vec<Probe> {
             what: "read from an inherited descriptor (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || {
                 let mut b = [0u8; 1];
                 // SAFETY: reading zero bytes from fd 0, which we inherited.
@@ -561,6 +613,7 @@ fn probes() -> Vec<Probe> {
             what: "allocate host memory (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || {
                 let v: Vec<u8> = vec![7u8; 4 << 20];
                 std::hint::black_box(&v);
@@ -570,35 +623,35 @@ fn probes() -> Vec<Probe> {
             what: "allocate host memory (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || {
                 let v: Vec<u8> = vec![7u8; 4 << 20];
                 std::hint::black_box(&v);
             },
         },
-        // A new thread gets an arena of its own, and freeing 800 KiB from it
-        // shrinks that arena's heap. glibc reads `overcommit_memory` the first
-        // time that happens in a process. The child inherits glibc's answer
-        // across the fork, so the probe reaches the read only while the
-        // selftest's own process has never shrunk a thread's arena. With
-        // `GLIBC_TUNABLES` that cap the arenas or move the trim or mmap
-        // threshold, the heap may not shrink, and the probe passes without
-        // reaching the read.
+        // A thread beside the first gets an arena of its own, and freeing 800
+        // KiB from it shrinks that arena's heap. glibc reads
+        // `overcommit_memory` the first time that happens in a process. The
+        // child inherits glibc's answer across the fork, so the probe reaches
+        // the read only while the selftest's own process has never shrunk a
+        // thread's arena. With `GLIBC_TUNABLES` that cap the arenas or move the
+        // trim or mmap threshold, the heap may not shrink, and the probe passes
+        // without reaching the read.
         Probe {
             what: "free a thread's heap memory (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Allowed,
+            spawned: true,
             run: || {
-                let _ = std::thread::spawn(|| {
-                    let blocks: Vec<Vec<u8>> = (0..8).map(|_| vec![7u8; 100 << 10]).collect();
-                    drop(std::hint::black_box(blocks));
-                })
-                .join();
+                let blocks: Vec<Vec<u8>> = (0..8).map(|_| vec![7u8; 100 << 10]).collect();
+                drop(std::hint::black_box(blocks));
             },
         },
         Probe {
             what: "poll an inherited descriptor (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Allowed,
+            spawned: false,
             // Every helper thread waits in `poll` beside its stop token. If
             // glibc lowers the call to a syscall the allowlist does not carry,
             // every sandboxed run ends at the first wakeup.
@@ -617,8 +670,8 @@ fn probes() -> Vec<Probe> {
             what: "receive without blocking on an inherited descriptor (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Allowed,
-            // The agent bridge reads a connection with a receive, and the
-            // stop-signal thread reads its wake with one.
+            spawned: false,
+            // The stop-signal thread reads its wake with a receive.
             run: || {
                 // SAFETY: a zero-length receive on fd 1, which we inherited,
                 // that leaves what a socket there holds: without `MSG_PEEK` a
@@ -638,6 +691,7 @@ fn probes() -> Vec<Probe> {
             what: "signal a thread of this process (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Allowed,
+            spawned: false,
             // `IoThreads::stop` ends the console reader's blocking read with
             // the kick signal, sent from the thread that calls `boot` under
             // this filter.
@@ -652,9 +706,10 @@ fn probes() -> Vec<Probe> {
         Probe {
             what: "spawn a thread (vmm)",
             thread: Thread::Vmm,
-            expected: Outcome::Allowed,
-            // The agent bridge spawns a reader per accepted connection, after
-            // the filter is in.
+            expected: Outcome::Trapped,
+            spawned: false,
+            // Every thread of a run exists before the filters go in, and one
+            // started under `vmm` could install no filter of its own.
             run: || {
                 let _ = std::thread::spawn(|| 0u8).join();
             },
@@ -666,6 +721,7 @@ fn probes() -> Vec<Probe> {
             what: "sleep (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             },
@@ -675,18 +731,21 @@ fn probes() -> Vec<Probe> {
             what: "run a vCPU, KVM_RUN (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || ioctl_on_no_descriptor(kvm_run() as libc::c_ulong),
         },
         Probe {
             what: "restore the terminal (vmm)",
             thread: Thread::Vmm,
             expected: Outcome::Allowed,
+            spawned: false,
             run: restore_terminal,
         },
         Probe {
             what: "restore the terminal (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Allowed,
+            spawned: false,
             run: restore_terminal,
         },
         // std seeds the first `HashMap` a thread makes with `getrandom`, and a
@@ -696,6 +755,7 @@ fn probes() -> Vec<Probe> {
             what: "read random bytes (block)",
             thread: Thread::Block,
             expected: Outcome::Allowed,
+            spawned: false,
             run: || {
                 let mut seed = [0u8; 16];
                 // SAFETY: the syscall writes at most `seed.len()` bytes into
@@ -869,18 +929,28 @@ fn run_probe(probe: &Probe) -> io::Result<Result<Outcome, i32>> {
             // Child. Any failure here is reported as a distinctive exit code
             // rather than a panic, since panicking would itself need syscalls
             // the filter may not allow.
-            if let Err(e) = install(probe.thread) {
-                // Worth printing rather than swallowing: the usual cause is an
-                // outer sandbox that refuses `seccomp(2)` itself (Docker's
-                // default profile gates it behind CAP_SYS_ADMIN), and that is
-                // not something the exit code alone would ever explain.
-                eprintln!("  (child could not install the filter: {e})");
-                // SAFETY: terminating the child without running destructors.
-                unsafe { libc::_exit(97) };
+            let (thread, run) = (probe.thread, probe.run);
+            let filtered = move || {
+                if let Err(e) = install(thread) {
+                    // The usual cause is an outer sandbox that refuses
+                    // `seccomp(2)` itself, which the exit code cannot show.
+                    eprintln!("  (child could not install the filter: {e})");
+                    // SAFETY: terminating the child without running
+                    // destructors.
+                    unsafe { libc::_exit(97) };
+                }
+                run();
+                // SAFETY: as above. Reaching here means the syscall was
+                // allowed.
+                unsafe { libc::_exit(0) };
+            };
+            if probe.spawned {
+                let _ = std::thread::spawn(filtered).join();
+                // SAFETY: as above. The thread ends the child itself, so
+                // reaching here means that it panicked and unwound.
+                unsafe { libc::_exit(98) };
             }
-            (probe.run)();
-            // SAFETY: as above. Reaching here means the syscall was allowed.
-            unsafe { libc::_exit(0) };
+            filtered()
         }
         _ => {
             let mut status: libc::c_int = 0;

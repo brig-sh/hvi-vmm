@@ -148,8 +148,8 @@ const BASE: &[Rule] = &[
     Rule::syscall(libc::SYS_madvise),
     // glibc malloc for small allocations.
     Rule::syscall(libc::SYS_brk),
-    // std seeding the first HashMap a thread makes, which a plugin's code may
-    // make on any thread.
+    // Safety net: std seeding the first HashMap a thread makes, which a
+    // plugin's code may make on any thread.
     Rule::syscall(libc::SYS_getrandom),
     // The panic hook's waits for the lock on the current run and for the vCPUs
     // to exit, and the waits each list states.
@@ -168,25 +168,19 @@ const BASE: &[Rule] = &[
     // The tgkill kick of the vCPUs, which the panic hook makes on any thread;
     // the fatal-signal handler raising its signal again.
     Rule::syscall(libc::SYS_getpid),
-    // Safety net: std thread startup, which runs before a thread's filter goes
-    // in.
+    // glibc's raise, with which a stop signal ends the process and the
+    // fatal-signal handler raises its signal again.
     Rule::syscall(libc::SYS_gettid),
     // The panic hook kicking the vCPUs to stop, on any thread; the fatal-signal
     // handler raising its signal again.
     Rule::syscall(libc::SYS_tgkill),
     // The abort path; musl's raise in the fatal-signal handler.
     Rule::syscall(libc::SYS_tkill),
-    // glibc restartable sequences, per thread.
-    Rule::syscall(libc::SYS_rseq),
-    // Safety net: glibc thread startup, which runs before a thread's filter
-    // goes in.
-    Rule::syscall(libc::SYS_set_robust_list),
-    // std thread startup and teardown.
+    // std thread teardown.
     Rule::syscall(libc::SYS_sigaltstack),
-    // std signal setup; the fatal-signal handler setting the default action it
-    // raises with.
+    // The fatal-signal handler setting the default action it raises with.
     Rule::syscall(libc::SYS_rt_sigaction),
-    // std thread startup and exit; musl's raise in the fatal-signal handler.
+    // Thread exit; musl's raise in the fatal-signal handler.
     Rule::syscall(libc::SYS_rt_sigprocmask),
     // Returning from the stop-signal handler, which runs on whichever thread
     // takes the signal.
@@ -205,22 +199,17 @@ const BASE: &[Rule] = &[
 /// Beyond the reasons the base gives, these threads make:
 ///
 /// - `write` for the guest console to stdout, the wake of a stop request and
-///   the ledger's other stderr lines. The irqfd write comes from the agent
-///   bridge's readers, and on x86-64 from the console reader too.
-/// - `sendto` for the vsock bridge writer's `UnixStream::write`, which std
-///   makes a send.
-/// - `poll` for the plugin waker, the readers, any timer thread and the stop
-///   loop's wake.
-/// - `mmap` and `mprotect` for the stack and the guard pages of a thread one of
-///   them starts.
+///   the ledger's other stderr lines. On x86-64 the irqfd write comes from the
+///   console reader.
+/// - `poll` for the plugin waker, the console reader, any timer thread and the
+///   stop loop's wake.
 /// - `getpid` and `tgkill` to kick a vCPU out of `KVM_RUN`, or the console
 ///   reader out of its read, and `rt_sigreturn` to return from that kick.
 /// - `getpid`, `tgkill`, `rt_sigaction` and `rt_sigprocmask`, and `tkill` on
 ///   musl, to raise a stop or fatal signal with its default action, which ends
 ///   the process.
-/// - `rt_sigaction` for std's signal setup on the reader threads, and for the
-///   stop-signal handlers `stop_on_signals` registers when called once a run
-///   has started.
+/// - `rt_sigaction` for the stop-signal handlers `stop_on_signals` registers
+///   when called once a run has started.
 /// - `rt_sigprocmask` for the stop-signal thread unblocking the stop signals.
 /// - `restart_syscall`, a safety net, for a read the kick interrupted.
 const VMM: &[Rule] = &[
@@ -239,17 +228,16 @@ const VMM: &[Rule] = &[
     Rule::syscall(libc::SYS_fsync),
     // Accepted connections, dropped descriptors.
     Rule::syscall(libc::SYS_close),
-    // virtio-vsock shutting down a session's host end; the stop request; the
-    // virtio-fs daemon connections at a stop.
+    // The stop request; the virtio-fs daemon connections at a stop.
     Rule::syscall(libc::SYS_shutdown),
-    // set_nonblocking on accepted sockets.
+    // A plugin's thread setting the flags of a descriptor it holds.
     Rule::syscall(libc::SYS_fcntl),
     // KVM_RUN and friends; TUNSETIFF is pre-filter; the terminal restore's
     // TCFLSH and TCSETS.
     Rule::ioctl_except(TERMINAL_INPUT),
-    // Control socket and the agent bridge.
+    // A plugin's control socket.
     Rule::syscall(libc::SYS_accept4),
-    // Agent bridge reads; the stop-signal thread's read of its wake.
+    // The stop-signal thread's read of its wake.
     Rule::syscall(libc::SYS_recvfrom),
     // Safety net: the control protocol's receive side.
     Rule::syscall(libc::SYS_recvmsg),
@@ -257,10 +245,6 @@ const VMM: &[Rule] = &[
     Rule::syscall(libc::SYS_sendmsg),
     // KVM irqfd/ioeventfd wiring.
     Rule::syscall(libc::SYS_eventfd2),
-    // A reader thread per accepted vsock connection.
-    Rule::syscall(libc::SYS_clone),
-    // Same, on a glibc new enough to use it.
-    Rule::syscall(libc::SYS_clone3),
     // A plugin thread that wakes on a timer; the ledger writer's wait before it
     // tries a failed write again.
     Rule::syscall(libc::SYS_clock_nanosleep),
@@ -274,21 +258,19 @@ const VMM: &[Rule] = &[
 ///   of an MMIO access no device claims, and the wake a vCPU thread writes as
 ///   it starts and as it exits. With the split irqchip, the irqfd write also
 ///   sends the edge an IOAPIC input held while masked.
-/// - `sendto` for vsock TX from the device on an MMIO exit.
 /// - `futex` for the device and ledger locks, and the waits for the ledger's
 ///   writer.
-/// - `mmap` for a device's allocations, and `mremap`, a safety net, for the
-///   realloc of a vsock buffer.
+/// - `mmap` for a device's allocations, and `mremap`, a safety net, for a
+///   buffer that grows.
 /// - `getrandom` for the first `HashMap` a device makes.
-/// - `poll` for a plugin's own wait at the safe point on vcpu0, and for the
-///   vsock device's check for a host hangup, which does not wait.
+/// - `poll` for a plugin's own wait at the safe point on vcpu0.
 /// - `clock_gettime`, a safety net as in the base, for the PL031 data-register
 ///   read on an arm64 vCPU.
 /// - `sched_yield`, a safety net, for a lock a reader holds.
 /// - `getpid` and `tgkill` for vcpu0 kicking the other vCPUs to quiesce.
 /// - `rt_sigreturn` to return from the kick.
 /// - `restart_syscall`, a safety net, for an `ioctl` the kick interrupted.
-/// - `exit_group` for the process exit on a guest power-off.
+/// - `exit_group`, a safety net, for the process exit on the abort path.
 const VCPU: &[Rule] = &[
     // KVM_RUN, KVM_IRQ_LINE and the register reads; on x86-64 also
     // KVM_KVMCLOCK_CTRL, and KVM_SET_GSI_ROUTING when the guest moves an input
@@ -299,8 +281,8 @@ const VCPU: &[Rule] = &[
     Rule::syscall(libc::SYS_read),
     // Safety net: a device dropping a descriptor.
     Rule::syscall(libc::SYS_close),
-    // virtio-vsock shutting down a session's host end; vhost-user: the
-    // virtio-fs daemon connection a failed handover or reset breaks.
+    // vhost-user: the virtio-fs daemon connection a failed handover or reset
+    // breaks.
     Rule::syscall(libc::SYS_shutdown),
     // vhost-user: the guest's DRIVER_OK write hands the virtio-fs rings to the
     // daemon from this thread, and its reset takes them back.
@@ -568,10 +550,10 @@ mod tests {
         }
     }
 
-    // A disk's worker parses guest descriptors too, so its list follows the
-    // same rule, apart from the two calls that move a request's data between
-    // the backing file and guest RAM. No other thread makes them, so `vmm` does
-    // not allow them.
+    // A disk's worker parses guest descriptors, so its list stays within `vmm`
+    // too, apart from the two calls that move a request's data between the
+    // backing file and guest RAM. No other thread makes them, so `vmm` does not
+    // allow them.
     #[test]
     fn block_adds_only_the_vectored_file_calls_to_vmm() {
         let vmm = numbers(Thread::Vmm);
@@ -612,6 +594,19 @@ mod tests {
             SYS_shutdown,
         ] {
             assert!(!net.contains(&number), "net allows {name}");
+        }
+    }
+
+    // Every thread exists before the first filter goes in, and every list
+    // refuses `seccomp`. A thread started under a filter would keep that filter
+    // and could install no other, so no list lets a thread start one.
+    #[test]
+    fn no_list_allows_a_new_thread() {
+        for thread in Thread::ALL {
+            let allowed = numbers(thread);
+            for (name, number) in named![SYS_clone, SYS_clone3] {
+                assert!(!allowed.contains(&number), "{thread:?} allows {name}");
+            }
         }
     }
 

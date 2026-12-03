@@ -207,13 +207,13 @@ running or whose `boot` unwound from a panic, since what that run left behind
 still shares them.
 
 A sandboxed run leaves its confinement in place for the life of the process. On
-Linux the `vmm` seccomp filter stays on the thread that called `boot`, and every
-thread that thread starts later inherits it. The filter refuses opening a file,
-so `boot` and `spawn` refuse a later run from that thread, under
-`HVI_SECCOMP=log` too. A run from a thread the filtered thread started stops at
-the first syscall of its setup that the filter does not allow. In a glibc build
-an open fails with `EPERM`, under `HVI_SECCOMP=log` too. Any other such syscall
-ends the process by `SIGSYS`, outside `HVI_SECCOMP=log`. Start every sandboxed
+Linux the `vmm` seccomp filter stays on the thread that called `boot`. The
+filter refuses starting a thread: if that thread starts one after the run, the
+process ends by `SIGSYS`. It also refuses opening a file, so `boot` and `spawn`
+refuse a later run from that thread, under `HVI_SECCOMP=log` too. Under
+`HVI_SECCOMP=log` the thread can start another, which inherits the filter. A run
+from such a thread stops at the first syscall of its setup that the filter does
+not allow: in a glibc build an open fails with `EPERM`. Start every sandboxed
 run with `spawn`, so the thread that calls it stays unfiltered. `boot` refuses a
 later run with `sandbox: false`. On macOS the Seatbelt profile stays on the
 whole process once a run has entered it, and refuses what a later run sets up,

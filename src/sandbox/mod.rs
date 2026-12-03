@@ -114,9 +114,9 @@ pub(crate) fn check_run(sandbox: bool) -> Result<(), &'static str> {
 /// sandboxed `boot`, cannot start a run, since the filter stays on the thread
 /// and does not allow the syscalls a run's setup makes. That holds under
 /// `HVI_SECCOMP=log` too: a glibc build still refuses the run's opens, and a
-/// musl build would log its whole setup as denials. The check passes on a
-/// thread started from a filtered thread, which inherits the filter, since
-/// nothing on that thread records it.
+/// musl build would log its whole setup as denials. A filtered thread can start
+/// another only under `HVI_SECCOMP=log`. The check passes on such a thread,
+/// which inherits the filter, since nothing on that thread records it.
 ///
 /// # Errors
 ///

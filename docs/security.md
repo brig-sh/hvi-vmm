@@ -120,17 +120,19 @@ offset, no seek and no file sync. `block` is a subset of `vmm` too, apart from
 straight between the backing file and guest RAM. `net` allows nothing `vmm` does
 not, and no write to a file at an offset, no connection and no thread. `vsock`
 adds only the calls of its poll to what `vmm` allows, and allows no thread, no
-new socket and no descriptor passing. Tests check these rules. Every filter uses a default action of `trap`, so an off-list
-syscall raises `SIGSYS` and kills the process.
+new socket and no descriptor passing. No list allows `clone` or `clone3`: every
+thread of a run exists before the first filter goes in. Tests check these rules.
+Every filter uses a default action of `trap`, so an off-list syscall raises
+`SIGSYS` and kills the process.
 
 `block`, `net` and `vsock` allow `ioctl` only for the requests a worker makes:
 `FIONBIO` on `vsock`, which puts an accepted connection in non-blocking mode,
 `KVM_IRQ_LINE` on x86-64, which raises the device's interrupt with the in-kernel
 irqchip, and `TCGETS`, `TCSETS`, `TCGETS2`, `TCSETS2` and `TCFLSH`, which the
 fatal-signal handler and the panic hook make from whichever thread they run on
-to restore the terminal. Which of the first four a restore makes depends on the
-libc. The rule matches the request number, not the descriptor. A syscall with a
-rule per request counts once in the table.
+to restore the terminal. Which of `TCGETS`, `TCSETS`, `TCGETS2` and `TCSETS2` a
+restore makes depends on the libc. The rule matches the request number, not the
+descriptor. A syscall with a rule per request counts once in the table.
 
 No list carries an open syscall (`openat`, `openat2`, and on x86-64 `open`). A
 glibc build also installs, on every filtered thread and before the allowlist, a
