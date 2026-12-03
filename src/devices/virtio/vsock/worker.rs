@@ -52,11 +52,13 @@ pub(super) const QUEUES: usize = 3;
 /// far below the bound.
 pub(crate) const MAX_HOST_CONNECTIONS: usize = 1023;
 
-/// The descriptors the open-file limit is raised by for one connection.
-const DESCRIPTORS_PER_CONNECTION: usize = 3;
+/// The descriptors the worker holds beside its connections: the agent socket,
+/// its poll, and for each queue the two ends of the pipe that wakes it on
+/// macOS.
+const WORKER_DESCRIPTORS: usize = 2 + 2 * QUEUES;
 
-/// The descriptors the worker's connections hold at the bound.
-pub(crate) const BRIDGE_DESCRIPTORS: usize = MAX_HOST_CONNECTIONS * DESCRIPTORS_PER_CONNECTION;
+/// The descriptors the worker and its connections hold at the bound.
+pub(crate) const BRIDGE_DESCRIPTORS: usize = MAX_HOST_CONNECTIONS + WORKER_DESCRIPTORS;
 
 /// How long the worker waits before it accepts again after the host refused it
 /// a descriptor.
