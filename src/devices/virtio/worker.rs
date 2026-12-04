@@ -21,7 +21,11 @@ use std::time::Duration;
 use super::wake::WorkerWake;
 use crate::events::{CapturedEvent, Ledger};
 use crate::io_threads::HostWork;
+use crate::memory::GuestRam;
 use crate::plugin::IoSink;
+
+/// How long a reset or the vCPUs' stop waits for a worker's last pass.
+pub(in crate::devices::virtio) const LAST_PASS_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The state a device and its worker share.
 ///
@@ -169,6 +173,29 @@ impl<A> Shared<A> {
         host.on_vcpu_stop(move || {
             shared.stop();
             shared.record_pending(&ledger);
+        });
+    }
+
+    /// Queues in `host` a hook for the vCPUs' stop that calls `wait`, which
+    /// asks the worker for its last pass.
+    ///
+    /// It must be queued ahead of the hook that calls [`stop`](Self::stop),
+    /// which ends every wait for a last pass. The hook lives as long as the
+    /// vCPUs' handle, which can outlive the VM, so it holds `ram` weakly and
+    /// does nothing once it is gone.
+    pub(in crate::devices::virtio) fn queue_last_pass_wait(
+        self: &Arc<Self>,
+        host: &mut HostWork,
+        ram: &Arc<GuestRam>,
+        wait: impl Fn(&Self, &GuestRam) + Send + Sync + 'static,
+    ) where
+        A: Send + Sync + 'static,
+    {
+        let (shared, ram) = (Arc::clone(self), Arc::downgrade(ram));
+        host.on_vcpu_stop(move || {
+            if let Some(ram) = ram.upgrade() {
+                wait(&shared, &ram);
+            }
         });
     }
 

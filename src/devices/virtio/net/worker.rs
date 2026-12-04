@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::Serialize;
 
@@ -36,10 +36,6 @@ use crate::poll::{Interest, Poll};
 use crate::sandbox::Thread;
 use crate::teardown::StopToken;
 use crate::LOG_PREFIX;
-
-/// How long a reset or the vCPUs' stop waits for the worker to finish the frame
-/// it holds and to take the frames the guest made available before it.
-const LAST_PASS_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The most frames one receive pass takes from the backend before the worker
 /// checks for a stop and serves the transmit queue again.
@@ -183,14 +179,14 @@ impl Active {
 }
 
 impl Shared {
-    /// Waits up to [`LAST_PASS_TIMEOUT`] for the worker to finish the frame it
-    /// holds and to take the frames the transmit queue in `ram` holds, so a
-    /// guest's last frames before a reset or the vCPUs' stop are sent when the
-    /// backend has room for them in that time.
+    /// Waits up to [`worker::LAST_PASS_TIMEOUT`] for the worker to finish the
+    /// frame it holds and to take the frames the transmit queue in `ram` holds,
+    /// so a guest's last frames before a reset or the vCPUs' stop are sent when
+    /// the backend has room for them in that time.
     pub(super) fn wait_for_last_transmit(&self, ram: &GuestRam) {
         self.wait_for_last_pass(
             |active| active.frame_held || active.has_frames(ram),
-            LAST_PASS_TIMEOUT,
+            worker::LAST_PASS_TIMEOUT,
         );
     }
 }
@@ -299,18 +295,9 @@ impl Worker {
     }
 
     /// Queues in `host` the hooks for the vCPUs' stop.
-    ///
-    /// The first calls [`Shared::wait_for_last_transmit`], and the second then
-    /// takes the queues back for good.
     fn queue_vcpu_stop(&self, host: &mut HostWork) {
-        // The hook lives as long as the vCPUs' handle, which can outlive the
-        // VM, so it does not keep guest RAM mapped.
-        let (shared, ram) = (Arc::clone(&self.shared), Arc::downgrade(&self.ram));
-        host.on_vcpu_stop(move || {
-            if let Some(ram) = ram.upgrade() {
-                shared.wait_for_last_transmit(&ram);
-            }
-        });
+        self.shared
+            .queue_last_pass_wait(host, &self.ram, Shared::wait_for_last_transmit);
         self.shared.queue_vcpu_stop(host, &self.ledger);
     }
 
@@ -766,6 +753,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
+    use std::time::Duration;
 
     use virtio_bindings::virtio_mmio::VIRTIO_MMIO_INT_CONFIG;
 
