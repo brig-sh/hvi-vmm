@@ -837,7 +837,7 @@ impl Worker {
 
     /// Relays an accepted client, or closes it when the bound is reached.
     fn admit(&mut self, stream: UnixStream) {
-        if self.muxer.len() >= self.bound {
+        if self.muxer.places_taken() >= self.bound {
             if !std::mem::replace(&mut self.bound_refusal_reported, true) {
                 stderrln!(
                     "{LOG_PREFIX} virtio-vsock: at the limit of {} connections; closing new \
@@ -1072,6 +1072,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::super::device::bind;
+    use super::super::muxer::{MAX_PACKETS_PER_CONNECTION, MAX_PENDING_REPLIES};
     use super::super::packet::*;
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, Rings};
@@ -1196,6 +1197,11 @@ mod tests {
             ]
         }
 
+        /// Returns the number of transmit chains the device took.
+        fn tx_used(&self) -> u16 {
+            self.ram.read_u16(self.base + Self::TX_USED + 2).unwrap()
+        }
+
         /// Makes `packet` available on the transmit queue.
         fn send(&mut self, packet: &[u8]) {
             assert!(packet.len() as u64 <= TXBUF);
@@ -1318,6 +1324,7 @@ mod tests {
     fn close(stream: UnixStream) {
         let _ = stream.shutdown(Shutdown::Both);
     }
+
     /// Returns whether `client` reads the end of its stream now.
     ///
     /// # Panics
@@ -2613,5 +2620,129 @@ mod tests {
         }
 
         assert!(took < Duration::from_secs(1), "the end took {took:?}");
+    }
+
+    // A guest takes no packet and keeps asking for its credit. One update waits
+    // for the connection, with the newest count when it goes, so the queue does
+    // not grow and the guest's packets are all taken.
+    #[test]
+    fn credit_requests_queue_one_update_for_a_connection() {
+        let mut fixture = Fixture::new("one-credit");
+        let (_client, port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        let request = guest_packet(OP_CREDIT_REQUEST, port, 0, (GUEST_BUF_ALLOC, 0), &[]);
+
+        for _ in 0..3 * MAX_PENDING_REPLIES {
+            fixture.send(&request);
+        }
+
+        assert_eq!(
+            fixture.guest.tx_used(),
+            fixture.guest.tx_sent,
+            "a packet waits"
+        );
+        assert!(
+            fixture.worker.muxer.pending_count() <= 1,
+            "{} control packets wait",
+            fixture.worker.muxer.pending_count()
+        );
+    }
+
+    // A guest takes no packet and keeps asking for connections, which the
+    // device refuses with a reset each. Every request is taken, a bound of
+    // resets waits, and the requests past it get none. A request gets its reset
+    // again once the guest has taken those that waited.
+    #[test]
+    fn guest_requests_past_the_bound_get_no_reset() {
+        let mut fixture = Fixture::new("reply-bound");
+        let request = guest_packet(OP_REQUEST, 9000, 0, (GUEST_BUF_ALLOC, 0), &[]);
+        let resets = |fixture: &mut Fixture| {
+            let mut resets = 0;
+            loop {
+                let received = fixture.guest.take_received();
+                if received.is_empty() && fixture.worker.muxer.pending_count() == 0 {
+                    return resets;
+                }
+                resets += received
+                    .iter()
+                    .filter(|(header, _)| header.op == OP_RST)
+                    .count();
+                fixture.shared.wake(RX_QUEUE).signal();
+                fixture.step();
+            }
+        };
+        // The guest takes nothing, so its eight buffers take the first resets.
+        for _ in 0..8 + 2 * MAX_PENDING_REPLIES {
+            fixture.send(&request);
+        }
+
+        assert_eq!(
+            fixture.guest.tx_used(),
+            fixture.guest.tx_sent,
+            "a request waits"
+        );
+        assert_eq!(fixture.worker.muxer.pending_count(), MAX_PENDING_REPLIES);
+
+        assert_eq!(resets(&mut fixture), 8 + MAX_PENDING_REPLIES);
+        fixture.send(&request);
+        assert_eq!(resets(&mut fixture), 1, "a later request got no reset");
+    }
+
+    // Host clients connect faster than the guest takes their requests, and more
+    // of their packets wait than the bound on resets for the guest. The worker
+    // still takes every packet the guest sends.
+    #[test]
+    fn guest_packets_are_taken_while_host_packets_wait() {
+        let mut fixture = Fixture::new("host-burst");
+        let clients: Vec<UnixStream> = (0..2 * MAX_PENDING_REPLIES)
+            .map(|_| {
+                let client = fixture.connect();
+                fixture.step();
+                client
+            })
+            .collect();
+        assert!(fixture.worker.muxer.pending_count() > MAX_PENDING_REPLIES);
+
+        fixture.send(&guest_packet(OP_RST, 9000, 0, (0, 0), &[]));
+
+        assert_eq!(
+            fixture.guest.tx_used(),
+            fixture.guest.tx_sent,
+            "the guest's packet waits"
+        );
+        drop(clients);
+    }
+
+    // A client connects and closes without a byte, again and again, and the
+    // guest takes no packet. A closed connection keeps its place until the
+    // guest has been sent its packets, so the bound on the connections bounds
+    // the packets that wait for them too.
+    #[test]
+    fn closed_connections_keep_their_place_until_their_packets_go() {
+        const BOUND: usize = 4;
+        let mut fixture = Fixture::new("closed-places");
+        fixture.worker.bound = BOUND;
+        // The guest takes nothing, so its eight buffers go to the first
+        // clients' packets.
+        for _ in 0..40 * BOUND {
+            close(fixture.connect());
+            fixture.step();
+        }
+
+        assert!(
+            fixture.worker.muxer.pending_count() <= BOUND * MAX_PACKETS_PER_CONNECTION,
+            "{} control packets wait for {BOUND} places",
+            fixture.worker.muxer.pending_count()
+        );
+
+        // The places are free again once the guest has taken the packets.
+        for _ in 0..40 {
+            fixture.guest.take_received();
+            fixture.shared.wake(RX_QUEUE).signal();
+            fixture.step();
+        }
+        assert_eq!(fixture.worker.muxer.pending_count(), 0);
+        let mut client = fixture.connect();
+        fixture.step();
+        assert!(!read_ready(&mut client).1, "a freed place was not given");
     }
 }
