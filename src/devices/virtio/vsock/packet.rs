@@ -88,7 +88,7 @@ impl Hdr {
 
 #[cfg(test)]
 mod tests {
-    use super::super::muxer::OUR_BUF_ALLOC;
+    use super::super::muxer::HOST_BUF_ALLOC;
     use super::*;
 
     #[test]
@@ -101,7 +101,7 @@ mod tests {
             len: 7,
             typ: TYPE_STREAM,
             op: OP_RW,
-            buf_alloc: OUR_BUF_ALLOC,
+            buf_alloc: HOST_BUF_ALLOC,
             fwd_cnt: 3,
             flags: 0,
         };
@@ -109,6 +109,6 @@ mod tests {
         assert_eq!(p.dst_port, AGENT_PORT);
         assert_eq!(p.op, OP_RW);
         assert_eq!(p.len, 7);
-        assert_eq!(p.buf_alloc, OUR_BUF_ALLOC);
+        assert_eq!(p.buf_alloc, HOST_BUF_ALLOC);
     }
 }

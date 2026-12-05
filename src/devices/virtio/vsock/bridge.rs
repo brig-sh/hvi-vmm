@@ -323,7 +323,7 @@ impl VsockBridge {
             // Register the connection and send the guest agent a REQUEST.
             let (port, writer_gate) = {
                 let mut device = dev.lock().unwrap();
-                let Ok(port) = device.add_conn(stream) else {
+                let Ok(port) = device.add_connection(stream) else {
                     continue;
                 };
                 device.connect(&mem, port);
@@ -355,7 +355,7 @@ impl VsockBridge {
         // Dropping the connections shuts their sockets down and opens their
         // gates, so every reader and writer ends.
         drop(gates);
-        dev.lock().unwrap().drop_conns();
+        dev.lock().unwrap().drop_connections();
         for thread in relays.into_iter().flat_map(|relay| relay.threads) {
             let _ = thread.join();
         }
@@ -413,7 +413,7 @@ impl VsockBridge {
             loop {
                 match stop.wait(reader.as_fd()) {
                     Ok(true) => {}
-                    // A stop ends the reader like a peer EOF. `drop_conns`
+                    // A stop ends the reader like a peer EOF. `drop_connections`
                     // after the accept loop releases the connection.
                     Ok(false) => break,
                     Err(e) => {
@@ -421,8 +421,8 @@ impl VsockBridge {
                         break;
                     }
                 }
-                // `add_conn` makes the socket non-blocking, so a read can find
-                // nothing even after the poll.
+                // `add_connection` makes the socket non-blocking, so a read can
+                // find nothing even after the poll.
                 let n = match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => n,
@@ -435,11 +435,11 @@ impl VsockBridge {
                     gate.wait(|| stop.keep_waiting(reader.as_fd()));
                 }
             }
-            let half_open = dev.lock().unwrap().host_eof(&mem, port);
+            let half_open = dev.lock().unwrap().record_host_eof(&mem, port);
             // A host that shut down only its write half can still close, and an
             // idle guest would not find out.
             if half_open && wait_host_close(&reader, &stop) {
-                dev.lock().unwrap().host_hung_up(&mem, port);
+                dev.lock().unwrap().record_host_hung_up(&mem, port);
             }
         })
     }
@@ -540,18 +540,18 @@ mod tests {
         bound.expect("the stale socket replaced");
     }
 
-    /// Returns whether the bridge closed `conn` before `deadline`.
+    /// Returns whether the bridge closed `connection` before `deadline`.
     ///
     /// A connection the bridge relays to a guest that has not answered carries
     /// nothing, so it stays unreadable. The socket is polled, not read with a
     /// timeout, because macOS refuses to set a timeout on a socket whose peer
     /// has closed it.
-    fn bridge_closed(conn: &mut UnixStream, deadline: Instant) -> bool {
+    fn bridge_closed(connection: &mut UnixStream, deadline: Instant) -> bool {
         let mut poll = Poll::new();
-        let token = poll.add(conn.as_fd(), Interest::READABLE);
+        let token = poll.add(connection.as_fd(), Interest::READABLE);
         let ready = poll.wait_deadline(Some(deadline)).unwrap();
         (ready.is_readable(token) || ready.is_error(token))
-            && matches!(conn.read(&mut [0u8; 1]), Ok(0))
+            && matches!(connection.read(&mut [0u8; 1]), Ok(0))
     }
 
     // Every connection holds descriptors and threads until it ends, out of what
@@ -578,9 +578,9 @@ mod tests {
         );
         // The bridge accepts in order, so it had taken every earlier one by
         // then, and a short wait shows that it kept them.
-        for (i, conn) in open.iter_mut().enumerate() {
+        for (i, connection) in open.iter_mut().enumerate() {
             assert!(
-                !bridge_closed(conn, Instant::now() + Duration::from_millis(50)),
+                !bridge_closed(connection, Instant::now() + Duration::from_millis(50)),
                 "connection {i}, within the bound, was closed"
             );
         }

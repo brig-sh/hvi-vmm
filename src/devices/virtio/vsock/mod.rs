@@ -15,12 +15,12 @@
 //! virtio-vsock over virtio-mmio, bridged to a host Unix socket — the
 //! transport an `exec`-style command needs.
 //!
-//! The convention this implements: an in-guest agent serves sessions on guest
-//! vsock port 1024, and a host-side caller dials a Unix socket that the VMM
-//! bridges to that port. This device implements enough virtio-vsock (STREAM)
-//! for that: a host `UnixListener` accepts connections, each becomes a vsock
-//! stream the device opens to the guest (host CID 2 -> guest CID 3, port 1024),
-//! and bytes relay both ways.
+//! The convention this implements: an in-guest agent serves connections on
+//! guest vsock port 1024, and a host-side caller dials a Unix socket that the
+//! VMM bridges to that port. This device implements enough virtio-vsock
+//! (STREAM) for that: a host `UnixListener` accepts connections, each becomes a
+//! vsock stream the device opens to the guest (host CID 2 -> guest CID 3, port
+//! 1024), and bytes relay both ways.
 //!
 //! Host bytes for the guest wait in a per-connection backlog. They go out only
 //! while the guest has credit for them, which is its advertised `buf_alloc`

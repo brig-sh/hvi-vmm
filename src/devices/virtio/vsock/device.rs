@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The vsock device and its sessions.
+//! The vsock device and its connections.
 
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
-use super::muxer::{Conn, HostGate, Muxer};
+use super::muxer::{Connection, HostGate, Muxer};
 use super::packet::{GUEST_CID, HDR_LEN};
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{
@@ -54,7 +54,7 @@ pub struct VirtioVsock {
     queues: [Option<Queue>; 3],
     /// The activation state, with the interrupt once active.
     state: DeviceState,
-    /// The sessions and the packets framed for the guest.
+    /// The connections and the packets framed for the guest.
     muxer: Muxer,
     /// Whether a malformed receive buffer was reported, so only the first is.
     malformed_rx_reported: bool,
@@ -81,16 +81,16 @@ impl VirtioVsock {
     ///
     /// Errors if the stream refuses non-blocking mode. The connection is not
     /// registered then.
-    pub fn add_conn(&mut self, stream: UnixStream) -> std::io::Result<u32> {
-        self.muxer.add_conn(stream)
+    pub fn add_connection(&mut self, stream: UnixStream) -> std::io::Result<u32> {
+        self.muxer.add_connection(stream)
     }
 
     /// Drops every connection, which ends their bridge threads.
     ///
     /// The bridge calls it once it stops accepting. Each drop shuts the host
     /// stream down and opens both gates.
-    pub fn drop_conns(&mut self) {
-        self.muxer.conns.clear();
+    pub fn drop_connections(&mut self) {
+        self.muxer.connections.clear();
     }
 
     /// Queues a connection REQUEST to the guest agent and delivers it.
@@ -143,16 +143,16 @@ impl VirtioVsock {
     ///
     /// Returns whether the host is half open. The bridge reader then waits in
     /// [`wait_host_close`](super::wait_host_close) and calls
-    /// [`VirtioVsock::host_hung_up`].
-    pub fn host_eof(&mut self, mem: &GuestRam, host_port: u32) -> bool {
-        if !self.muxer.host_eof(host_port) {
+    /// [`VirtioVsock::record_host_hung_up`].
+    pub fn record_host_eof(&mut self, mem: &GuestRam, host_port: u32) -> bool {
+        if !self.muxer.record_host_eof(host_port) {
             return false;
         }
         self.fill_rx(mem);
         self.muxer
-            .conns
+            .connections
             .get(&host_port)
-            .is_some_and(Conn::host_half_open)
+            .is_some_and(Connection::host_half_open)
     }
 
     /// Records that a host that shut down only its write half has closed its
@@ -161,8 +161,8 @@ impl VirtioVsock {
     /// The guest then learns that the host receives nothing more, as after a
     /// full close, so a guest that sends nothing does not hold the connection
     /// open for a client that has gone.
-    pub fn host_hung_up(&mut self, mem: &GuestRam, host_port: u32) {
-        if self.muxer.host_hung_up(host_port) {
+    pub fn record_host_hung_up(&mut self, mem: &GuestRam, host_port: u32) {
+        if self.muxer.record_host_hung_up(host_port) {
             self.fill_rx(mem);
         }
     }
@@ -202,7 +202,7 @@ impl VirtioVsock {
     #[must_use]
     pub fn writer_gate(&self, host_port: u32) -> Option<Arc<HostGate>> {
         self.muxer
-            .conns
+            .connections
             .get(&host_port)
             .map(|c| Arc::clone(&c.writer_gate))
     }
@@ -236,8 +236,8 @@ impl VirtioVsock {
             return;
         };
         let served = tx.serve(mem, |chain| {
-            if let Some(pkt) = Self::read_tx(mem, chain) {
-                self.muxer.handle_pkt(&pkt);
+            if let Some(packet) = Self::read_tx(mem, chain) {
+                self.muxer.handle_packet(&packet);
             }
             0
         });
@@ -373,21 +373,21 @@ impl VirtioVsock {
                 rx.undo_pop();
                 return filled;
             }
-            let pkt = self.muxer.pending.pop_front().unwrap();
-            let pkt = if pkt.len() > cap {
-                self.muxer.split_pending(pkt, cap)
+            let packet = self.muxer.pending.pop_front().unwrap();
+            let packet = if packet.len() > cap {
+                self.muxer.split_pending(packet, cap)
             } else {
-                pkt
+                packet
             };
             let mut off = 0usize;
             for (addr, len) in segs {
-                if off == pkt.len() {
+                if off == packet.len() {
                     break;
                 }
-                let n = (pkt.len() - off).min(len as usize);
+                let n = (packet.len() - off).min(len as usize);
                 // `rx_chain` checked every segment with the same lookup, so a
                 // failure here is a bug in that check, not a guest's buffer.
-                mem.write(addr, &pkt[off..off + n])
+                mem.write(addr, &packet[off..off + n])
                     .expect("a segment rx_chain checked should be in guest RAM");
                 off += n;
             }
@@ -446,13 +446,13 @@ impl virtio::Device for VirtioVsock {
         }
     }
 
-    // Every session is dropped with the queues, since the guest agent that
+    // Every connection is dropped with the queues, since the guest agent that
     // initializes the device again has never seen their `OP_REQUEST`.
     fn reset(&mut self) {
         self.queues = [None, None, None];
         self.state = DeviceState::Inactive;
         self.muxer.pending.clear();
-        self.muxer.conns.clear();
+        self.muxer.connections.clear();
     }
 }
 
@@ -463,7 +463,8 @@ mod tests {
     #[test]
     fn silences_unused_ops() {
         // Keep the event constant referenced. The credit-request one is
-        // exercised for real by `credit_request_answers_only_a_live_session`.
+        // exercised for real by
+        // `credit_request_answers_only_a_live_connection`.
         assert_eq!(EVENT_QUEUE, 2);
     }
 }
@@ -488,10 +489,10 @@ mod session_tests {
         GuestRam::from_ranges(&[(0x4000_0000, len)])
     }
 
-    /// Hands `pkt` to `dev` as the only packet of a transmit drain: handles it,
-    /// then fills the receive queue as the end of the drain does.
-    fn transmit(dev: &mut VirtioVsock, mem: &GuestRam, pkt: &[u8]) {
-        dev.muxer.handle_pkt(pkt);
+    /// Hands `packet` to `dev` as the only packet of a transmit drain: handles
+    /// it, then fills the receive queue as the end of the drain does.
+    fn transmit(dev: &mut VirtioVsock, mem: &GuestRam, packet: &[u8]) {
+        dev.muxer.handle_packet(packet);
         dev.fill_rx_buffers(mem);
     }
 
@@ -500,19 +501,19 @@ mod session_tests {
 
     /// Returns a well-formed packet from the guest agent to host port
     /// `dst_port`, advertising `GUEST_BUF_ALLOC` and nothing consumed.
-    fn pkt(op: u16, dst_port: u32, body: &[u8]) -> Vec<u8> {
-        guest_pkt(op, dst_port, (GUEST_BUF_ALLOC, 0), body)
+    fn packet(op: u16, dst_port: u32, body: &[u8]) -> Vec<u8> {
+        guest_packet(op, dst_port, (GUEST_BUF_ALLOC, 0), body)
     }
 
     /// Returns a header-only packet from the guest agent advertising
     /// `buf_alloc` and `fwd_cnt`.
-    fn credit_pkt(op: u16, dst_port: u32, buf_alloc: u32, fwd_cnt: u32) -> Vec<u8> {
-        guest_pkt(op, dst_port, (buf_alloc, fwd_cnt), &[])
+    fn credit_packet(op: u16, dst_port: u32, buf_alloc: u32, fwd_cnt: u32) -> Vec<u8> {
+        guest_packet(op, dst_port, (buf_alloc, fwd_cnt), &[])
     }
 
     /// Returns a packet from the guest agent to host port `dst_port` that
     /// carries `body` and advertises `credit` as `(buf_alloc, fwd_cnt)`.
-    fn guest_pkt(op: u16, dst_port: u32, credit: (u32, u32), body: &[u8]) -> Vec<u8> {
+    fn guest_packet(op: u16, dst_port: u32, credit: (u32, u32), body: &[u8]) -> Vec<u8> {
         let h = Hdr {
             src_cid: GUEST_CID,
             dst_cid: HOST_CID,
@@ -623,7 +624,7 @@ mod session_tests {
                 .set_read_timeout(Some(Duration::from_millis(200)))
                 .unwrap();
         }
-        let first_port = dev.add_conn(first).unwrap();
+        let first_port = dev.add_connection(first).unwrap();
         dev.connect(&mem, first_port);
         assert_eq!(
             mem.read_u16(BASE + 0x2000 + 2).unwrap(),
@@ -631,7 +632,7 @@ mod session_tests {
             "the first REQUEST took the one RX buffer"
         );
         // No buffer is left, so this REQUEST waits in `pending`.
-        let second_port = dev.add_conn(second).unwrap();
+        let second_port = dev.add_connection(second).unwrap();
         dev.connect(&mem, second_port);
 
         dev.reset();
@@ -712,7 +713,7 @@ mod session_tests {
 
         set_ready_queue(&mut dev, &mem, TX_QUEUE, desc, avail, used);
 
-        let full = pkt(OP_RW, 40000, &vec![0xa5u8; PAYLOAD]);
+        let full = packet(OP_RW, 40000, &vec![0xa5u8; PAYLOAD]);
         assert_eq!(full.len(), HDR_LEN + PAYLOAD);
         mem.write(data, &full).unwrap();
         mem.write_u64(desc, data).unwrap();
@@ -775,38 +776,43 @@ mod session_tests {
         );
     }
 
-    /// Regression for the cross-session injection: session B is registered and
-    /// offered, but the guest never accepted it, so its bytes must not flow.
+    /// Regression for the cross-connection injection: connection B is
+    /// registered and offered, but the guest never accepted it, so its
+    /// bytes must not flow.
     #[test]
-    fn rw_for_a_session_the_guest_never_accepted_is_dropped() {
+    fn rw_for_a_connection_the_guest_never_accepted_is_dropped() {
         let mem = mem_of(0x1000);
         let mut dev = VirtioVsock::new();
 
         let (a_dev, _a) = UnixStream::pair().unwrap();
         let (b_dev, mut b_peer) = UnixStream::pair().unwrap();
-        let port_a = dev.add_conn(a_dev).unwrap();
-        let port_b = dev.add_conn(b_dev).unwrap();
+        let port_a = dev.add_connection(a_dev).unwrap();
+        let port_b = dev.add_connection(b_dev).unwrap();
         dev.connect(&mem, port_a);
         dev.connect(&mem, port_b);
 
         // The guest accepts only A, then tries to write into B.
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port_a, &[]));
-        transmit(&mut dev, &mem, &pkt(OP_RW, port_b, b"STOLEN"));
-        assert!(recv(&mut b_peer, 6).is_none(), "nothing reached session B");
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port_a, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RW, port_b, b"STOLEN"));
+        assert!(
+            recv(&mut b_peer, 6).is_none(),
+            "nothing reached connection B"
+        );
     }
 
-    /// The guest cannot mark a session connected by responding to an offer that
-    /// was never made to it.
+    /// The guest cannot mark a connection connected by responding to an offer
+    /// that was never made to it.
     #[test]
-    fn response_for_an_unoffered_session_is_dropped() {
+    fn response_for_an_unoffered_connection_is_dropped() {
         let mem = mem_of(0x1000);
         let mut dev = VirtioVsock::new();
 
         let (dev_side, mut peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap(); // registered but never
-                                                    // offered
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"STOLEN"));
+        let port = dev.add_connection(dev_side).unwrap(); // registered but
+                                                          // never
+                                                          // offered
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"STOLEN"));
         assert!(
             recv(&mut peer, 6).is_none(),
             "the forged accept was refused"
@@ -814,15 +820,15 @@ mod session_tests {
     }
 
     /// Bogus CIDs, the wrong type, or a source port that is not the agent are
-    /// all dropped, even on an otherwise live session.
+    /// all dropped, even on an otherwise live connection.
     #[test]
     fn packets_not_addressed_to_us_are_dropped() {
         let mem = mem_of(0x1000);
         let mut dev = VirtioVsock::new();
         let (dev_side, mut peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(&mem, port);
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
 
         let mut forged = |mutate: fn(&mut Hdr)| {
             let mut h = Hdr {
@@ -851,79 +857,83 @@ mod session_tests {
 
         // The same packet, unmutated, still works -- the checks are not
         // blanket.
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"STOLEN"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"STOLEN"));
         assert_eq!(recv(&mut peer, 6).as_deref(), Some(&b"STOLEN"[..]));
     }
 
-    /// A credit request is answered only for a session the guest accepted.
+    /// A credit request is answered only for a connection the guest accepted.
     ///
     /// The reply is what makes this interesting: it names a host port, so a
     /// guest that got an answer for a port it was never offered would learn
     /// that the port exists. New, Offered and absent ports must therefore all
     /// stay silent, and only a Connected one gets its credit update.
     #[test]
-    fn credit_request_answers_only_a_live_session() {
+    fn credit_request_answers_only_a_live_connection() {
         let mem = mem_of(0x1000);
         let mut dev = VirtioVsock::new();
 
-        // One session in each state the guest can observe.
+        // One connection in each state the guest can observe.
         let (new_dev, _new_peer) = UnixStream::pair().unwrap();
-        let new_port = dev.add_conn(new_dev).unwrap(); // registered, never
-                                                       // offered
+        let new_port = dev.add_connection(new_dev).unwrap(); // registered,
+                                                             // never
+                                                             // offered
         let (offered_dev, _offered_peer) = UnixStream::pair().unwrap();
-        let offered_port = dev.add_conn(offered_dev).unwrap();
+        let offered_port = dev.add_connection(offered_dev).unwrap();
         dev.connect(&mem, offered_port); // offered, never accepted
         let (live_dev, _live_peer) = UnixStream::pair().unwrap();
-        let live_port = dev.add_conn(live_dev).unwrap();
+        let live_port = dev.add_connection(live_dev).unwrap();
         dev.connect(&mem, live_port);
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, live_port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, live_port, &[]));
 
         // The two offers are pending packets in their own right. Drop them, so
         // whatever is pending after this point came from a credit request.
         dev.muxer.pending.clear();
 
         let absent_port = live_port + 1000;
-        assert!(!dev.muxer.conns.contains_key(&absent_port));
+        assert!(!dev.muxer.connections.contains_key(&absent_port));
         for port in [new_port, offered_port, absent_port] {
-            transmit(&mut dev, &mem, &pkt(OP_CREDIT_REQUEST, port, &[]));
+            transmit(&mut dev, &mem, &packet(OP_CREDIT_REQUEST, port, &[]));
         }
         assert!(
             dev.muxer.pending.is_empty(),
-            "a credit request was answered for a session the guest never accepted"
+            "a credit request was answered for a connection the guest never accepted"
         );
 
-        // The live session still gets its answer, so the gate is not a blanket
-        // refusal.
-        transmit(&mut dev, &mem, &pkt(OP_CREDIT_REQUEST, live_port, &[]));
+        // The live connection still gets its answer, so the gate is not a
+        // blanket refusal.
+        transmit(&mut dev, &mem, &packet(OP_CREDIT_REQUEST, live_port, &[]));
         let reply = dev
             .muxer
             .pending
             .pop_front()
-            .expect("the connected session got no credit update");
+            .expect("the connected connection got no credit update");
         let hdr = Hdr::parse(&reply).expect("the reply parses");
         assert_eq!(hdr.op, OP_CREDIT_UPDATE);
         assert_eq!(hdr.src_port, live_port);
         assert_eq!(hdr.dst_port, AGENT_PORT);
-        assert_eq!(hdr.buf_alloc, OUR_BUF_ALLOC);
+        assert_eq!(hdr.buf_alloc, HOST_BUF_ALLOC);
         assert!(dev.muxer.pending.is_empty(), "exactly one reply");
     }
 
-    /// A session the guest was never offered cannot be torn down by it.
+    /// A connection the guest was never offered cannot be torn down by it.
     #[test]
-    fn shutdown_of_an_unoffered_session_is_dropped() {
+    fn shutdown_of_an_unoffered_connection_is_dropped() {
         let mem = mem_of(0x1000);
         let mut dev = VirtioVsock::new();
         let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
 
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(dev.muxer.conns.contains_key(&port), "the session survived");
+        assert!(
+            dev.muxer.connections.contains_key(&port),
+            "the connection survived"
+        );
 
         dev.connect(&mem, port);
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
         assert!(
-            !dev.muxer.conns.contains_key(&port),
-            "its own session closes"
+            !dev.muxer.connections.contains_key(&port),
+            "its own connection closes"
         );
     }
 
@@ -940,12 +950,12 @@ mod session_tests {
                 .set_read_timeout(Some(Duration::from_millis(200)))
                 .unwrap();
         }
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(&mem, port);
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
 
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         for socket in [&mut reader, &mut peer] {
             assert_eq!(socket.read(&mut [0u8; 1]).unwrap(), 0, "the socket saw EOF");
         }
@@ -953,20 +963,23 @@ mod session_tests {
 
     /// The happy path is intact: offer, accept, relay both ways.
     #[test]
-    fn an_accepted_session_still_relays() {
+    fn an_accepted_connection_still_relays() {
         let mem = mem_of(0x1000);
         let mut dev = VirtioVsock::new();
         let (dev_side, mut peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
 
         dev.connect(&mem, port);
-        assert_eq!(dev.muxer.conns[&port].state, ConnState::Offered);
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
-        assert_eq!(dev.muxer.conns[&port].state, ConnState::Connected);
+        assert_eq!(dev.muxer.connections[&port].state, ConnectionState::Offered);
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
+        assert_eq!(
+            dev.muxer.connections[&port].state,
+            ConnectionState::Connected
+        );
 
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"hello"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"hello"));
         assert_eq!(recv(&mut peer, 5).as_deref(), Some(&b"hello"[..]));
-        assert_eq!(dev.muxer.conns[&port].rx_cnt, 5, "credit accounted");
+        assert_eq!(dev.muxer.connections[&port].fwd_cnt, 5, "credit accounted");
     }
 
     /// Programs the RX queue with `n` buffers of `size` bytes each, the way a
@@ -1026,9 +1039,9 @@ mod session_tests {
         program_rx_buffers(&mut dev, &mem, (desc, avail, used, data), BUFFERS, RXBUF);
 
         let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(&mem, port); // REQUEST takes used slot 0
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
 
         dev.host_data(&mem, port, &vec![b'x'; PAYLOAD]);
 
@@ -1093,7 +1106,7 @@ mod session_tests {
     }
 
     /// Asserts that a one-descriptor receive buffer goes back empty and the
-    /// REQUEST a new session sends takes the good buffer behind it.
+    /// REQUEST a new connection sends takes the good buffer behind it.
     ///
     /// `first` maps the data address to that descriptor's `(address, length,
     /// flags)`.
@@ -1112,7 +1125,7 @@ mod session_tests {
         mem.write_u16(avail + 2, 1).unwrap();
         post_rx_buffer(&mem, desc, avail, 1, BASE + 0x3100);
         let (stream, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(stream).unwrap();
+        let port = dev.add_connection(stream).unwrap();
 
         dev.connect(&mem, port);
 
@@ -1163,9 +1176,9 @@ mod session_tests {
         program_rx_buffers(&mut dev, &mem, (desc, avail, used, data), 4, HDR_LEN as u32);
 
         let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(&mem, port); // REQUEST is header-only and fits exactly
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
         assert_eq!(mem.read_u16(used + 2).unwrap(), 1, "the REQUEST landed");
 
         dev.host_data(&mem, port, b"payload");
@@ -1213,9 +1226,9 @@ mod session_tests {
         set_ready_queue(&mut dev, &mem, RX_QUEUE, desc, avail, used);
 
         let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(&mem, port); // REQUEST takes the first chain
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
         dev.host_data(&mem, port, &vec![b'y'; BODY]);
 
         let entry = used + 4 + 8;
@@ -1239,16 +1252,20 @@ mod session_tests {
     const RINGS: (u64, u64, u64, u64) = (BASE, BASE + 0x200, BASE + 0x400, BASE + 0x1000);
 
     /// Returns a device with eight `RXBUF` receive buffers posted and one
-    /// session the guest accepted with `buf_alloc` of credit.
+    /// connection the guest accepted with `buf_alloc` of credit.
     ///
     /// The REQUEST takes used slot 0.
     fn accepted(mem: &GuestRam, buf_alloc: u32) -> (VirtioVsock, u32, UnixStream) {
         let mut dev = VirtioVsock::new();
         program_rx_buffers(&mut dev, mem, RINGS, 8, RXBUF);
         let (dev_side, peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(mem, port);
-        transmit(&mut dev, mem, &credit_pkt(OP_RESPONSE, port, buf_alloc, 0));
+        transmit(
+            &mut dev,
+            mem,
+            &credit_packet(OP_RESPONSE, port, buf_alloc, 0),
+        );
         (dev, port, peer)
     }
 
@@ -1315,7 +1332,7 @@ mod session_tests {
         // fills the receive queue once at the end.
         for _ in 0..4 {
             repost();
-            dev.muxer.handle_pkt(&pkt(OP_RW, port, b"x"));
+            dev.muxer.handle_packet(&packet(OP_RW, port, b"x"));
         }
         repost();
         dev.fill_rx_buffers(&mem);
@@ -1334,12 +1351,12 @@ mod session_tests {
     fn credit_request_is_answered_in_its_transmit_notification() {
         let mem = mem_of(0x10000);
         let (mut dev, port, _peer) = accepted(&mem, GUEST_BUF_ALLOC);
-        let (desc, avail, used, packet) =
+        let (desc, avail, used, data) =
             (BASE + 0xa000, BASE + 0xa200, BASE + 0xa400, BASE + 0xb000);
         set_ready_queue(&mut dev, &mem, TX_QUEUE, desc, avail, used);
-        let request = pkt(OP_CREDIT_REQUEST, port, &[]);
-        mem.write(packet, &request).unwrap();
-        mem.write_u64(desc, packet).unwrap();
+        let request = packet(OP_CREDIT_REQUEST, port, &[]);
+        mem.write(data, &request).unwrap();
+        mem.write_u64(desc, data).unwrap();
         mem.write_u32(desc + 8, request.len() as u32).unwrap();
         mem.write_u16(avail + 4, 0).unwrap();
         mem.write_u16(avail + 2, 1).unwrap();
@@ -1370,7 +1387,7 @@ mod session_tests {
         transmit(
             &mut dev,
             &mem,
-            &credit_pkt(OP_CREDIT_UPDATE, port, 8192, 8192),
+            &credit_packet(OP_CREDIT_UPDATE, port, 8192, 8192),
         );
         assert_eq!(
             delivered_since_request(&mem),
@@ -1399,7 +1416,7 @@ mod session_tests {
         transmit(
             &mut dev,
             &mem,
-            &credit_pkt(OP_CREDIT_UPDATE, port, GUEST_BUF_ALLOC, 0),
+            &credit_packet(OP_CREDIT_UPDATE, port, GUEST_BUF_ALLOC, 0),
         );
         assert!(!delivered_since_request(&mem).is_empty());
         assert!(gate.wait(|| false), "taking backlog left the gate closed");
@@ -1423,13 +1440,13 @@ mod session_tests {
     }
 
     #[test]
-    fn ending_a_session_opens_its_gate() {
+    fn ending_a_connection_opens_its_gate() {
         let mem = mem_of(0x10000);
         let (mut dev, port, _peer) = accepted(&mem, 0);
         let gate = fill_until_gated(&mut dev, &mem, port);
 
-        transmit(&mut dev, &mem, &pkt(OP_RST, port, &[]));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        transmit(&mut dev, &mem, &packet(OP_RST, port, &[]));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert!(gate.wait(|| false), "the reader would wait forever");
     }
 
@@ -1442,40 +1459,44 @@ mod session_tests {
 
         assert!(dev.host_data(&mem, port, &[b'q'; 6000]).is_none());
         drop(peer);
-        assert!(!dev.host_eof(&mem, port), "a full close read as half");
-        assert!(dev.muxer.conns.contains_key(&port));
+        assert!(
+            !dev.record_host_eof(&mem, port),
+            "a full close read as half"
+        );
+        assert!(dev.muxer.connections.contains_key(&port));
         assert_eq!(delivered_since_request(&mem), [(OP_RW, 4096)]);
 
         transmit(
             &mut dev,
             &mem,
-            &credit_pkt(OP_CREDIT_UPDATE, port, 4096, 4096),
+            &credit_packet(OP_CREDIT_UPDATE, port, 4096, 4096),
         );
         assert_eq!(
             delivered_since_request(&mem),
             [(OP_RW, 4096), (OP_RW, 6000 - 4096), (OP_SHUTDOWN, 0)]
         );
         assert_eq!(last_delivered(&mem).flags, SHUTDOWN_BOTH);
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
     }
 
     #[test]
     fn credit_survives_counter_wrap_and_refuses_a_bogus_fwd_cnt() {
         let mut dev = VirtioVsock::new();
         let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
-        let conn = dev.muxer.conns.get_mut(&port).unwrap();
-        conn.peer_buf_alloc = 4096;
-        conn.tx_cnt = 10;
-        conn.peer_fwd_cnt = u32::MAX - 5; // 16 bytes in flight across the wrap
-        assert_eq!(conn.credit(), 4096 - 16);
+        let port = dev.add_connection(dev_side).unwrap();
+        let connection = dev.muxer.connections.get_mut(&port).unwrap();
+        connection.peer_buf_alloc = 4096;
+        connection.tx_cnt = 10;
+        // 16 bytes are in flight across the wrap.
+        connection.peer_fwd_cnt = u32::MAX - 5;
+        assert_eq!(connection.credit(), 4096 - 16);
 
         // The guest reports one byte more than it was ever sent.
-        conn.peer_fwd_cnt = 11;
-        assert_eq!(conn.credit(), 0);
+        connection.peer_fwd_cnt = 11;
+        assert_eq!(connection.credit(), 0);
     }
 
-    /// Returns a device with one accepted session whose host socket is full,
+    /// Returns a device with one accepted connection whose host socket is full,
     /// with the socket's peer and the number of bytes that filled it.
     ///
     /// No RX queue is programmed, so what the device queues for the guest
@@ -1486,9 +1507,9 @@ mod session_tests {
         let mut dev = VirtioVsock::new();
         let (dev_side, peer) = UnixStream::pair().unwrap();
         let mut filler = dev_side.try_clone().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(&mem, port);
-        transmit(&mut dev, &mem, &pkt(OP_RESPONSE, port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
         dev.muxer.pending.clear();
 
         // A blocking socket would hang the fill below, and a vCPU in a send.
@@ -1496,7 +1517,7 @@ mod session_tests {
         let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&filler), libc::F_GETFL) };
         assert!(
             flags & libc::O_NONBLOCK != 0,
-            "add_conn left the host socket blocking"
+            "add_connection left the host socket blocking"
         );
         let mut filled = 0;
         loop {
@@ -1519,9 +1540,9 @@ mod session_tests {
         let gate = dev.writer_gate(port).unwrap();
         assert!(!gate.wait(|| false), "the writer gate starts closed");
 
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"held"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"held"));
         assert_eq!(
-            dev.muxer.conns[&port].rx_cnt, 0,
+            dev.muxer.connections[&port].fwd_cnt, 0,
             "credit for bytes not sent"
         );
         assert!(dev.muxer.pending.is_empty(), "a credit update went out");
@@ -1540,16 +1561,16 @@ mod session_tests {
     fn guest_overrunning_our_credit_is_reset() {
         let mem = mem_of(0x1000);
         let (mut dev, port, _peer, _) = host_socket_full();
-        let full = vec![0u8; OUR_BUF_ALLOC as usize];
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, &full));
+        let full = vec![0u8; HOST_BUF_ALLOC as usize];
+        transmit(&mut dev, &mem, &packet(OP_RW, port, &full));
         assert!(
-            dev.muxer.conns.contains_key(&port),
+            dev.muxer.connections.contains_key(&port),
             "the credit itself was refused"
         );
         assert!(dev.muxer.pending.is_empty());
 
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"x"));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"x"));
+        assert!(!dev.muxer.connections.contains_key(&port));
         let rst = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
         assert_eq!((rst.op, rst.src_port), (OP_RST, port));
     }
@@ -1558,11 +1579,11 @@ mod session_tests {
     fn overrun_reset_carries_the_bytes_the_host_took() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"abc"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"abc"));
         assert_eq!(recv(&mut peer, 3).as_deref(), Some(&b"abc"[..]));
 
-        let over = vec![0u8; OUR_BUF_ALLOC as usize + 1];
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, &over));
+        let over = vec![0u8; HOST_BUF_ALLOC as usize + 1];
+        transmit(&mut dev, &mem, &packet(OP_RW, port, &over));
         let rst = last_delivered(&mem);
         assert_eq!((rst.op, rst.fwd_cnt), (OP_RST, 3));
     }
@@ -1577,7 +1598,7 @@ mod session_tests {
         let (mut dev, port, peer) = accepted(&mem, GUEST_BUF_ALLOC);
         drop(peer);
 
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"late"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"late"));
         let hdrs = delivered_hdrs(&mem);
         assert_eq!(
             hdrs.iter()
@@ -1588,9 +1609,9 @@ mod session_tests {
         );
 
         // A second failed send changes nothing.
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"more"));
-        dev.host_eof(&mem, port);
-        assert!(!dev.muxer.conns.contains_key(&port));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"more"));
+        dev.record_host_eof(&mem, port);
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(
             delivered_since_request(&mem),
             [(OP_SHUTDOWN, 0), (OP_CREDIT_UPDATE, 0), (OP_RST, 0)]
@@ -1608,10 +1629,14 @@ mod session_tests {
         drop(peer);
 
         // The guest still advertises its 4 KiB, so the write grants nothing.
-        transmit(&mut dev, &mem, &guest_pkt(OP_RW, port, (4096, 0), b"echo"));
-        dev.host_eof(&mem, port);
+        transmit(
+            &mut dev,
+            &mem,
+            &guest_packet(OP_RW, port, (4096, 0), b"echo"),
+        );
+        dev.record_host_eof(&mem, port);
         assert!(
-            dev.muxer.conns.contains_key(&port),
+            dev.muxer.connections.contains_key(&port),
             "the backlog was dropped"
         );
 
@@ -1619,7 +1644,7 @@ mod session_tests {
         transmit(
             &mut dev,
             &mem,
-            &credit_pkt(OP_CREDIT_UPDATE, port, 4096, 4096),
+            &credit_packet(OP_CREDIT_UPDATE, port, 4096, 4096),
         );
         let got = delivered_since_request(&mem);
         let host_bytes: usize = got
@@ -1629,7 +1654,7 @@ mod session_tests {
             .sum();
         assert_eq!(host_bytes, 6000);
         assert_eq!(got.last(), Some(&(OP_RST, 0)));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
     }
 
     // A guest that wrote and closed used to lose what the host socket had not
@@ -1638,16 +1663,16 @@ mod session_tests {
     fn guest_close_waits_for_the_host_to_take_its_bytes() {
         let mem = mem_of(0x1000);
         let (mut dev, port, mut peer, filled) = host_socket_full();
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"tail"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"tail"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
         assert!(
-            dev.muxer.conns.contains_key(&port),
+            dev.muxer.connections.contains_key(&port),
             "the guest's tail was dropped"
         );
 
         assert!(recv(&mut peer, filled).is_some());
         assert!(!dev.flush_to_host(&mem, port), "the writer is still needed");
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"tail"[..]));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
     }
@@ -1659,21 +1684,24 @@ mod session_tests {
     fn host_close_leaves_guest_bytes_to_the_writer() {
         let mem = mem_of(0x1000);
         let (mut dev, port, peer, _) = host_socket_full();
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"reply"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"reply"));
         drop(peer);
-        assert!(!dev.host_eof(&mem, port), "a full close read as half");
+        assert!(
+            !dev.record_host_eof(&mem, port),
+            "a full close read as half"
+        );
         let shutdown = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
         assert_eq!((shutdown.op, shutdown.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
         // A Linux guest with nothing left to read answers a full shutdown
         // with OP_RST at once.
-        transmit(&mut dev, &mem, &pkt(OP_RST, port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RST, port, &[]));
         assert!(
-            dev.muxer.conns.contains_key(&port),
+            dev.muxer.connections.contains_key(&port),
             "the connection went before the writer"
         );
 
         assert!(!dev.flush_to_host(&mem, port));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert!(
             dev.muxer.pending.is_empty(),
             "a packet went to a guest that reset"
@@ -1686,10 +1714,10 @@ mod session_tests {
     fn guest_reset_keeps_bytes_the_host_has_not_taken() {
         let mem = mem_of(0x1000);
         let (mut dev, port, mut peer, filled) = host_socket_full();
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"tail"));
-        transmit(&mut dev, &mem, &pkt(OP_RST, port, &[]));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"tail"));
+        transmit(&mut dev, &mem, &packet(OP_RST, port, &[]));
         assert!(
-            dev.muxer.conns.contains_key(&port),
+            dev.muxer.connections.contains_key(&port),
             "the guest's tail was dropped"
         );
 
@@ -1708,13 +1736,13 @@ mod session_tests {
     fn guest_close_gets_a_reset_once_its_bytes_are_out() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"bye"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"bye"));
         transmit(
             &mut dev,
             &mem,
             &shutdown_from_guest(port, SHUTDOWN_RCV | SHUTDOWN_SEND),
         );
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(recv(&mut peer, 3).as_deref(), Some(&b"bye"[..]));
         assert_eq!(delivered_since_request(&mem).last(), Some(&(OP_RST, 0)));
     }
@@ -1725,7 +1753,7 @@ mod session_tests {
     fn guest_half_close_gets_no_reset() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"req"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"req"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
         assert_eq!(recv(&mut peer, 3).as_deref(), Some(&b"req"[..]));
         assert!(
@@ -1740,13 +1768,13 @@ mod session_tests {
     fn host_half_close_keeps_guest_bytes_the_host_has_not_taken() {
         let mem = mem_of(0x1000);
         let (mut dev, port, mut peer, filled) = host_socket_full();
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"reply"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"reply"));
         peer.shutdown(Shutdown::Write).unwrap();
-        dev.host_eof(&mem, port);
+        dev.record_host_eof(&mem, port);
         let shutdown = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
         assert_eq!((shutdown.op, shutdown.flags), (OP_SHUTDOWN, SHUTDOWN_SEND));
         assert!(
-            dev.muxer.conns.contains_key(&port),
+            dev.muxer.connections.contains_key(&port),
             "the guest's reply was dropped"
         );
 
@@ -1754,7 +1782,7 @@ mod session_tests {
         assert!(dev.flush_to_host(&mem, port), "the host still reads");
         assert_eq!(recv(&mut peer, 5).as_deref(), Some(&b"reply"[..]));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
     }
 
@@ -1777,9 +1805,12 @@ mod session_tests {
     fn guest_shut_wr_keeps_host_bytes_flowing_to_the_guest() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"req"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"req"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(dev.muxer.conns.contains_key(&port), "both directions ended");
+        assert!(
+            dev.muxer.connections.contains_key(&port),
+            "both directions ended"
+        );
         assert_eq!(recv(&mut peer, 3).as_deref(), Some(&b"req"[..]));
         assert_eq!(
             peer.read(&mut [0u8; 1]).unwrap(),
@@ -1798,10 +1829,10 @@ mod session_tests {
 
         // The host closes too, so the connection ends without a reset.
         drop(peer);
-        dev.host_eof(&mem, port);
+        dev.record_host_eof(&mem, port);
         assert_eq!(last_delivered(&mem).op, OP_SHUTDOWN);
         assert_eq!(last_delivered(&mem).flags, SHUTDOWN_BOTH);
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(resets_delivered(&mem), 0);
     }
 
@@ -1811,7 +1842,7 @@ mod session_tests {
     fn guest_shut_wr_waits_for_the_host_to_take_the_tail() {
         let mem = mem_of(0x1000);
         let (mut dev, port, mut peer, filled) = host_socket_full();
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"tail"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"tail"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
         assert!(recv(&mut peer, filled).is_some());
         assert!(dev.flush_to_host(&mem, port));
@@ -1821,7 +1852,7 @@ mod session_tests {
             0,
             "the host did not see EOF"
         );
-        assert!(dev.muxer.conns.contains_key(&port));
+        assert!(dev.muxer.connections.contains_key(&port));
     }
 
     // A host `shutdown(SHUT_WR)` used to reach the guest as a shutdown of both
@@ -1830,11 +1861,11 @@ mod session_tests {
     fn host_shut_wr_lets_the_guest_reply() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"hi"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"hi"));
         assert_eq!(recv(&mut peer, 2).as_deref(), Some(&b"hi"[..]));
         assert!(dev.host_data(&mem, port, b"REQ\n").is_none());
         peer.shutdown(Shutdown::Write).unwrap();
-        dev.host_eof(&mem, port);
+        dev.record_host_eof(&mem, port);
         assert_eq!(
             delivered_since_request(&mem),
             [(OP_CREDIT_UPDATE, 0), (OP_RW, 4), (OP_SHUTDOWN, 0)]
@@ -1844,15 +1875,15 @@ mod session_tests {
         let shutdown = last_delivered(&mem);
         assert_eq!((shutdown.flags, shutdown.fwd_cnt), (SHUTDOWN_SEND, 2));
         assert!(
-            dev.muxer.conns.contains_key(&port),
+            dev.muxer.connections.contains_key(&port),
             "the host end was dropped"
         );
 
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"REPLY 4\n"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"REPLY 4\n"));
         assert_eq!(recv(&mut peer, 8).as_deref(), Some(&b"REPLY 4\n"[..]));
 
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
         assert_eq!(last_delivered(&mem).op, OP_RST, "the guest close waits 8 s");
         assert_eq!(resets_delivered(&mem), 1);
@@ -1862,16 +1893,16 @@ mod session_tests {
     // guest's socket is still half-open, and only a shutdown of both directions
     // lets Linux release it without a reset.
     #[test]
-    fn both_half_closes_end_the_session_without_a_reset() {
+    fn both_half_closes_end_the_connection_without_a_reset() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
         peer.shutdown(Shutdown::Write).unwrap();
-        dev.host_eof(&mem, port);
+        dev.record_host_eof(&mem, port);
         assert_eq!(last_delivered(&mem).flags, SHUTDOWN_SEND);
 
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"last"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"last"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"last"[..]));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
         let last = last_delivered(&mem);
@@ -1887,13 +1918,13 @@ mod session_tests {
         let mem = mem_of(0x10000);
         let (mut dev, port, peer) = accepted(&mem, GUEST_BUF_ALLOC);
         peer.shutdown(Shutdown::Write).unwrap();
-        dev.host_eof(&mem, port);
+        dev.record_host_eof(&mem, port);
         assert_eq!(last_delivered(&mem).flags, SHUTDOWN_SEND);
 
         drop(peer);
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"late"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"late"));
         assert_eq!(last_delivered(&mem).op, OP_RST);
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(resets_delivered(&mem), 1);
     }
 
@@ -1915,7 +1946,7 @@ mod session_tests {
             } else {
                 Some(peer)
             };
-            let port = dev.add_conn(dev_side).unwrap();
+            let port = dev.add_connection(dev_side).unwrap();
             dev.connect(&mem, port);
 
             dev.give_up(&mem, port);
@@ -1941,26 +1972,26 @@ mod session_tests {
         let (mut dev, port, mut peer) = accepted(&mem, 0);
         assert!(dev.host_data(&mem, port, b"unread").is_none());
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_RCV));
-        assert!(dev.muxer.conns[&port].backlog.is_empty());
+        assert!(dev.muxer.connections[&port].backlog.is_empty());
         let gate = dev.host_data(&mem, port, b"more");
         assert!(
             gate.is_some_and(|gate| !gate.wait(|| false)),
             "the reader goes on reading host bytes nobody takes"
         );
-        assert!(dev.muxer.conns[&port].backlog.is_empty());
+        assert!(dev.muxer.connections[&port].backlog.is_empty());
 
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"still"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"still"));
         assert_eq!(recv(&mut peer, 5).as_deref(), Some(&b"still"[..]));
     }
 
     #[test]
-    fn guest_rst_after_a_half_close_ends_the_session() {
+    fn guest_rst_after_a_half_close_ends_the_connection() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(dev.muxer.conns.contains_key(&port));
-        transmit(&mut dev, &mem, &pkt(OP_RST, port, &[]));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(dev.muxer.connections.contains_key(&port));
+        transmit(&mut dev, &mem, &packet(OP_RST, port, &[]));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "the host saw EOF");
         assert_eq!(resets_delivered(&mem), 0);
     }
@@ -1973,12 +2004,12 @@ mod session_tests {
         let (mut dev, port, _peer) = accepted(&mem, 0);
         let gate = fill_until_gated(&mut dev, &mem, port);
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_RCV));
-        assert!(dev.muxer.conns[&port].backlog.is_empty());
+        assert!(dev.muxer.connections[&port].backlog.is_empty());
         assert!(!gate.wait(|| false), "the reader goes on reading");
 
         // Dropping the connection still lets the reader go.
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert!(gate.wait(|| false), "the reader waits forever");
     }
 
@@ -1989,19 +2020,22 @@ mod session_tests {
     fn guest_close_with_a_tail_keeps_reading_host_bytes() {
         let mem = mem_of(0x1000);
         let (mut dev, port, mut peer, filled) = host_socket_full();
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"tail"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"tail"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_BOTH));
-        assert!(dev.muxer.conns.contains_key(&port), "the tail was dropped");
+        assert!(
+            dev.muxer.connections.contains_key(&port),
+            "the tail was dropped"
+        );
         assert!(
             dev.host_data(&mem, port, b"more").is_none(),
             "the reader stops reading host bytes"
         );
-        assert!(dev.muxer.conns[&port].backlog.is_empty());
+        assert!(dev.muxer.connections[&port].backlog.is_empty());
 
         assert!(recv(&mut peer, filled).is_some());
         assert!(!dev.flush_to_host(&mem, port), "the connection did not end");
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"tail"[..]));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
     }
 
     // A reader that waits after a guest `SHUT_RD` goes back to reading once the
@@ -2010,13 +2044,16 @@ mod session_tests {
     fn guest_close_after_shut_rd_opens_the_reader_gate() {
         let mem = mem_of(0x1000);
         let (mut dev, port, _peer, _filled) = host_socket_full();
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"tail"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"tail"));
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_RCV));
         let gate = dev.host_data(&mem, port, b"more").unwrap();
         assert!(!gate.wait(|| false), "the reader goes on reading");
 
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_SEND));
-        assert!(dev.muxer.conns.contains_key(&port), "the tail was dropped");
+        assert!(
+            dev.muxer.connections.contains_key(&port),
+            "the tail was dropped"
+        );
         assert!(gate.wait(|| false), "the reader still waits");
     }
 
@@ -2027,14 +2064,14 @@ mod session_tests {
     fn dropping_a_half_closed_connection_ends_the_host_side() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
-        let mut reader = dev.muxer.conns[&port].stream.try_clone().unwrap();
+        let mut reader = dev.muxer.connections[&port].stream.try_clone().unwrap();
         // macOS refuses the timeout on a stream that has been shut down.
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         peer.shutdown(Shutdown::Write).unwrap();
         assert_eq!(reader.read(&mut [0u8; 1]).unwrap(), 0);
-        assert!(dev.host_eof(&mem, port), "the host is half open");
+        assert!(dev.record_host_eof(&mem, port), "the host is half open");
 
-        dev.drop_conns();
+        dev.drop_connections();
         assert!(
             matches!(peer.read(&mut [0u8; 1]), Ok(0)),
             "the host saw no EOF"
@@ -2051,17 +2088,17 @@ mod session_tests {
         let (mut dev, port, peer) = accepted(&mem, GUEST_BUF_ALLOC);
         transmit(&mut dev, &mem, &shutdown_from_guest(port, SHUTDOWN_RCV));
         peer.shutdown(Shutdown::Write).unwrap();
-        assert!(dev.host_eof(&mem, port), "the host is half open");
+        assert!(dev.record_host_eof(&mem, port), "the host is half open");
         assert!(
             delivered_hdrs(&mem).is_empty(),
             "a needless shutdown went out"
         );
 
         drop(peer);
-        dev.host_hung_up(&mem, port);
+        dev.record_host_hung_up(&mem, port);
         let last = last_delivered(&mem);
         assert_eq!((last.op, last.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(delivered_hdrs(&mem).len(), 1);
     }
 
@@ -2072,14 +2109,14 @@ mod session_tests {
     fn host_close_after_a_half_close_reaches_an_idle_guest() {
         let mem = mem_of(0x10000);
         let (mut dev, port, mut peer) = accepted(&mem, GUEST_BUF_ALLOC);
-        transmit(&mut dev, &mem, &pkt(OP_RW, port, b"hi"));
+        transmit(&mut dev, &mem, &packet(OP_RW, port, b"hi"));
         assert_eq!(recv(&mut peer, 2).as_deref(), Some(&b"hi"[..]));
         peer.shutdown(Shutdown::Write).unwrap();
-        assert!(dev.host_eof(&mem, port), "the host is half open");
+        assert!(dev.record_host_eof(&mem, port), "the host is half open");
         assert_eq!(last_delivered(&mem).flags, SHUTDOWN_SEND);
 
         let source = crate::teardown::StopSource::new().unwrap();
-        let stream = dev.muxer.conns[&port].stream.try_clone().unwrap();
+        let stream = dev.muxer.connections[&port].stream.try_clone().unwrap();
         let token = source.token();
         let watcher = std::thread::spawn(move || wait_host_close(&stream, &token));
         std::thread::sleep(HALF_CLOSE_POLL * 2);
@@ -2092,13 +2129,13 @@ mod session_tests {
         }
         source.request_stop();
         assert!(watcher.join().unwrap(), "the close was not seen");
-        dev.host_hung_up(&mem, port);
+        dev.record_host_hung_up(&mem, port);
         let last = last_delivered(&mem);
         assert_eq!(
             (last.op, last.flags, last.fwd_cnt),
             (OP_SHUTDOWN, SHUTDOWN_BOTH, 2)
         );
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
         assert_eq!(resets_delivered(&mem), 0);
     }
 
@@ -2120,17 +2157,17 @@ mod session_tests {
         let (mut dev, port, peer) = accepted(&mem, 4096);
         assert!(dev.host_data(&mem, port, &[b'q'; 6000]).is_none());
         peer.shutdown(Shutdown::Write).unwrap();
-        assert!(dev.host_eof(&mem, port), "the host is half open");
+        assert!(dev.record_host_eof(&mem, port), "the host is half open");
         drop(peer);
 
         transmit(
             &mut dev,
             &mem,
-            &credit_pkt(OP_CREDIT_UPDATE, port, 4096, 4096),
+            &credit_packet(OP_CREDIT_UPDATE, port, 4096, 4096),
         );
         let last = last_delivered(&mem);
         assert_eq!((last.op, last.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
-        assert!(!dev.muxer.conns.contains_key(&port));
+        assert!(!dev.muxer.connections.contains_key(&port));
     }
 
     #[test]
@@ -2153,7 +2190,7 @@ mod session_tests {
 
     /// Returns an `OP_SHUTDOWN` from the guest agent carrying `flags`.
     fn shutdown_from_guest(port: u32, flags: u32) -> Vec<u8> {
-        let mut h = Hdr::parse(&pkt(OP_SHUTDOWN, port, &[])).unwrap();
+        let mut h = Hdr::parse(&packet(OP_SHUTDOWN, port, &[])).unwrap();
         h.flags = flags;
         h.to_bytes().to_vec()
     }
@@ -2200,17 +2237,17 @@ mod session_tests {
         )
     }
 
-    /// Returns a device with three RX buffers and a connected session on the
+    /// Returns a device with three RX buffers and a connected connection on the
     /// returned port.
     ///
-    /// The session's `OP_REQUEST` takes buffer 0.
+    /// The connection's `OP_REQUEST` takes buffer 0.
     fn connected_with_three_buffers(mem: &GuestRam) -> (VirtioVsock, u32, UnixStream) {
         let mut dev = VirtioVsock::new();
         program_rx_buffers(&mut dev, mem, RINGS, 3, RXBUF);
         let (dev_side, peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(mem, port);
-        dev.muxer.handle_pkt(&pkt(OP_RESPONSE, port, &[]));
+        dev.muxer.handle_packet(&packet(OP_RESPONSE, port, &[]));
         (dev, port, peer)
     }
 
@@ -2269,9 +2306,9 @@ mod session_tests {
         let mut dev = VirtioVsock::new();
         program_rx_buffers(&mut dev, &mem, RINGS, 3, SMALL);
         let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(&mem, port);
-        dev.muxer.handle_pkt(&pkt(OP_RESPONSE, port, &[]));
+        dev.muxer.handle_packet(&packet(OP_RESPONSE, port, &[]));
         // Buffer 1 has room for 16 bytes but lies outside guest RAM, and
         // buffer 2 holds a whole packet.
         mem.write_u64(desc + 16, BASE + 0x10_0000).unwrap();
@@ -2301,9 +2338,9 @@ mod session_tests {
         let mut dev = VirtioVsock::new();
         program_rx_buffers(&mut dev, &mem, RINGS, 6, RXBUF);
         let (dev_side, _peer) = UnixStream::pair().unwrap();
-        let port = dev.add_conn(dev_side).unwrap();
+        let port = dev.add_connection(dev_side).unwrap();
         dev.connect(&mem, port);
-        dev.muxer.handle_pkt(&pkt(OP_RESPONSE, port, &[]));
+        dev.muxer.handle_packet(&packet(OP_RESPONSE, port, &[]));
         // Buffer 4 is the fifth in line: 44 bytes, outside guest RAM.
         mem.write_u64(desc + 4 * 16, BASE + 0x10_0000).unwrap();
         mem.write_u32(desc + 4 * 16 + 8, HDR_LEN as u32).unwrap();
