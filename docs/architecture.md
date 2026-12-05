@@ -586,6 +586,13 @@ accepts, and reads the host sockets into the guest's receive buffers. A turn
 takes at most a queue's worth of packets and a bounded number of reads and
 accepts, so no connection holds the others up.
 
+The control packets that wait for a receive buffer are bounded. At most one
+credit update waits for each connection, and a closed connection keeps its place
+among the 1023 connections until the guest has been sent its packets. The device
+refuses a connection request of the guest with a reset, and at most 256 of those
+wait: a request past them gets none, and the guest's connect ends in its own
+timeout.
+
 The worker reads a host socket for the guest only when the guest has credit and
 a receive buffer for the bytes. It reads into one buffer of its own and copies
 the bytes from there into the guest's buffers. One read fills up to 16 of them.

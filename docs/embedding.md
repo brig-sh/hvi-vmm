@@ -360,11 +360,12 @@ the program or a process it starts can get a descriptor numbered past what an
 processes which may use `select(2)` sets their soft limit back, for example with
 `setrlimit` in a `pre_exec` hook.
 
-A connection's place is free again once hvi has dropped the connection. hvi
-drops a connection whose client has closed once the guest has taken the bytes
-the client wrote, or has reset the connection. A guest that never answers
-therefore keeps the place of a client that wrote and then closed, until the VM
-stops.
+A connection's place is free again once hvi has dropped the connection and the
+guest has been sent the packets that tell it so. hvi drops a connection whose
+client has closed once the guest has taken the bytes the client wrote, or has
+reset the connection. A guest that takes nothing off its receive queue therefore
+keeps the place of every client that closed, and one that never answers keeps
+the place of a client that wrote and then closed, until the VM stops.
 
 hvi sends host bytes only as fast as the guest reads them, and guest bytes only
 as fast as the host client reads them. While one side is behind, the other

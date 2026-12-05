@@ -68,6 +68,36 @@ pub(super) enum ConnectionState {
     Connected,
 }
 
+/// The most resets for the guest's own connection requests that wait for a
+/// receive buffer.
+///
+/// The device refuses each request of the guest with a reset, and nothing else
+/// limits how many a guest sends. A request past the bound gets no reset, and
+/// the guest's connect ends in its own timeout.
+pub(super) const MAX_PENDING_REPLIES: usize = 256;
+
+/// The most control packets that wait for one connection.
+///
+/// A connection queues its request, at most one credit update, and the packets
+/// that tell the guest how it ended.
+#[cfg(test)]
+pub(super) const MAX_PACKETS_PER_CONNECTION: usize = 5;
+
+/// A control packet that waits for a receive buffer.
+enum Pending {
+    /// A packet of the connection on a host port.
+    Packet {
+        /// The host port.
+        port: u32,
+        /// The packet, which is a header.
+        header: Hdr,
+    },
+    /// The reset that answers a connection request of the guest.
+    Reply(Vec<u8>),
+    /// The credit update of the connection on a host port.
+    Credit(u32),
+}
+
 /// The host port of a run's first connection.
 const FIRST_HOST_PORT: u32 = 40000;
 
@@ -127,6 +157,8 @@ pub(super) struct Connection {
     pub(super) peer_fwd_cnt: u32,
     /// The host bytes sent to the guest.
     pub(super) tx_cnt: u32,
+    /// Whether a credit update waits for a receive buffer.
+    credit_queued: bool,
 }
 
 impl Drop for Connection {
@@ -178,13 +210,18 @@ impl Connection {
 ///
 /// It touches no queue, and it reads no host byte for the guest.
 pub(super) struct Muxer {
-    /// Control packets for the guest that wait for an RX buffer, each a header
-    /// long.
-    pub(super) pending: VecDeque<Vec<u8>>,
+    /// The control packets for the guest that wait for a receive buffer.
+    pending: VecDeque<Pending>,
+    /// How many of them are [`Pending::Reply`].
+    replies: usize,
     /// The live connections, keyed by host port.
     pub(super) connections: HashMap<u32, Connection>,
+    /// The host ports of the dropped connections whose packets still wait, with
+    /// the number of those packets. Each keeps its place among the connections
+    /// until the guest has been sent them.
+    departed: HashMap<u32, usize>,
     /// The host port the next connection gets.
-    pub(super) next_port: u32,
+    next_port: u32,
 }
 
 impl Muxer {
@@ -192,7 +229,9 @@ impl Muxer {
     pub(super) fn new() -> Self {
         Self {
             pending: VecDeque::new(),
+            replies: 0,
             connections: HashMap::new(),
+            departed: HashMap::new(),
             next_port: FIRST_HOST_PORT,
         }
     }
@@ -233,6 +272,7 @@ impl Muxer {
                 peer_buf_alloc: 0,
                 peer_fwd_cnt: 0,
                 tx_cnt: 0,
+                credit_queued: false,
             },
         );
         Ok(port)
@@ -269,7 +309,10 @@ impl Muxer {
             buf_alloc: HOST_BUF_ALLOC,
             ..Hdr::default()
         };
-        self.pending.push_back(hdr.to_bytes().to_vec());
+        self.pending.push_back(Pending::Packet {
+            port: host_port,
+            header: hdr,
+        });
     }
 
     /// Returns what a read of the host socket of `host_port` is for now.
@@ -367,25 +410,94 @@ impl Muxer {
         self.record_host_hung_up(host_port);
     }
 
+    /// Returns the number of control packets that wait for the guest.
+    #[cfg(test)]
+    pub(super) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Returns whether a control packet waits for the guest.
     pub(super) fn has_packet(&self) -> bool {
         !self.pending.is_empty()
     }
 
     /// Takes the next control packet for the guest.
+    ///
+    /// A packet of a connection that is still there gets the connection's
+    /// `fwd_cnt` of this moment, so the counts the guest receives never go
+    /// back.
     pub(super) fn take_packet(&mut self) -> Option<Vec<u8>> {
-        self.pending.pop_front()
+        loop {
+            match self.pending.pop_front()? {
+                Pending::Packet { port, header } => {
+                    if let Some(left) = self.departed.get_mut(&port) {
+                        *left -= 1;
+                        if *left == 0 {
+                            self.departed.remove(&port);
+                        }
+                    }
+                    let fwd_cnt = self
+                        .connections
+                        .get(&port)
+                        .map_or(header.fwd_cnt, |connection| connection.fwd_cnt);
+                    return Some(Hdr { fwd_cnt, ..header }.to_bytes().to_vec());
+                }
+                Pending::Reply(bytes) => {
+                    self.replies -= 1;
+                    return Some(bytes);
+                }
+                // The update of a connection that has gone is not sent.
+                Pending::Credit(port) => {
+                    if let Some(connection) = self.connections.get_mut(&port) {
+                        connection.credit_queued = false;
+                        return Some(Self::control_packet(
+                            port,
+                            OP_CREDIT_UPDATE,
+                            0,
+                            connection.fwd_cnt,
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// Returns the number of connections.
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.connections.len()
+    }
+
+    /// Returns the number of places taken among the connections: the live
+    /// ones, and the dropped ones whose packets still wait for the guest.
+    pub(super) fn places_taken(&self) -> usize {
+        self.connections.len() + self.departed.len()
+    }
+
+    /// Drops connection `host_port`, with no word to the guest.
+    ///
+    /// It keeps its place until the guest has been sent the packets that wait
+    /// for it.
+    pub(super) fn remove(&mut self, host_port: u32) {
+        if self.connections.remove(&host_port).is_none() {
+            return;
+        }
+        let waiting = self
+            .pending
+            .iter()
+            .filter(|pending| matches!(pending, Pending::Packet { port, .. } if *port == host_port))
+            .count();
+        if waiting > 0 {
+            self.departed.insert(host_port, waiting);
+        }
     }
 
     /// Drops every connection and every control packet for the guest.
     pub(super) fn clear(&mut self) {
         self.pending.clear();
+        self.replies = 0;
         self.connections.clear();
+        self.departed.clear();
     }
 
     /// Records that the host's end was found on the socket of `host_port`.
@@ -449,8 +561,11 @@ impl Muxer {
         if guest_open && connection.host_eof && connection.told != SHUTDOWN_BOTH {
             if connection.host_gone {
                 connection.reset_sent = true;
-                let packet = Self::control_packet(host_port, OP_RST, 0, connection.fwd_cnt);
-                self.pending.push_back(packet);
+                let header = Self::control_header(host_port, OP_RST, 0, connection.fwd_cnt);
+                self.pending.push_back(Pending::Packet {
+                    port: host_port,
+                    header,
+                });
             } else {
                 // A guest that receives nothing more needs to hear only that
                 // the host receives nothing more either.
@@ -464,27 +579,30 @@ impl Muxer {
                 }
                 if flags & !connection.told != 0 {
                     connection.told |= flags;
-                    let packet = Self::control_packet(
+                    let header = Self::control_header(
                         host_port,
                         OP_SHUTDOWN,
                         connection.told,
                         connection.fwd_cnt,
                     );
-                    self.pending.push_back(packet);
+                    self.pending.push_back(Pending::Packet {
+                        port: host_port,
+                        header,
+                    });
                 }
             }
         }
         if connection.to_guest_done() && connection.to_host_done() {
             if !connection.guest_reset && !connection.reset_sent {
                 let packet = if connection.guest_full_close() {
-                    Some(Self::control_packet(
+                    Some(Self::control_header(
                         host_port,
                         OP_RST,
                         0,
                         connection.fwd_cnt,
                     ))
                 } else if connection.told != SHUTDOWN_BOTH {
-                    Some(Self::control_packet(
+                    Some(Self::control_header(
                         host_port,
                         OP_SHUTDOWN,
                         SHUTDOWN_BOTH,
@@ -493,9 +611,12 @@ impl Muxer {
                 } else {
                     None
                 };
-                self.pending.extend(packet);
+                self.pending.extend(packet.map(|header| Pending::Packet {
+                    port: host_port,
+                    header,
+                }));
             }
-            self.connections.remove(&host_port);
+            self.remove(host_port);
         }
     }
 
@@ -522,26 +643,23 @@ impl Muxer {
         let guest_sends = !connection.guest_send_shut && !connection.reset_sent;
         if guest_sends && connection.told & SHUTDOWN_RCV == 0 && !reset_due {
             connection.told |= SHUTDOWN_RCV;
-            let packet =
-                Self::control_packet(host_port, OP_SHUTDOWN, SHUTDOWN_RCV, connection.fwd_cnt);
-            self.pending.push_back(packet);
+            let header =
+                Self::control_header(host_port, OP_SHUTDOWN, SHUTDOWN_RCV, connection.fwd_cnt);
+            self.pending.push_back(Pending::Packet {
+                port: host_port,
+                header,
+            });
         }
         self.settle(host_port);
     }
 
-    /// Drops connection `host_port` with no word to the guest, which was not
-    /// asked for it yet.
-    pub(super) fn remove(&mut self, host_port: u32) {
-        self.connections.remove(&host_port);
-    }
-
-    /// Returns a header-only packet from host port `host_port` to the agent,
+    /// Returns the header of a packet from host port `host_port` to the agent,
     /// with `fwd_cnt` as our credit.
     ///
     /// A Linux guest takes the credit of every header it receives. A stale
     /// `fwd_cnt` on a connection the guest still writes to stops its writes.
-    pub(super) fn control_packet(host_port: u32, op: u16, flags: u32, fwd_cnt: u32) -> Vec<u8> {
-        let hdr = Hdr {
+    fn control_header(host_port: u32, op: u16, flags: u32, fwd_cnt: u32) -> Hdr {
+        Hdr {
             src_cid: HOST_CID,
             dst_cid: GUEST_CID,
             src_port: host_port,
@@ -552,8 +670,15 @@ impl Muxer {
             buf_alloc: HOST_BUF_ALLOC,
             fwd_cnt,
             ..Hdr::default()
-        };
-        hdr.to_bytes().to_vec()
+        }
+    }
+
+    /// Returns a header-only packet, as
+    /// [`control_header`](Self::control_header) frames it.
+    pub(super) fn control_packet(host_port: u32, op: u16, flags: u32, fwd_cnt: u32) -> Vec<u8> {
+        Self::control_header(host_port, op, flags, fwd_cnt)
+            .to_bytes()
+            .to_vec()
     }
 
     /// Sends the guest bytes waiting for the host socket, as many as it takes.
@@ -588,8 +713,7 @@ impl Muxer {
         // A guest that sends nothing more needs no credit. One that closed has
         // no socket left to take it, and Linux answers with `OP_RST`.
         if sent > 0 && !connection.guest_send_shut {
-            let rx = connection.fwd_cnt;
-            self.queue_credit_update(host_port, rx);
+            self.queue_credit_update(host_port);
         }
         self.settle(host_port);
         self.connections.contains_key(&host_port)
@@ -611,8 +735,8 @@ impl Muxer {
             return;
         }
         // Every packet but `OP_REQUEST` addresses an existing connection, and
-        // the guest half of one is always the agent. A packet from
-        // another source port is not part of a connection we opened.
+        // the guest half of one is always the agent. A packet from another
+        // source port is not part of a connection we opened.
         // The host port the packet is for.
         let port = header.dst_port;
         if header.op != OP_REQUEST && header.src_port != AGENT_PORT {
@@ -633,9 +757,9 @@ impl Muxer {
         }
         match header.op {
             OP_RESPONSE => {
-                // Only a connection we actually offered may be accepted, and
-                // only once. Otherwise the guest could mark any
-                // port connected and then write to it.
+                // Only a connection we offered may be accepted, and only once.
+                // Otherwise the guest could mark any port connected and then
+                // write to it.
                 if let Some(connection) = self
                     .connections
                     .get_mut(&port)
@@ -649,7 +773,7 @@ impl Muxer {
                 let body = &packet[HDR_LEN..end];
                 enum Relay {
                     Send,
-                    Drop(u32),
+                    Drop,
                     Overrun,
                 }
                 // Only a completed handshake may carry data, and only within
@@ -661,7 +785,7 @@ impl Muxer {
                     {
                         if connection.host_gone {
                             connection.fwd_cnt = connection.fwd_cnt.wrapping_add(body.len() as u32);
-                            Relay::Drop(connection.fwd_cnt)
+                            Relay::Drop
                         } else if connection.to_host.len() + body.len() > HOST_BUF_ALLOC as usize {
                             Relay::Overrun
                         } else {
@@ -675,14 +799,15 @@ impl Muxer {
                     Relay::Send => {
                         self.send_to_host(port);
                     }
-                    Relay::Drop(rx) => self.queue_credit_update(port, rx),
+                    Relay::Drop => self.queue_credit_update(port),
                     Relay::Overrun => {
-                        let rx = self
+                        let fwd_cnt = self
                             .connections
-                            .remove(&port)
+                            .get(&port)
                             .map_or(0, |connection| connection.fwd_cnt);
-                        let rst = Self::control_packet(port, OP_RST, 0, rx);
-                        self.pending.push_back(rst);
+                        let header = Self::control_header(port, OP_RST, 0, fwd_cnt);
+                        self.pending.push_back(Pending::Packet { port, header });
+                        self.remove(port);
                     }
                 }
             }
@@ -713,7 +838,7 @@ impl Muxer {
                 }
             }
             OP_REQUEST => {
-                // Guest-initiated connect: not supported here, so reset it.
+                // The device refuses every connection request of the guest.
                 let hdr = Hdr {
                     src_cid: HOST_CID,
                     dst_cid: GUEST_CID,
@@ -723,29 +848,38 @@ impl Muxer {
                     op: OP_RST,
                     ..Hdr::default()
                 };
-                self.pending.push_back(hdr.to_bytes().to_vec());
+                if self.replies < MAX_PENDING_REPLIES {
+                    self.pending
+                        .push_back(Pending::Reply(hdr.to_bytes().to_vec()));
+                    self.replies += 1;
+                }
             }
-            OP_CREDIT_REQUEST => {
-                // Only answer for a live connection, so credit updates cannot
-                // be used to probe which host ports exist.
-                if let Some(rx) = self
+            // Only a connection the guest accepted is answered, so credit
+            // updates cannot be used to probe which host ports exist.
+            OP_CREDIT_REQUEST
+                if self
                     .connections
                     .get(&port)
-                    .filter(|connection| connection.state == ConnectionState::Connected)
-                    .map(|connection| connection.fwd_cnt)
-                {
-                    self.queue_credit_update(port, rx);
-                }
+                    .is_some_and(|connection| connection.state == ConnectionState::Connected) =>
+            {
+                self.queue_credit_update(port);
             }
             // The credit itself was taken above.
             _ => {}
         }
     }
 
-    /// Queues an `OP_CREDIT_UPDATE` for `host_port` that advertises `fwd_cnt`.
-    pub(super) fn queue_credit_update(&mut self, host_port: u32, fwd_cnt: u32) {
-        let packet = Self::control_packet(host_port, OP_CREDIT_UPDATE, 0, fwd_cnt);
-        self.pending.push_back(packet);
+    /// Queues an `OP_CREDIT_UPDATE` for `host_port`, unless one waits already.
+    ///
+    /// The update carries the count of the moment it is taken, so one is
+    /// enough.
+    pub(super) fn queue_credit_update(&mut self, host_port: u32) {
+        let Some(connection) = self.connections.get_mut(&host_port) else {
+            return;
+        };
+        if !std::mem::replace(&mut connection.credit_queued, true) {
+            self.pending.push_back(Pending::Credit(host_port));
+        }
     }
 }
 
@@ -853,6 +987,7 @@ mod tests {
     fn close(stream: UnixStream) {
         let _ = stream.shutdown(Shutdown::Both);
     }
+
     /// A muxer and the queues of an activation.
     ///
     /// A method that changes the muxer then moves its control packets to the
@@ -1240,7 +1375,7 @@ mod tests {
 
         // The two offers wait in `pending` too. Clearing them leaves only what
         // the credit requests queue.
-        dev.muxer.pending.clear();
+        while dev.muxer.take_packet().is_some() {}
 
         let absent_port = live_port + 1000;
         assert!(!dev.muxer.connections.contains_key(&absent_port));
@@ -1248,7 +1383,7 @@ mod tests {
             transmit(&mut dev, &mem, &packet(OP_CREDIT_REQUEST, port, &[]));
         }
         assert!(
-            dev.muxer.pending.is_empty(),
+            !dev.muxer.has_packet(),
             "a credit request was answered for a connection the guest never accepted"
         );
 
@@ -1257,15 +1392,14 @@ mod tests {
         transmit(&mut dev, &mem, &packet(OP_CREDIT_REQUEST, live_port, &[]));
         let reply = dev
             .muxer
-            .pending
-            .pop_front()
+            .take_packet()
             .expect("the connected connection should get a credit update");
         let hdr = Hdr::parse(&reply).expect("the reply should parse");
         assert_eq!(hdr.op, OP_CREDIT_UPDATE);
         assert_eq!(hdr.src_port, live_port);
         assert_eq!(hdr.dst_port, AGENT_PORT);
         assert_eq!(hdr.buf_alloc, HOST_BUF_ALLOC);
-        assert!(dev.muxer.pending.is_empty(), "exactly one reply");
+        assert!(!dev.muxer.has_packet(), "exactly one reply");
     }
 
     #[test]
@@ -1582,7 +1716,7 @@ mod tests {
         let port = dev.add_connection(dev_side).unwrap();
         dev.connect(&mem, port);
         transmit(&mut dev, &mem, &packet(OP_RESPONSE, port, &[]));
-        dev.muxer.pending.clear();
+        while dev.muxer.take_packet().is_some() {}
 
         // A blocking socket would hang the fill below and the worker's sends.
         // SAFETY: F_GETFL reads the flags of a descriptor `filler` owns.
@@ -1613,14 +1747,14 @@ mod tests {
             dev.muxer.connections[&port].fwd_cnt, 0,
             "credit for bytes not sent"
         );
-        assert!(dev.muxer.pending.is_empty(), "a credit update went out");
+        assert!(!dev.muxer.has_packet(), "a credit update went out");
         assert_eq!(dev.muxer.connections[&port].to_host, b"held");
 
         // The host reads what filled its socket, and the next send flushes.
         assert!(recv(&mut peer, filled).is_some());
         assert!(dev.send_to_host(&mem, port));
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"held"[..]));
-        let update = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
+        let update = Hdr::parse(&dev.muxer.take_packet().unwrap()).unwrap();
         assert_eq!((update.op, update.fwd_cnt), (OP_CREDIT_UPDATE, 4));
         assert!(dev.muxer.connections[&port].to_host.is_empty());
     }
@@ -1635,11 +1769,11 @@ mod tests {
             dev.muxer.connections.contains_key(&port),
             "the credit itself was refused"
         );
-        assert!(dev.muxer.pending.is_empty());
+        assert!(!dev.muxer.has_packet());
 
         transmit(&mut dev, &mem, &packet(OP_RW, port, b"x"));
         assert!(!dev.muxer.connections.contains_key(&port));
-        let rst = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
+        let rst = Hdr::parse(&dev.muxer.take_packet().unwrap()).unwrap();
         assert_eq!((rst.op, rst.src_port), (OP_RST, port));
     }
 
@@ -1720,7 +1854,7 @@ mod tests {
             !dev.record_host_eof(&mem, port),
             "a full close read as half"
         );
-        let shutdown = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
+        let shutdown = Hdr::parse(&dev.muxer.take_packet().unwrap()).unwrap();
         assert_eq!((shutdown.op, shutdown.flags), (OP_SHUTDOWN, SHUTDOWN_BOTH));
         // A Linux guest with nothing left to read answers a full shutdown with
         // `OP_RST` at once.
@@ -1733,7 +1867,7 @@ mod tests {
         assert!(!dev.send_to_host(&mem, port));
         assert!(!dev.muxer.connections.contains_key(&port));
         assert!(
-            dev.muxer.pending.is_empty(),
+            !dev.muxer.has_packet(),
             "a packet went to a guest that reset"
         );
     }
@@ -1755,7 +1889,7 @@ mod tests {
         assert!(!dev.send_to_host(&mem, port));
         assert_eq!(recv(&mut peer, 4).as_deref(), Some(&b"tail"[..]));
         assert!(
-            dev.muxer.pending.is_empty(),
+            !dev.muxer.has_packet(),
             "a credit update or a reset went back to a guest that reset"
         );
     }
@@ -1801,7 +1935,7 @@ mod tests {
         transmit(&mut dev, &mem, &packet(OP_RW, port, b"reply"));
         peer.shutdown(Shutdown::Write).unwrap();
         dev.record_host_eof(&mem, port);
-        let shutdown = Hdr::parse(&dev.muxer.pending.pop_front().unwrap()).unwrap();
+        let shutdown = Hdr::parse(&dev.muxer.take_packet().unwrap()).unwrap();
         assert_eq!((shutdown.op, shutdown.flags), (OP_SHUTDOWN, SHUTDOWN_SEND));
         assert!(
             dev.muxer.connections.contains_key(&port),
@@ -2089,10 +2223,29 @@ mod tests {
         assert!(!muxer.has_packet());
     }
 
-    // The counter of host ports wraps after 2^32 connections. A port is also
-    // the token the worker's poll reports a connection by, so a port must
-    // neither fall among the low values the poll's other tokens take nor
-    // repeat one in use.
+    // A credit update waits with the host's shutdown behind it, and the host
+    // takes more of the guest's bytes before the guest posts a buffer. Each
+    // packet carries the count of the moment it is taken, so the shutdown does
+    // not take the guest's credit back.
+    #[test]
+    fn counts_of_waiting_packets_do_not_go_back() {
+        let (mut muxer, port, peer) = muxer_with(ConnectionState::Connected);
+        muxer.connections.get_mut(&port).unwrap().fwd_cnt = 10;
+        muxer.queue_credit_update(port);
+        peer.shutdown(Shutdown::Write).unwrap();
+        muxer.record_host_eof(port);
+        muxer.connections.get_mut(&port).unwrap().fwd_cnt = 30;
+
+        let mut counts = Vec::new();
+        while let Some(packet) = muxer.take_packet() {
+            let header = Hdr::parse(&packet).unwrap();
+            counts.push((header.op, header.fwd_cnt));
+        }
+
+        assert_eq!(counts, [(OP_CREDIT_UPDATE, 30), (OP_SHUTDOWN, 30)]);
+    }
+
+    // The counter of host ports wraps after 2^32 connections.
     #[test]
     fn host_ports_wrap_to_the_first_port_and_skip_one_in_use() {
         let mut muxer = Muxer::new();
