@@ -23,10 +23,10 @@
 //! does not come.
 //!
 //! The crate's own IIR does not keep that rule, so this module answers IIR
-//! reads itself. The crate clears every pending bit on an IIR read, and raises
-//! THR-empty only on a THR write. A 16550 also raises THR-empty when the guest
-//! enables it while the holding register is empty. An IIR read clears
-//! THR-empty only when that read reports it.
+//! reads itself. The crate clears every pending bit on an IIR read. A 16550
+//! raises THR-empty on a THR write and when the guest enables it while the
+//! holding register is empty. An IIR read clears THR-empty only when that read
+//! reports it.
 
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
