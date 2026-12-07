@@ -203,6 +203,8 @@ fn sync_on_host(dir: &Path) -> Duration {
 
 #[cfg(target_os = "macos")]
 mod path {
+    use hvi_e2e::Suite;
+
     use super::*;
 
     #[test]
@@ -300,6 +302,49 @@ mod path {
         let shown = vm.stderr_shows(&format!("open-file limit: {cap}"), Duration::from_secs(10));
         vm.power_off();
         assert!(shown, "hvi did not report kern.maxfilesperproc ({cap})");
+    }
+
+    // Unbinding the driver resets the device, which closes the files the guest
+    // left open, and with them the host lock that one of them held.
+    #[test]
+    fn driver_rebind_drops_the_held_lock_and_brings_the_export_back() {
+        let dir = export_dir("export");
+        std::fs::write(dir.join("file"), "again\n").unwrap();
+        std::fs::write(dir.join("lock"), "").unwrap();
+        let export = FsExport::new(&dir, "export");
+        let vm = Vm::builder().fs(&export).boot();
+        mount(&vm, "export");
+        vm.sh(
+            "(flock -x /mnt/export/lock -c 'touch /tmp/held; sleep 600') >/dev/null 2>&1 & \
+             while [ ! -e /tmp/held ]; do sleep 0.05; done",
+        )
+        .assert_success();
+        let held = !lock_is_free(&dir.join("lock"));
+        vm.sh(
+            "basename $(readlink /sys/bus/virtio/drivers/virtiofs/virtio*) > /tmp/device && \
+             cat /tmp/device > /sys/bus/virtio/drivers/virtiofs/unbind",
+        )
+        .assert_success();
+        let deadline = Instant::now() + Suite::get().timeout(Duration::from_secs(10));
+        let mut dropped = lock_is_free(&dir.join("lock"));
+        while !dropped && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            dropped = lock_is_free(&dir.join("lock"));
+        }
+        let read = vm.sh("umount -l /mnt/export && \
+             cat /tmp/device > /sys/bus/virtio/drivers/virtiofs/bind && \
+             mount -t virtiofs export /mnt/export && cat /mnt/export/file");
+        vm.power_off();
+        assert!(held, "the guest's lock did not reach the host file");
+        assert!(dropped, "the reset left the guest's lock on the host file");
+        assert_eq!(read.assert_success().stdout, "again\n");
+    }
+
+    /// Returns whether no one holds a lock on the file at `path`.
+    fn lock_is_free(path: &Path) -> bool {
+        let file = File::open(path).unwrap();
+        // SAFETY: flock takes a descriptor this function holds open.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
     }
 
     /// Returns the hard open-file limit of this process, which hvi inherits.
