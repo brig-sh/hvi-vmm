@@ -60,5 +60,23 @@ wait
 t1=$(now)
 echo "BENCH read_streams4 secs=$(delta "$t0" "$t1")"
 
+# Four writers share the small-file creates of guest-walk.sh between them.
+$BB mkdir -p /rw/_scratch
+t0=$(now)
+w=0
+while [ $w -lt 4 ]; do
+	(i=0
+	while [ $i -lt 150 ]; do
+		echo payload > /rw/_scratch/s-$w-$i
+		i=$((i + 1))
+	done) &
+	w=$((w + 1))
+done
+wait
+$BB sync
+t1=$(now)
+echo "BENCH create_small4 n=600 secs=$(delta "$t0" "$t1")"
+$BB rm -rf /rw/_scratch
+
 echo "BENCHMARK_END"
 $BB poweroff -f
