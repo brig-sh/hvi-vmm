@@ -62,7 +62,7 @@ signal-hook = "0.4.5"
 # arm64 RTC, maintained upstream. The PL011 and the MC146818 CMOS have no
 # equivalent in the crate, so those stay ours. The legacy devices build for
 # every backend, whichever guest uses them, so this is a common dependency.
-vm-superio = "0.8.1"
+vm-superio = "0.8.2"
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 # Pure-Rust devicetree builder for the arm64 guest's devicetree
