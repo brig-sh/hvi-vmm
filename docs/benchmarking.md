@@ -76,7 +76,7 @@ share's cache policy.
 | --- | --- |
 | `walk` | Metadata: `find`, `ls -lR`, a repeat walk, `stat` of every file, small-file create and unlink. |
 | `write` | Writes at 4k, 64k and 1M block sizes, then a sequential read. |
-| `concurrent` | The same walk split across 4 and 8 processes, plus 4 concurrent read streams. |
+| `concurrent` | The same walk split across 4 and 8 processes, plus 4 concurrent read streams and small-file creates from 4 writers. |
 
 Run `walk` and `concurrent` together, never one instead of the other. A
 single-threaded walk cannot exercise queue depth, so it cannot tell you

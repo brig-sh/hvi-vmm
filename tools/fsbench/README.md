@@ -59,7 +59,7 @@ VM. Re-sign after every `cargo build`.
 | --- | --- |
 | `walk` | Metadata: `find`, `ls -lR`, a repeat walk, `stat` of every file, small-file create and unlink. |
 | `write` | Writes at 4k, 64k and 1M block sizes, then a sequential read. |
-| `concurrent` | The same walk across 4 and 8 processes, plus 4 concurrent read streams. |
+| `concurrent` | The same walk across 4 and 8 processes, plus 4 concurrent read streams and small-file creates from 4 writers. |
 
 Run `walk` and `concurrent` together. A single-threaded walk cannot exercise
 queue depth, so on its own it cannot tell you whether a dispatch change helped.
