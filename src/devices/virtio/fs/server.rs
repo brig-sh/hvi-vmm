@@ -5955,6 +5955,8 @@ impl DirCache {
         }
 
         let mut resolved: Vec<OsString> = Vec::new();
+        // The directory `resolved` names, or `None` at the root.
+        let mut parent: Option<OwnedFd> = None;
         let mut expansions = 0usize;
 
         while let Some(name) = pending.pop_front() {
@@ -5964,15 +5966,18 @@ impl DirCache {
             if name == ".." {
                 // Clamped at the root: the export is the guest's whole world.
                 resolved.pop();
+                parent = self.open_resolved(&resolved)?;
                 continue;
             }
-            let parent = self.open_resolved(&resolved)?;
             let parent_fd = parent
                 .as_ref()
                 .map(|fd| fd.as_raw_fd())
                 .unwrap_or_else(|| self.root.as_raw_fd());
             match open_dir_nofollow_at(Some(parent_fd), name.as_bytes()) {
-                Ok(_) => resolved.push(name),
+                Ok(fd) => {
+                    resolved.push(name);
+                    parent = Some(fd);
+                }
                 Err(err) if err == ENOTDIR || err == ELOOP => {
                     // Not a directory. A symlink is the case worth handling;
                     // anything else keeps the error the open already gave.
@@ -5990,6 +5995,7 @@ impl DirCache {
                     if target.is_absolute() {
                         // The guest's root is this export's root.
                         resolved.clear();
+                        parent = None;
                     }
                     for component in target.components().rev() {
                         match component {
@@ -6005,7 +6011,7 @@ impl DirCache {
             }
         }
 
-        self.open_resolved(&resolved)?.ok_or(EINVAL)
+        parent.ok_or(EINVAL)
     }
 
     /// Opens a chain of already-resolved component names from the root.
@@ -8512,7 +8518,7 @@ mod tests {
         );
         assert_eq!(
             spent() - before,
-            5,
+            4,
             "a prepared listing must not stat its entries again"
         );
         assert_eq!(
@@ -11698,6 +11704,32 @@ mod tests {
             EINVAL
         );
         assert_eq!(cache.resident(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A walk that opened the directories above each component again would make
+    // more opens the deeper the path is.
+    #[test]
+    fn dircache_walk_opens_each_component_once() {
+        let (dir, cache) = dircache_fixture();
+        fs::create_dir_all(dir.join("a/b/c/d")).unwrap();
+        let spent = || HOST_META_OPS.with(std::cell::Cell::get);
+        let before = spent();
+        cache.walk(Path::new("a/b/c/d")).unwrap();
+        assert_eq!(spent() - before, 4);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dircache_walk_resolves_a_parent_component_of_a_symlink_target() {
+        let (dir, cache) = dircache_fixture();
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::create_dir_all(dir.join("a/x/y")).unwrap();
+        std::os::unix::fs::symlink("../x", dir.join("a/b/back")).unwrap();
+        let walked = cache.walk(Path::new("a/b/back/y")).unwrap();
+        let walked = Stat::of_fd(walked.as_fd()).unwrap();
+        let direct = fs::metadata(dir.join("a/x/y")).unwrap();
+        assert_eq!((walked.dev(), walked.ino()), (direct.dev(), direct.ino()));
         let _ = fs::remove_dir_all(dir);
     }
 
