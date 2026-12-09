@@ -472,8 +472,8 @@ can reach it as one interrupt.
   CID 2, guest CID 3, port 1024. A thread of its own serves the queues, the
   agent socket and every connection. See [The vsock worker](#the-vsock-worker).
 - **virtio-fs** (`devices/virtio/fs/`, id 26) has one device per export, each
-  with a hiprio and a request queue. On macOS (`fs/server.rs`) the VMM answers
-  the guest's FUSE messages itself, and advertises
+  with a hiprio and a request queue. On macOS (`fs/device.rs`, `fs/server.rs`)
+  the VMM answers the guest's FUSE messages itself, and advertises
   `VIRTIO_RING_F_INDIRECT_DESC`, so a request takes one entry of its queue. On
   Linux (`fs/vhost_user.rs`) the device is the vhost-user frontend of a daemon
   the caller runs, such as `virtiofsd`. The daemon is handed the rings and the

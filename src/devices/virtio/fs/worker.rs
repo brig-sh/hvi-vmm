@@ -24,7 +24,8 @@ use std::task::Waker;
 use std::time::Duration;
 
 use super::budget::VmOpenFiles;
-use super::server::{self, VirtioFs};
+use super::device::VirtioFs;
+use super::server::{self, Server};
 use crate::config::{BootConfig, MIN_EXPORT_OPEN_FILES};
 use crate::devices::virtio::wake::WorkerWake;
 use crate::io_threads::HostWork;
@@ -107,18 +108,13 @@ pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
             share.tag,
             if writable { "read-write" } else { "read-only" }
         );
-        let mut dev = VirtioFs::with_budget(
-            root.clone(),
-            &share.tag,
-            writable,
-            share.cache,
-            &budget,
-            shares.len(),
-        )?;
-        dev.set_guest_ids(server::GuestIds {
+        let mut server =
+            Server::with_budget(root.clone(), writable, share.cache, &budget, shares.len())?;
+        server.set_guest_ids(server::GuestIds {
             uid: share.uid,
             gid: share.gid,
         });
+        let mut dev = VirtioFs::new(server, &share.tag)?;
         let wake = Arc::new(WorkerWake::new()?);
         dev.set_waker(Waker::from(Arc::clone(&wake)));
         exports.push(Export {
@@ -146,7 +142,7 @@ impl Export {
         host.spawn("virtio-fs worker", Thread::Vmm, move |stop| {
             run_fs_worker(&dev, &ram, &wake, &stop)
         });
-        let (workers, stop) = self.dev.lock().unwrap().readahead_workers();
+        let (workers, stop) = self.dev.lock().unwrap().server().readahead_workers();
         for worker in workers {
             host.spawn("virtio-fs readahead", Thread::Vmm, move |_| worker());
         }
@@ -174,13 +170,14 @@ impl Export {
                 return;
             }
         };
+        let server = dev.server();
         stderrln!(
             "{LOG_PREFIX} virtio-fs[{index}]: peak {} guest handles; the VM's exports may hold \
              {} open files together",
-            dev.peak_handles(),
-            dev.descriptor_budget()
+            server.peak_handles(),
+            server.descriptor_budget()
         );
-        let hist: Vec<String> = dev
+        let hist: Vec<String> = server
             .op_stats()
             .into_iter()
             .map(|(o, c, n)| {
@@ -194,12 +191,12 @@ impl Export {
             })
             .collect();
         stderrln!("{LOG_PREFIX} virtio-fs[{index}] ops: {}", hist.join(" "));
-        match dev.parked_stats() {
+        match server.parked_stats() {
             Some(parked) => stderrln!("{LOG_PREFIX} virtio-fs[{index}] parked: {parked}"),
             // Nothing is parked, and every open would read as a miss.
             None => stderrln!("{LOG_PREFIX} virtio-fs[{index}] parked: off (cache=none)"),
         }
-        let (hits, waits, misses) = dev.readahead_stats();
+        let (hits, waits, misses) = server.readahead_stats();
         stderrln!(
             "{LOG_PREFIX} virtio-fs[{index}] readahead: hits={hits} waits={waits} misses={misses}"
         );
@@ -250,7 +247,7 @@ pub(crate) fn run_fs_worker(
         }
         let mut d = dev.lock().unwrap();
         d.drain_notified(mem);
-        waiting = d.has_lock_waiters();
+        waiting = d.server().has_lock_waiters();
     }
     // A signal that arrived with the stop is left unserved by the loop, and the
     // chains it announced are still in the ring, so one unbounded pass drains
@@ -280,7 +277,11 @@ mod tests {
         let root = std::fs::canonicalize(&dir).unwrap();
         let export = Arc::new(Export {
             dev: Arc::new(Mutex::new(
-                VirtioFs::new(root.clone(), "share", false, CachePolicy::Auto).unwrap(),
+                VirtioFs::new(
+                    Server::new(root.clone(), false, CachePolicy::Auto).unwrap(),
+                    "share",
+                )
+                .unwrap(),
             )),
             wake: Arc::new(WorkerWake::new().unwrap()),
             root,
