@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The virtio-fs device over virtio-mmio, and the FUSE server it runs.
+//! The FUSE server of the macOS virtio-fs device.
 //!
 //! This is the directory-sharing equivalent of the macOS Virtualization
 //! framework's `VZVirtioFileSystemDeviceConfiguration`: the guest speaks the
@@ -20,11 +20,9 @@
 //! unpacked host directory.  There is no host FUSE mount, no macFUSE
 //! dependency, and no block-image conversion.
 //!
-//! The backend intentionally starts with the conservative shape needed to
-//! boot an OCI bundle: one request queue and no DAX window. Each device is
-//! independently read-only or read-write, allowing an immutable OCI cache to
-//! remain protected while an instance-owned APFS clone or an explicit volume is
-//! exported without a block image.
+//! Each device is independently read-only or read-write, allowing an immutable
+//! OCI cache to remain protected while an instance-owned APFS clone or an
+//! explicit volume is exported without a block image.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -35,9 +33,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::Waker;
 
 use vm_memory::VolatileSlice;
 
@@ -45,25 +42,13 @@ use crate::config::CachePolicy;
 use crate::devices::virtio::fs::budget::Bound;
 #[cfg(test)]
 use crate::devices::virtio::fs::budget::{vmm_reserve, VmOpenFiles};
-use crate::devices::virtio::mmio::Interrupt;
-use crate::devices::virtio::{
-    self, read_config_bytes, DescriptorChain, DeviceState, Queue, QUEUE_MAX_SIZE,
-};
+use crate::devices::virtio::fs::device::NUM_QUEUES;
+use crate::devices::virtio::DescriptorChain;
 #[cfg(test)]
 use crate::limits;
 use crate::memory::{read_vectored_at_volatile, write_vectored_at_volatile, GuestRam, IOV_MAX};
 use crate::LOG_PREFIX;
 
-/// How many virtio-fs chains a vCPU services in its own exit before handing the
-/// rest to the device's worker thread.
-///
-/// A single guest syscall's requests stay on the vCPU, and a deep queue goes to
-/// the worker.
-const INLINE_BUDGET: u16 = 8;
-
-const NUM_QUEUES: usize = 2;
-const TAG_LEN: usize = 36;
-const CONFIG_LEN: usize = TAG_LEN + 4;
 const MAX_REQUEST: usize = 2 << 20;
 const MAX_WRITE: u32 = 1 << 20;
 
@@ -318,7 +303,7 @@ enum LockCall {
 }
 
 /// A SETLKW `lock` could not answer because another holder has the lock,
-/// carried from `lock` to `handle_chain`, which parks it with its chain.
+/// carried from `lock` to `serve_chain`, which parks it with its chain.
 #[derive(Clone, Copy)]
 struct PendingLock {
     unique: u64,
@@ -326,7 +311,7 @@ struct PendingLock {
     call: LockCall,
 }
 
-/// A SETLKW parked on the device, still owning the chain it arrived in.
+/// A SETLKW parked on the server, still owning the chain it arrived in.
 ///
 /// The device never blocks for a lock. Every request runs under the one
 /// device mutex, on the vCPU or on the worker, and a holder inside the guest
@@ -340,7 +325,7 @@ struct PendingLock {
 /// Each one keeps its descriptor chain until it is answered, and a ring with no
 /// room for the holder's own unlock is the freeze again with more waiters. So
 /// waiters hold at most [`LockWaiter::cap`] descriptors of a queue, and
-/// `handle_chain` answers the next with `ENOLCK`, the error fcntl(2) gives for
+/// `serve_chain` answers the next with `ENOLCK`, the error fcntl(2) gives for
 /// too many locks, which a program can report where a hang cannot be. `init`
 /// sizes the largest request to fit beside them.
 struct LockWaiter {
@@ -354,6 +339,16 @@ struct LockWaiter {
     unique: u64,
     fh: u64,
     call: LockCall,
+}
+
+/// A parked SETLKW that [`Server::retry_lock_waiters`] answered.
+pub(super) struct LockAnswer {
+    /// The index of the request's queue.
+    pub(super) queue_idx: usize,
+    /// The head of its chain.
+    pub(super) head: u16,
+    /// The length of the reply written to the chain.
+    pub(super) len: u32,
 }
 
 impl LockWaiter {
@@ -481,7 +476,7 @@ struct ParkedFd {
 
 /// What a handler produced. `Direct` means the handler already placed its
 /// payload in the guest's output descriptors, past the reply header, and
-/// `handle_chain` has nothing left to copy.
+/// `serve_chain` has nothing left to copy.
 enum Reply {
     Buffered(Vec<u8>),
     Direct(usize),
@@ -568,12 +563,6 @@ fn clock_with_sleep() -> std::time::Duration {
     unsafe { libc::clock_gettime(CLOCK, &mut now) };
     std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
-
-/// The `VIRTIO_RING_F_INDIRECT_DESC` feature bit, which lets the guest put a
-/// request's descriptors in a table of its own.
-///
-/// A request then takes one entry of the queue, whatever it carries.
-const F_INDIRECT_DESC: u64 = 1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_INDIRECT_DESC;
 
 /// Listings paged through with fh 0 that the device keeps at once.
 const FH0_LISTINGS_MAX: usize = 64;
@@ -793,7 +782,7 @@ impl ReadaheadState {
 /// the directory's change time still matches, so a host-side create, unlink
 /// or rename in between discards it. Its stats are served only while they
 /// are younger than the share's attribute timeout; see
-/// [`VirtioFs::prepared_is_fresh`]. Every request that changes the share
+/// [`Server::prepared_is_fresh`]. Every request that changes the share
 /// clears the cache and bumps the generation, and a worker drops a
 /// listing it began under an older generation.
 struct Readahead {
@@ -1149,8 +1138,8 @@ fn request_is_read_only(opcode: u32, payload: &[u8]) -> bool {
     )
 }
 
-/// A guest-created Unix socket, held in the device rather than on the host.
-/// See `VirtioFs::sockets`.
+/// A guest-created Unix socket, held in the device rather than on the host. See
+/// `Server::sockets`.
 #[derive(Clone, Copy)]
 struct SocketNode {
     /// `S_IFSOCK` and the permission bits. Kept here so `chmod` on a socket
@@ -1667,8 +1656,9 @@ impl fmt::Display for ParkedStats {
     }
 }
 
-/// A virtio-fs device exporting exactly one canonical host directory.
-pub struct VirtioFs {
+/// The FUSE server of a virtio-fs device, which exports exactly one canonical
+/// host directory.
+pub struct Server {
     /// The canonical host directory the export serves.
     root: PathBuf,
     /// Whether the guest may change the export.
@@ -1677,29 +1667,9 @@ pub struct VirtioFs {
     cache_policy: CachePolicy,
     /// The guest identity the host user's files carry in this export.
     ids: GuestIds,
-    /// The mount tag, zero-padded, which the configuration space holds.
-    tag: [u8; TAG_LEN],
-    /// The hiprio and request queues, in that order, each `None` before
-    /// activation, after reset, or when the driver did not make it ready.
-    queues: [Option<Queue>; NUM_QUEUES],
-    /// The activation state, with the interrupt once active.
-    state: DeviceState,
-    /// The waker of the device's worker thread, or `None` until one is set.
-    waker: Option<Waker>,
-    /// A clone of `waker` when a notify left queue work for the worker, or
-    /// `None` when it left none.
-    pending_wake: Option<Waker>,
-    /// Bitmask of the queues notified since the last drain, with bit `i` set
-    /// for queue `i`.
-    ///
-    /// A bit is a flag rather than a count, so a queue notified twice before a
-    /// drain gets one pass.
-    ///
-    /// The set is a release and the take an acquire, so a drain on another
-    /// thread sees the descriptor table and avail ring the guest wrote before
-    /// the notify. Every access also holds the device mutex, but the orderings
-    /// keep the field sound without it.
-    notified: AtomicU32,
+    /// The size of the smaller of the device's ready queues, or 0 while none
+    /// is ready.
+    ring_size: u16,
     /// The nodes the guest looked up, by node id.
     nodes: HashMap<u64, Node>,
     /// The node id of each host inode, by its `(dev, ino)`.
@@ -1820,19 +1790,18 @@ pub struct VirtioFs {
     /// SETLKW requests waiting for a lock another holder has, oldest first.
     /// See [`LockWaiter`].
     lock_waiters: Vec<LockWaiter>,
-    /// The SETLKW `lock` has just declined to answer. `handle_chain` takes it
+    /// The SETLKW `lock` has just declined to answer. `serve_chain` takes it
     /// before it returns, with the chain it belongs to; nothing else runs in
     /// between, since both happen inside one request.
     lock_to_park: Option<PendingLock>,
 }
 
-impl VirtioFs {
+impl Server {
     /// Creates an export with a descriptor budget of its own, sized from what
     /// the process can hold.
     #[cfg(test)]
     pub(crate) fn new(
         root: PathBuf,
-        tag: &str,
         writable: bool,
         cache_policy: CachePolicy,
     ) -> io::Result<Self> {
@@ -1845,7 +1814,7 @@ impl VirtioFs {
             open_files.budget(),
             open_files.bound,
         ));
-        Self::with_budget(root, tag, writable, cache_policy, &budget, 1)
+        Self::with_budget(root, writable, cache_policy, &budget, 1)
     }
 
     /// Creates one of `exports` exports that draw on `budget` together.
@@ -1864,7 +1833,6 @@ impl VirtioFs {
     /// can be granted by Seatbelt.
     pub(crate) fn with_budget(
         root: PathBuf,
-        tag: &str,
         writable: bool,
         cache_policy: CachePolicy,
         budget: &Arc<DescriptorBudget>,
@@ -1881,15 +1849,6 @@ impl VirtioFs {
                 "virtio-fs root must be an absolute directory",
             ));
         }
-        let bytes = tag.as_bytes();
-        if bytes.is_empty() || bytes.len() > TAG_LEN || bytes.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "virtio-fs tag must be 1..=36 bytes and contain no NUL",
-            ));
-        }
-        let mut tag_buf = [0u8; TAG_LEN];
-        tag_buf[..bytes.len()].copy_from_slice(bytes);
         // Every node path is built from this one, so resolve it here rather
         // than trusting the caller to have done it: `..` at the export root is
         // compared against it, and a mix of resolved and unresolved forms
@@ -1928,13 +1887,8 @@ impl VirtioFs {
             root,
             writable,
             cache_policy,
-            tag: tag_buf,
-            queues: [None, None],
-            state: DeviceState::Inactive,
-            waker: None,
-            pending_wake: None,
             ids: GuestIds::default(),
-            notified: AtomicU32::new(0),
+            ring_size: 0,
             nodes,
             inode_ids,
             next_node: FUSE_ROOT_ID + 1,
@@ -2067,31 +2021,27 @@ impl VirtioFs {
         &self.root
     }
 
-    /// Sets the waker of the worker thread that serves the queue work a vCPU
-    /// leaves.
-    pub(crate) fn set_waker(&mut self, waker: Waker) {
-        self.waker = Some(waker);
+    /// Sets the size of the smaller of the device's ready queues, or 0 when
+    /// none is ready.
+    pub(super) fn set_ring_size(&mut self, size: u16) {
+        self.ring_size = size;
     }
 
     /// Sets the guest identity the host user's files carry in this export.
-    /// Call it before the device is served.
+    /// Call it before the server serves a request.
     pub(crate) fn set_guest_ids(&mut self, ids: GuestIds) {
         self.ids = ids;
     }
 
     /// Ends the FUSE session.
     ///
-    /// The queues are dropped with it. Open handles, the nodes the guest looked
-    /// up and the sockets it bound exist only for the driver that created them,
-    /// so they are dropped; the root node stays, since every session starts
-    /// from `FUSE_ROOT_ID`. Closing the handles and removing unlinked tmpfiles
-    /// touches the host filesystem on the vCPU thread, once per reset and
-    /// bounded by the handle limit.
-    fn end_session(&mut self) {
-        self.queues = [None, None];
-        self.state = DeviceState::Inactive;
-        self.pending_wake = None;
-        self.notified.store(0, Ordering::Release);
+    /// Open handles, the nodes the guest looked up and the sockets it bound
+    /// exist only for the driver that created them, so they are dropped; the
+    /// root node stays, since every session starts from `FUSE_ROOT_ID`. Closing
+    /// the handles and removing unlinked tmpfiles touches the host filesystem
+    /// on the vCPU thread, once per reset and bounded by the handle limit.
+    pub(super) fn end_session(&mut self) {
+        self.ring_size = 0;
         // The handles are drained first, because removing a tmpfile borrows the
         // whole device to resolve its directory.
         let handles: Vec<FileHandle> = self.handles.drain().map(|(_, handle)| handle).collect();
@@ -2125,69 +2075,6 @@ impl VirtioFs {
         // guest resets a device it never wrote to.
     }
 
-    /// Flags `queue` as notified, for the next drain to serve.
-    fn mark_notified(&self, queue: u16) {
-        if usize::from(queue) < NUM_QUEUES {
-            self.notified.fetch_or(1 << queue, Ordering::Release);
-        }
-    }
-
-    /// Clears and returns the set of queues notified since the last call.
-    fn take_notified(&mut self) -> u32 {
-        self.notified.swap(0, Ordering::Acquire)
-    }
-
-    /// Drains every queue marked notified since the last drain.
-    ///
-    /// The worker thread calls it, with the device mutex held, to serve every
-    /// chain on each flagged queue with no budget. A vCPU thread never calls
-    /// it.
-    pub(crate) fn drain_notified(&mut self, mem: &GuestRam) {
-        self.drain_notified_bounded(mem, u16::MAX);
-    }
-
-    /// Drains every flagged queue, servicing at most `budget` chains from
-    /// each. Returns true when work remained, meaning the caller should hand
-    /// the rest to the worker thread instead of finishing it itself. A lock
-    /// waiter left parked counts as work remaining: only the worker can retry
-    /// it on a timer, which a lock a host process holds needs.
-    ///
-    /// This is what lets the vCPU service a shallow queue in its own exit.
-    /// Waking the worker costs a park/unpark and a context switch -- around
-    /// 20us measured -- which is far more than a virtio-fs request against a
-    /// warm local filesystem actually takes (a 4 KiB write is ~7us of host
-    /// time). Handing every request over therefore made small-write workloads
-    /// 2.6x slower than servicing them inline. Deep queues still go to the
-    /// worker, where the handoff is amortised over many requests and the
-    /// overlap with the guest is what matters.
-    pub(crate) fn drain_notified_bounded(&mut self, mem: &GuestRam, budget: u16) -> bool {
-        let mask = self.take_notified();
-        let mut served = false;
-        let mut remaining = false;
-        for idx in 0..NUM_QUEUES {
-            if mask & (1 << idx) == 0 {
-                continue;
-            }
-            let (queue_served, queue_remaining) = self.process_queue_bounded(mem, idx, budget);
-            served |= queue_served;
-            if queue_remaining {
-                // Re-flag: the queue still has chains the budget did not
-                // cover, and `take_notified` has already cleared the bit.
-                self.notified.fetch_or(1 << idx, Ordering::Release);
-                remaining = true;
-            }
-        }
-        // After the new chains: a guest holder's unlock or RELEASE was among
-        // them, so its waiter is answered in the pass that released it.
-        let (answered, waiting) = self.retry_lock_waiters(mem);
-        // One raise covers the whole pass, so the guest takes one interrupt for
-        // everything the pass served.
-        if served || answered {
-            self.state.signal_used_buffer();
-        }
-        remaining || waiting
-    }
-
     /// Whether a SETLKW is parked waiting for its lock.
     pub(crate) fn has_lock_waiters(&self) -> bool {
         !self.lock_waiters.is_empty()
@@ -2195,17 +2082,19 @@ impl VirtioFs {
 
     /// Repeats every parked SETLKW once, without blocking.
     ///
-    /// Returns whether it answered a waiter, and whether one is still waiting.
-    /// A waiter whose handle is gone is answered EBADF, and one whose queue the
-    /// guest took down is dropped with it, as its chain was.
-    fn retry_lock_waiters(&mut self, mem: &GuestRam) -> (bool, bool) {
-        if self.lock_waiters.is_empty() {
-            return (false, false);
-        }
-        let mut answered = false;
+    /// Returns the waiters it answered, with their replies written, and whether
+    /// one is still waiting. A waiter whose handle is gone is answered EBADF,
+    /// and one whose queue is not among the `ready` ones is dropped with it, as
+    /// its chain was.
+    pub(super) fn retry_lock_waiters(
+        &mut self,
+        mem: &GuestRam,
+        ready: [bool; NUM_QUEUES],
+    ) -> (Vec<LockAnswer>, bool) {
+        let mut answers = Vec::new();
         let waiters = std::mem::take(&mut self.lock_waiters);
         for waiter in waiters {
-            if self.queues[waiter.queue_idx].is_none() {
+            if !ready[waiter.queue_idx] {
                 continue;
             }
             let answer = match self.handles.get(&waiter.fh) {
@@ -2226,64 +2115,23 @@ impl VirtioFs {
                 Ok(()) => success_response(waiter.unique, &[]),
                 Err(errno) => error_response(waiter.unique, errno),
             };
-            let used = Self::write_reply(mem, &waiter.output, &response);
-            self.add_used(mem, waiter.queue_idx, waiter.head, used);
-            answered = true;
+            answers.push(LockAnswer {
+                queue_idx: waiter.queue_idx,
+                head: waiter.head,
+                len: Self::write_reply(mem, &waiter.output, &response),
+            });
         }
-        (answered, !self.lock_waiters.is_empty())
+        (answers, !self.lock_waiters.is_empty())
     }
 
-    /// Services at most `budget` chains from `queue_idx`.
-    ///
-    /// Returns whether it put a chain on the used ring, and whether the queue
-    /// still has chains available.
-    pub(crate) fn process_queue_bounded(
+    /// Serves one chain of queue `queue_idx`, which has `queue_size` entries,
+    /// and returns the length of its reply, or `None` for a SETLKW that is now
+    /// parked and will be completed later.
+    pub(super) fn serve_chain(
         &mut self,
         mem: &GuestRam,
         queue_idx: usize,
-        budget: u16,
-    ) -> (bool, bool) {
-        // At most a queue's worth per pass.
-        let mut served = false;
-        for _ in 0..budget.min(self.queue_size(queue_idx)) {
-            let Some(chain) = self.queues[queue_idx]
-                .as_mut()
-                .and_then(|queue| queue.pop(mem))
-            else {
-                break;
-            };
-            let head = chain.head_index();
-            // A chain without a reply yet is a SETLKW parked on a held lock,
-            // which `retry_lock_waiters` completes.
-            if let Some(used) = self.handle_chain(mem, queue_idx, chain) {
-                served |= self.add_used(mem, queue_idx, head, used);
-            }
-        }
-        let remaining = self.queues[queue_idx]
-            .as_ref()
-            .is_some_and(|queue| !queue.is_empty(mem));
-        (served, remaining)
-    }
-
-    /// Puts chain `head` of queue `queue_idx` on its used ring with `len`
-    /// device-written bytes, and returns whether it did.
-    fn add_used(&mut self, mem: &GuestRam, queue_idx: usize, head: u16, len: u32) -> bool {
-        self.queues[queue_idx]
-            .as_mut()
-            .is_some_and(|queue| queue.add_used(mem, head, len))
-    }
-
-    /// Returns the size of queue `queue_idx`, or 0 when it is not ready.
-    fn queue_size(&self, queue_idx: usize) -> u16 {
-        self.queues[queue_idx].as_ref().map_or(0, Queue::size)
-    }
-
-    /// Serves one chain and returns the length of its reply, or `None` for a
-    /// SETLKW that is now parked and will be completed later.
-    fn handle_chain(
-        &mut self,
-        mem: &GuestRam,
-        queue_idx: usize,
+        queue_size: u16,
         mut chain: DescriptorChain<'_>,
     ) -> Option<u32> {
         let head = chain.head_index();
@@ -2340,7 +2188,7 @@ impl VirtioFs {
             Reply::Direct(n) => Some(n as u32),
             Reply::Buffered(response) => {
                 if let Some(pending) = self.lock_to_park.take() {
-                    let cap = LockWaiter::cap(self.queue_size(queue_idx));
+                    let cap = LockWaiter::cap(queue_size);
                     let held: usize = self
                         .lock_waiters
                         .iter()
@@ -2390,14 +2238,11 @@ impl VirtioFs {
         copied as u32
     }
 
-    /// Descriptor-aware dispatch, called from `handle_chain`. `handle_fuse`
-    /// itself is untouched and keeps its exact signature -- every opcode
-    /// other than READ/WRITE, and any READ/WRITE that does not fit the
-    /// direct path, ends up here reconstructing the same concatenated
-    /// request buffer `handle_chain` used to build unconditionally before
-    /// this change, and handing it to `handle_fuse` exactly as before. That
-    /// is also the whole of what the 22 pre-existing tests exercise, since
-    /// they call `handle_fuse` directly with no `GuestRam` at all.
+    /// Descriptor-aware dispatch, called from `serve_chain`. Every opcode other
+    /// than READ/WRITE, and any READ/WRITE that does not fit the direct path,
+    /// ends up here gathered into one request buffer, which is handed to
+    /// `handle_fuse`. The tests of the handlers call `handle_fuse` directly
+    /// with no `GuestRam` at all.
     ///
     /// Only READ and WRITE ever take the direct path below, and only when
     /// the shape is exactly what they need (a real file handle, descriptor
@@ -2675,13 +2520,7 @@ impl VirtioFs {
         // smaller is the safe one should they differ. With no queue ready, INIT
         // offers the full size.
         const FUSE_HEADER_OVERHEAD: u32 = 4;
-        let ring = self
-            .queues
-            .iter()
-            .flatten()
-            .map(Queue::size)
-            .min()
-            .unwrap_or(0);
+        let ring = self.ring_size;
         let max_pages = if ring == 0 {
             MAX_WRITE / 4096
         } else {
@@ -3079,6 +2918,11 @@ impl VirtioFs {
         Ok(self.entry_out(node, &path, &meta))
     }
 
+    /// Serves MKNOD, which makes a regular file, a FIFO or a socket in the
+    /// directory `parent`.
+    ///
+    /// A socket is kept in the server and not made on the host. Any other kind
+    /// of node is refused.
     fn mknod(
         &mut self,
         parent: u64,
@@ -3100,8 +2944,8 @@ impl VirtioFs {
                 mkfifo_at(dirfd, &name, host_mode)?;
             }
             // A socket is served from this device rather than created on the
-            // host: see `VirtioFs::sockets`. `bind(2)` in the guest is what
-            // lands here, and it expects the entry to exist afterwards.
+            // host: see `Server::sockets`. `bind(2)` in the guest is what lands
+            // here, and it expects the entry to exist afterwards.
             S_IFSOCK => return self.create_socket(path, mode, context),
             // Never create host device nodes from a guest.
             _ => return Err(EPERM),
@@ -3659,8 +3503,8 @@ impl VirtioFs {
     }
 
     /// The zero-copy READ path: `preadv` straight into the guest's output
-    /// descriptors past the 16-byte out-header, instead of `read`'s
-    /// allocate + `read_at` + `handle_chain`'s old scatter-copy.
+    /// descriptors past the 16-byte out-header, instead of `read`'s allocate +
+    /// `read_at` + a scatter-copy of the reply.
     ///
     /// `None` means "take the buffered path instead" (via `read` above) --
     /// used for anything this shortcut does not handle, including the
@@ -4357,9 +4201,9 @@ impl VirtioFs {
     }
 
     /// Makes one non-blocking lock call for a SETLK or SETLKW. A lock another
-    /// holder has fails a SETLK with EAGAIN and parks a SETLKW: the request
-    /// is left in `lock_to_park` for `handle_chain`, and the empty reply here
-    /// is not sent.
+    /// holder has fails a SETLK with EAGAIN and parks a SETLKW: the request is
+    /// left in `lock_to_park` for `serve_chain`, and the empty reply here is
+    /// not sent.
     fn settle_lock(
         &mut self,
         fh: u64,
@@ -6392,62 +6236,6 @@ fn mkfifo_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
     Ok(())
 }
 
-impl virtio::Device for VirtioFs {
-    fn device_type(&self) -> u32 {
-        virtio_bindings::virtio_ids::VIRTIO_ID_FS
-    }
-
-    fn features(&self) -> u64 {
-        F_INDIRECT_DESC
-    }
-
-    fn queue_max_sizes(&self) -> &[u16] {
-        &[QUEUE_MAX_SIZE; NUM_QUEUES]
-    }
-
-    // The configuration space holds the tag and the request queue count, 1.
-    fn read_config(&self, offset: u64, data: &mut [u8]) {
-        let mut config = [0u8; CONFIG_LEN];
-        config[..TAG_LEN].copy_from_slice(&self.tag);
-        config[TAG_LEN..].copy_from_slice(&1u32.to_le_bytes());
-        read_config_bytes(&config, offset, data);
-    }
-
-    fn activate(
-        &mut self,
-        _ram: &GuestRam,
-        _driver_features: u64,
-        queues: Vec<Option<Queue>>,
-        interrupt: Arc<Interrupt>,
-    ) -> io::Result<()> {
-        if let Ok(queues) = <[Option<Queue>; NUM_QUEUES]>::try_from(queues) {
-            self.queues = queues;
-        }
-        self.state = DeviceState::Active(interrupt);
-        Ok(())
-    }
-
-    // The vCPU is held for the host calls of the chains it serves here, so no
-    // request may make one that blocks.
-    fn notify(&mut self, ram: &GuestRam, queue: u16) {
-        if !self.state.is_active() {
-            return;
-        }
-        self.mark_notified(queue);
-        if self.drain_notified_bounded(ram, INLINE_BUDGET) {
-            self.pending_wake = self.waker.clone();
-        }
-    }
-
-    fn reset(&mut self) {
-        self.end_session();
-    }
-
-    fn take_pending_wake(&mut self) -> Option<Waker> {
-        self.pending_wake.take()
-    }
-}
-
 // Counts the host operations that the device spends to find something:
 // metadata, directory entries or a descriptor. A test pins this count for a
 // known workload, which catches a change that makes the device do more host
@@ -8038,14 +7826,16 @@ mod tests {
     // is exactly where std's accessors belong.
     use std::os::unix::fs::MetadataExt as _;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::task::Wake;
+    use std::task::{Wake, Waker};
     use std::time::{Duration, Instant};
 
+    use crate::devices::virtio::fs::device::{VirtioFs, INLINE_BUDGET};
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
-        Device as _, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+        Device as _, DeviceState, QUEUE_MAX_SIZE, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT,
+        VIRTQ_DESC_F_WRITE,
     };
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
@@ -8079,33 +7869,32 @@ mod tests {
         dir
     }
 
-    fn fixture_with_cache(writable: bool, cache: CachePolicy) -> (PathBuf, VirtioFs) {
+    fn fixture_with_cache(writable: bool, cache: CachePolicy) -> (PathBuf, Server) {
         let dir = fixture_dir();
-        let fs = VirtioFs::new(fs::canonicalize(&dir).unwrap(), "rootfs", writable, cache).unwrap();
+        let fs = Server::new(fs::canonicalize(&dir).unwrap(), writable, cache).unwrap();
         (dir, fs)
     }
 
     /// Returns a writable export that draws on `budget`, one of the VM's
     /// `exports` exports.
-    fn fixture_with_budget(budget: &Arc<DescriptorBudget>, exports: usize) -> (PathBuf, VirtioFs) {
+    fn fixture_with_budget(budget: &Arc<DescriptorBudget>, exports: usize) -> (PathBuf, Server) {
         let dir = fixture_dir();
         let root = fs::canonicalize(&dir).unwrap();
-        let fs = VirtioFs::with_budget(root, "rootfs", true, CachePolicy::Auto, budget, exports)
-            .unwrap();
+        let fs = Server::with_budget(root, true, CachePolicy::Auto, budget, exports).unwrap();
         (dir, fs)
     }
 
-    fn fixture_with_access(writable: bool) -> (PathBuf, VirtioFs) {
+    fn fixture_with_access(writable: bool) -> (PathBuf, Server) {
         fixture_with_cache(writable, CachePolicy::Auto)
     }
 
-    fn fixture() -> (PathBuf, VirtioFs) {
+    fn fixture() -> (PathBuf, Server) {
         fixture_with_access(false)
     }
 
     /// Creates `name` under the root and writes `bytes` into it, leaving the
     /// handle closed -- the case SYNCFS exists to cover.
-    fn write_and_close(dev: &mut VirtioFs, name: &str, bytes: &[u8]) {
+    fn write_and_close(dev: &mut Server, name: &str, bytes: &[u8]) {
         let mut create = vec![0u8; 16];
         create[0..4].copy_from_slice(&LINUX_O_WRONLY.to_le_bytes());
         create[4..8].copy_from_slice(&(S_IFREG | 0o640).to_le_bytes());
@@ -8250,7 +8039,7 @@ mod tests {
     fn reset_keeps_a_pending_host_sync() {
         let (_dir, mut dev) = fixture_with_access(true);
         write_and_close(&mut dev, "before-reset", b"hello");
-        dev.reset();
+        dev.end_session();
         assert_eq!(dev.host_sync_count(), 0);
 
         let out = dev.handle_fuse(&request(SYNCFS, FUSE_ROOT_ID, &[0u8; 8]), 4096);
@@ -8383,7 +8172,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    fn lookup_node(dev: &mut VirtioFs, parent: u64, name: &[u8]) -> u64 {
+    fn lookup_node(dev: &mut Server, parent: u64, name: &[u8]) -> u64 {
         let mut payload = name.to_vec();
         payload.push(0);
         let out = dev.handle_fuse(&request(LOOKUP, parent, &payload), 4096);
@@ -8391,7 +8180,7 @@ mod tests {
         get_u64(&out, OUT_HEADER_LEN).unwrap()
     }
 
-    fn open_rw(dev: &mut VirtioFs, node: u64) -> u64 {
+    fn open_rw(dev: &mut Server, node: u64) -> u64 {
         let mut input = vec![0u8; 8];
         input[0..4].copy_from_slice(&LINUX_O_RDWR.to_le_bytes());
         let out = dev.handle_fuse(&request(OPEN, node, &input), 4096);
@@ -8426,7 +8215,7 @@ mod tests {
     /// guest does, then look up and stat every file. Returns what each phase
     /// spent, so a caller can pin the budget or take the time of the round
     /// without holding a copy of the loop.
-    fn metadata_round_cost(dev: &mut VirtioFs, tree_node: u64, files: usize) -> RoundCost {
+    fn metadata_round_cost(dev: &mut Server, tree_node: u64, files: usize) -> RoundCost {
         let spent = || HOST_META_OPS.with(std::cell::Cell::get);
         let start = spent();
         // A caching share sends no OPENDIR or RELEASEDIR in steady state:
@@ -8490,7 +8279,7 @@ mod tests {
 
     /// Returns the names in the first READDIRPLUS page of `node`, read with
     /// fh 0.
-    fn readdirplus_names(dev: &mut VirtioFs, node: u64) -> Vec<Vec<u8>> {
+    fn readdirplus_names(dev: &mut Server, node: u64) -> Vec<Vec<u8>> {
         let mut input = vec![0u8; 40];
         input[16..20].copy_from_slice(&4096u32.to_le_bytes());
         let out = dev.handle_fuse(&request(READDIRPLUS, node, &input), 4096 + 16);
@@ -8559,7 +8348,7 @@ mod tests {
 
     /// Returns the size READDIRPLUS reports for `name` in the page of `node`
     /// that starts at `offset`, read with fh 0.
-    fn readdirplus_size(dev: &mut VirtioFs, node: u64, offset: u64, name: &[u8]) -> Option<u64> {
+    fn readdirplus_size(dev: &mut Server, node: u64, offset: u64, name: &[u8]) -> Option<u64> {
         let mut input = vec![0u8; 40];
         input[8..16].copy_from_slice(&offset.to_le_bytes());
         input[16..20].copy_from_slice(&4096u32.to_le_bytes());
@@ -9033,7 +8822,7 @@ mod tests {
 
     /// Creates `path` on the host and returns the node for it, looking up
     /// each component from the export root the way a guest does.
-    fn lookup_node_or_create(dev: &mut VirtioFs, root: &Path, path: &Path) -> u64 {
+    fn lookup_node_or_create(dev: &mut Server, root: &Path, path: &Path) -> u64 {
         fs::create_dir_all(path).unwrap();
         let relative = path.strip_prefix(root).expect("inside the export");
         let mut node = FUSE_ROOT_ID;
@@ -9045,7 +8834,7 @@ mod tests {
 
     /// Opens, reads and closes every file once, the way a compiler reads a
     /// header it has read before. Returns the host operations it spent.
-    fn open_round_cost(dev: &mut VirtioFs, files: &[u64]) -> u64 {
+    fn open_round_cost(dev: &mut Server, files: &[u64]) -> u64 {
         let spent = || HOST_META_OPS.with(std::cell::Cell::get);
         let start = spent();
         for &node in files {
@@ -9082,7 +8871,7 @@ mod tests {
     /// The objects already exist when the first round starts. Every round
     /// therefore lists a directory of the same size, and the read phases on
     /// each side of this one stay comparable.
-    fn build_mutation_cost(dev: &mut VirtioFs, tree_node: u64, files: usize, every: usize) -> u64 {
+    fn build_mutation_cost(dev: &mut Server, tree_node: u64, files: usize, every: usize) -> u64 {
         let spent = || HOST_META_OPS.with(std::cell::Cell::get);
         let start = spent();
         for i in (0..files).step_by(every) {
@@ -10663,7 +10452,7 @@ mod tests {
     }
 
     /// Opens `node` read-only and returns the handle.
-    fn open_ro(dev: &mut VirtioFs, node: u64) -> u64 {
+    fn open_ro(dev: &mut Server, node: u64) -> u64 {
         let out = dev.handle_fuse(&request(OPEN, node, &[0u8; 8]), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
         get_u64(&out, OUT_HEADER_LEN).unwrap()
@@ -10674,12 +10463,12 @@ mod tests {
     ///
     /// The share is writable because the unlink that makes the orphan is
     /// itself a mutation, which a read-only share answers with EROFS.
-    fn orphan_fixture() -> (PathBuf, VirtioFs, u64, u64) {
+    fn orphan_fixture() -> (PathBuf, Server, u64, u64) {
         orphan_fixture_with_cache(CachePolicy::Auto)
     }
 
     /// Builds the orphan fixture on a share with `policy`.
-    fn orphan_fixture_with_cache(policy: CachePolicy) -> (PathBuf, VirtioFs, u64, u64) {
+    fn orphan_fixture_with_cache(policy: CachePolicy) -> (PathBuf, Server, u64, u64) {
         let (dir, mut dev) = fixture_with_cache(true, policy);
         let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
         let issue = lookup_node(&mut dev, etc, b"issue");
@@ -11980,13 +11769,8 @@ mod tests {
         assert_eq!(host_meta.mode() & 0o700, 0o700);
         fs::write(dir.join("locked/host-still-has-access"), b"ok").unwrap();
 
-        let mut reopened = VirtioFs::new(
-            fs::canonicalize(&dir).unwrap(),
-            "rootfs",
-            true,
-            CachePolicy::Auto,
-        )
-        .unwrap();
+        let mut reopened =
+            Server::new(fs::canonicalize(&dir).unwrap(), true, CachePolicy::Auto).unwrap();
         let lookup = reopened.handle_fuse(&request(LOOKUP, FUSE_ROOT_ID, b"locked\0"), 4096);
         assert_eq!(
             get_u32(&lookup, OUT_HEADER_LEN + 40 + 60).unwrap() & 0o7777,
@@ -12205,7 +11989,7 @@ mod tests {
     }
 
     /// Sends a READDIR with fh 0 for one small page of `node` from `offset`.
-    fn read_fh0_page(dev: &mut VirtioFs, node: u64, offset: u64) {
+    fn read_fh0_page(dev: &mut Server, node: u64, offset: u64) {
         let mut read = vec![0u8; 40];
         read[8..16].copy_from_slice(&offset.to_le_bytes());
         read[16..20].copy_from_slice(&256u32.to_le_bytes());
@@ -12219,7 +12003,7 @@ mod tests {
     /// Each directory is read a 4 KiB page at a time with fh 0. The
     /// directories a page names are emptied and removed before the next page
     /// is asked for, at the offset the last page ended on.
-    fn rm_rf(dev: &mut VirtioFs, parent: u64, name: &[u8], plus: bool) -> i32 {
+    fn rm_rf(dev: &mut Server, parent: u64, name: &[u8], plus: bool) -> i32 {
         let node = lookup_node(dev, parent, name);
         let opcode = if plus { READDIRPLUS } else { READDIR };
         let mut offset = 0u64;
@@ -12281,7 +12065,7 @@ mod tests {
             fs::create_dir_all(dir.join(format!("wide/d{i:03}"))).unwrap();
         }
         let wide = lookup_node(&mut dev, FUSE_ROOT_ID, b"wide");
-        let page = |dev: &mut VirtioFs, node: u64, offset: u64| {
+        let page = |dev: &mut Server, node: u64, offset: u64| {
             let mut read = vec![0u8; 40];
             read[8..16].copy_from_slice(&offset.to_le_bytes());
             read[16..20].copy_from_slice(&4096u32.to_le_bytes());
@@ -12383,7 +12167,7 @@ mod tests {
         let etc_path = fs::canonicalize(&dir).unwrap().join("etc");
         dev.readahead.prepare_now(&etc_path);
 
-        dev.reset();
+        dev.end_session();
         assert!(dev.fh0_listings.is_empty());
         assert!(dev.fh0_order.is_empty());
         assert!(dev.readahead.take(&etc_path).is_none(), "prepared survived");
@@ -12401,6 +12185,7 @@ mod tests {
             avail_ring: base + 0x1000,
             used_ring: base + 0x2000,
         };
+        let dev = VirtioFs::new(dev, "rootfs").unwrap();
         testing::assert_common_registers(dev, &mem, rings);
         let _ = fs::remove_dir_all(dir);
     }
@@ -12627,7 +12412,7 @@ mod tests {
     /// `holder` has on `node`. Returns the device after the first drain, the
     /// guest RAM, the ring addresses and the reply address.
     fn park_a_setlkw(
-        mut dev: VirtioFs,
+        dev: Server,
         waiter: u64,
         node: u64,
         flock: bool,
@@ -12637,6 +12422,7 @@ mod tests {
         // A ring of 16: its waiters may hold four entries, one chain of
         // three.
         let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
         let out = base + 0x8000;
         let mut req = fuse_in_header(88, SETLKW, 0x77, node);
@@ -12811,6 +12597,7 @@ mod tests {
         let base = 0x4000_0000u64;
         let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
         let (desc, avail, used) = (base, base + 0x400, base + 0x800);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 32, desc, avail, used);
         assert_eq!(LockWaiter::cap(32), 8);
         let outs: Vec<u64> = (0..3).map(|i| base + 0x8000 + i * 0x200).collect();
@@ -12884,6 +12671,7 @@ mod tests {
         let base = 0x4000_0000u64;
         let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
         let (desc, avail, used) = (base, base + 0x400, base + 0x800);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 32, desc, avail, used);
         let outs = [base + 0x8000, base + 0x8200];
         for (i, fh) in [a, b].into_iter().enumerate() {
@@ -12932,9 +12720,10 @@ mod tests {
     /// that waits for it. INIT offers what fits beside the waiters' quarter.
     #[test]
     fn init_offers_a_largest_request_that_fits_beside_the_lock_waiters() {
-        let (dir, mut dev) = fixture();
+        let (dir, dev) = fixture();
         let base = 0x4000_0000u64;
         let mem = GuestRam::from_ranges(&[(base, 0x20000)]);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 256, base, base + 0x1000, base + 0x2000);
         let out = dev.handle_fuse(&request(INIT, 0, &init_payload_offering_everything()), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
@@ -13180,8 +12969,8 @@ mod tests {
     // backed by a plain `Vec<u8>`, the same pattern `virtio::net` uses.
     // Everything above this point exercises `handle_fuse` with no guest memory,
     // which is the buffered path. These tests go through
-    // `mark_notified`/`drain_notified`/`handle_chain` instead, so the
-    // READ/WRITE direct path in `handle_fuse_desc` is what runs.
+    // `mark_notified`/`drain_notified`/`serve_chain` instead, so the READ/WRITE
+    // direct path in `handle_fuse_desc` is what runs.
 
     const REQ_QUEUE: u16 = 0;
 
@@ -13208,6 +12997,7 @@ mod tests {
         if !dev.state.is_active() {
             dev.state = DeviceState::Active(testing::enabled_interrupt().0);
         }
+        dev.publish_ring_size();
     }
 
     fn write_desc(
@@ -13257,13 +13047,12 @@ mod tests {
     /// descriptor and nothing device-writable.
     ///
     /// The test above this one calls `handle_fuse` directly, so it never
-    /// reaches the guard in `handle_chain` that discarded the request. This
-    /// one goes through the queue, which is where the defect was: every
-    /// FORGET was dropped, `forget` never ran, and `nodes` and `inode_ids`
-    /// only ever grew.
+    /// reaches the guard on the queue that discarded the request. This one goes
+    /// through the queue, which is where the defect was: every FORGET was
+    /// dropped, `forget` never ran, and `nodes` and `inode_ids` only ever grew.
     ///
-    /// The device serves every queue through `handle_chain`, so this is the
-    /// same path a FORGET takes on the hiprio queue Linux sends it on.
+    /// The device serves every queue through `serve_chain`, so this is the same
+    /// path a FORGET takes on the hiprio queue Linux sends it on.
     #[test]
     fn forget_arrives_without_a_writable_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -13274,6 +13063,7 @@ mod tests {
         let base = 0x4000_0000u64;
         let mem = GuestRam::from_ranges(&[(base, 0x10000)]);
         let (desc, avail, used, in_buf) = (base, base + 0x100, base + 0x200, base + 0x1000);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
 
         // fuse_forget_in is one u64, so the request is header + 8 bytes.
@@ -13331,7 +13121,7 @@ mod tests {
         assert!(temporary.exists());
         assert_eq!(dev.open_handle_count(), 2);
 
-        dev.reset();
+        dev.end_session();
         assert_eq!(dev.open_handle_count(), 0, "the handles were released");
         assert!(!temporary.exists(), "the unlinked tmpfile was removed");
         assert!(!dev.nodes.contains_key(&node), "the node was dropped");
@@ -13347,7 +13137,7 @@ mod tests {
     }
 
     /// Opens `node` read-only and returns the handle, or the errno.
-    fn try_open(dev: &mut VirtioFs, node: u64, flags: u32) -> Result<u64, i32> {
+    fn try_open(dev: &mut Server, node: u64, flags: u32) -> Result<u64, i32> {
         let mut input = vec![0u8; 8];
         input[0..4].copy_from_slice(&flags.to_le_bytes());
         let out = dev.handle_fuse(&request(OPEN, node, &input), 4096);
@@ -13358,14 +13148,14 @@ mod tests {
         }
     }
 
-    fn release_handle(dev: &mut VirtioFs, node: u64, fh: u64) {
+    fn release_handle(dev: &mut Server, node: u64, fh: u64) {
         let mut input = vec![0u8; 24];
         input[0..8].copy_from_slice(&fh.to_le_bytes());
         let out = dev.handle_fuse(&request(RELEASE, node, &input), 4096);
         assert_eq!(get_u32(&out, 4), Some(0), "RELEASE failed");
     }
 
-    fn read_handle(dev: &mut VirtioFs, node: u64, fh: u64, len: u32) -> Vec<u8> {
+    fn read_handle(dev: &mut Server, node: u64, fh: u64, len: u32) -> Vec<u8> {
         let mut input = vec![0u8; 40];
         input[0..8].copy_from_slice(&fh.to_le_bytes());
         input[16..20].copy_from_slice(&len.to_le_bytes());
@@ -13602,7 +13392,7 @@ mod tests {
         release_handle(&mut dev, node, fh);
         assert_eq!(dev.parked_stats().unwrap().held, 1);
 
-        dev.reset();
+        dev.end_session();
         assert_eq!(dev.parked_stats().unwrap().held, 0, "the reset closed it");
         let _ = fs::remove_dir_all(dir);
     }
@@ -13670,7 +13460,7 @@ mod tests {
         let nodes: Vec<u64> = (0..5)
             .map(|i| lookup_node(&mut dev, FUSE_ROOT_ID, format!("f{i}").as_bytes()))
             .collect();
-        fn park(dev: &mut VirtioFs, node: u64) {
+        fn park(dev: &mut Server, node: u64) {
             let fh = try_open(dev, node, 0).unwrap();
             release_handle(dev, node, fh);
         }
@@ -14009,7 +13799,7 @@ mod tests {
         const DIRS: usize = 32;
 
         let budget = Arc::new(DescriptorBudget::new(64));
-        let mut exports: Vec<(PathBuf, VirtioFs)> = (0..EXPORTS)
+        let mut exports: Vec<(PathBuf, Server)> = (0..EXPORTS)
             .map(|_| fixture_with_budget(&budget, EXPORTS))
             .collect();
         // Every export but the last walks a tree wide enough to fill its
@@ -14105,7 +13895,7 @@ mod tests {
     fn other_exports_parked_descriptors_go_before_cached_directories() {
         const LIMIT: usize = 6;
         let budget = Arc::new(DescriptorBudget::new(LIMIT));
-        let mut exports: Vec<(PathBuf, VirtioFs)> = (0..3)
+        let mut exports: Vec<(PathBuf, Server)> = (0..3)
             .map(|_| {
                 let (dir, mut dev) = fixture_with_budget(&budget, 3);
                 dev.own.lock_parked().limit = LIMIT;
@@ -14159,7 +13949,7 @@ mod tests {
 
     /// Opens the file `name` in `dev`'s root and releases it, `times` times
     /// over.
-    fn open_and_release(dev: &mut VirtioFs, name: &[u8], times: usize) {
+    fn open_and_release(dev: &mut Server, name: &[u8], times: usize) {
         let node = lookup_node(dev, FUSE_ROOT_ID, name);
         for _ in 0..times {
             let fh = try_open(dev, node, 0).unwrap();
@@ -14226,7 +14016,7 @@ mod tests {
     /// An OPEN of `sub/inner` as a file is refused. `sub` is cached while the
     /// budget has room, then dropped from the cache, so the open resolves it
     /// again.
-    fn refused_open_fixture(limit: usize, parked: usize) -> (PathBuf, VirtioFs, u64) {
+    fn refused_open_fixture(limit: usize, parked: usize) -> (PathBuf, Server, u64) {
         let budget = Arc::new(DescriptorBudget::new(limit));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         fs::create_dir_all(dir.join("sub/inner")).unwrap();
@@ -14402,7 +14192,7 @@ mod tests {
         try_open(&mut dev, top, 0).unwrap();
         assert_eq!(budget.held_count(), LIMIT);
 
-        dev.reset();
+        dev.end_session();
         assert!(!temporary.exists(), "the tmpfile was not removed");
         assert_eq!(
             dev.dirs.held_count(),
@@ -14730,7 +14520,7 @@ mod tests {
         // The guest gets the host's refusal, as a program would, and tries
         // again once, as one that handles it would.
         let mut refused = 0;
-        let mut open_again_once = |dev: &mut VirtioFs, node: u64| match try_open(dev, node, 0) {
+        let mut open_again_once = |dev: &mut Server, node: u64| match try_open(dev, node, 0) {
             Err(e) if e == EMFILE || e == ENFILE => {
                 refused += 1;
                 try_open(dev, node, 0)
@@ -14903,7 +14693,7 @@ mod tests {
         fs::write(dir.join("target"), b"x").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"target");
 
-        let link = |dev: &mut VirtioFs, name: &str| {
+        let link = |dev: &mut Server, name: &str| {
             let mut payload = node.to_le_bytes().to_vec();
             payload.extend_from_slice(name.as_bytes());
             payload.push(0);
@@ -14952,6 +14742,7 @@ mod tests {
             base + 0x2000,
             base + 0x3000,
         );
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
 
         let mut req = fuse_in_header(80, READ, 0xabcd, node);
@@ -15018,6 +14809,7 @@ mod tests {
             base + 0x1000,
             base + 0x2000,
         );
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
 
         let mut req = fuse_in_header(80, READ, 0x55, node);
@@ -15079,6 +14871,7 @@ mod tests {
             base + 0x3000,
             base + 0x4000,
         );
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
 
         let size = 1000u32;
@@ -15162,6 +14955,7 @@ mod tests {
             base + 0x2000,
             base + 0x3000,
         );
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
 
         let claimed_size = 1000u32;
@@ -15221,6 +15015,7 @@ mod tests {
             base + 0x1000,
             base + 0x2000,
         );
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
 
         let mut req = fuse_in_header(80, READ, 0x1234, node);
@@ -15282,10 +15077,6 @@ mod tests {
     #[test]
     fn request_in_an_indirect_table_is_served() {
         let (dir, mut dev) = fixture_with_access(true);
-        assert_ne!(
-            dev.features() & (1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_INDIRECT_DESC),
-            0
-        );
         fs::write(dir.join("f"), b"hello").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
         let fh = open_rw(&mut dev, node);
@@ -15294,6 +15085,11 @@ mod tests {
         let mem = GuestRam::from_ranges(&[(base, 0x10000)]);
         let (desc, avail, used) = (base, base + 0x100, base + 0x200);
         let (in_buf, out, table) = (base + 0x1000, base + 0x2000, base + 0x3000);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        assert_ne!(
+            dev.features() & (1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_INDIRECT_DESC),
+            0
+        );
         set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
 
         let mut req = fuse_in_header(80, READ, 0x1234, node);
@@ -15345,6 +15141,7 @@ mod tests {
         let base = 0x4000_0000u64;
         let mem = GuestRam::from_ranges(&[(base, 0x20000)]);
         let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
 
         const CHAINS: u16 = 4;
@@ -15442,6 +15239,7 @@ mod tests {
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
         let fh = open_rw(&mut dev, node);
         let wake = Arc::new(CountingWake::default());
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         dev.set_waker(Waker::from(Arc::clone(&wake)));
 
         let base = 0x4000_0000u64;
@@ -15482,7 +15280,7 @@ mod tests {
         const STRIDE: u64 = 0x400;
 
         let (dir, dev) = fixture();
-        let dev = Arc::new(Mutex::new(dev));
+        let dev = Arc::new(Mutex::new(VirtioFs::new(dev, "rootfs").unwrap()));
 
         let base = 0x4000_0000u64;
         let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
