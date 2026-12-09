@@ -981,12 +981,13 @@ mod tests {
     use crate::devices::bus::Device as _;
     use crate::devices::virtio::{read_config_bytes, Queue};
 
-    /// The activation state of a device, with the interrupt it raises while active.
+    /// The activation state of a device, with the interrupt it raises while
+    /// active.
     enum DeviceState {
         /// The state from build or reset until a successful activation.
         Inactive,
-        /// The state after a successful activation, with the interrupt the device
-        /// raises.
+        /// The state after a successful activation, with the interrupt the
+        /// device raises.
         Active(Arc<Interrupt>),
     }
 

@@ -346,7 +346,26 @@ pub(super) struct Request {
     /// The address and length of each buffer the device writes, in order.
     output: Vec<(u64, u32)>,
     /// The request's FUSE opcode.
-    pub(super) opcode: u32,
+    opcode: u32,
+    /// The request's `unique`, which its reply carries.
+    unique: u64,
+    /// The node the request names.
+    nodeid: u64,
+    /// The handle and the offset of a READDIRPLUS.
+    listing: Option<(u64, u64)>,
+    /// The kind of slow host work the request has, if any.
+    slow: Option<SlowKind>,
+}
+
+/// A request taken off its queue and deferred to the worker.
+pub(super) struct Deferred {
+    pub(super) request: Request,
+    /// The index of the request's queue.
+    pub(super) queue_idx: usize,
+    /// The number of entries of the queue.
+    pub(super) queue_size: u16,
+    /// The head of the request's chain.
+    pub(super) head: u16,
 }
 
 impl Request {
@@ -377,9 +396,26 @@ impl Request {
         if !chain.is_complete() || total_in < IN_HEADER_LEN {
             return None;
         }
-        let mut opcode = [0u8; 4];
-        gather(mem, &input, 4, &mut opcode).ok()?;
-        let opcode = u32::from_le_bytes(opcode);
+        let mut header = [0u8; 24];
+        gather(mem, &input, 0, &mut header).ok()?;
+        let opcode = get_u32(&header, 4)?;
+        let unique = get_u64(&header, 8)?;
+        let nodeid = get_u64(&header, 16)?;
+        let listing = (opcode == READDIRPLUS)
+            .then(|| {
+                let mut start = [0u8; 16];
+                gather(mem, &input, IN_HEADER_LEN, &mut start).ok()?;
+                Some((get_u64(&start, 0)?, get_u64(&start, 8)?))
+            })
+            .flatten();
+        let fallocate_mode = (opcode == FALLOCATE)
+            .then(|| {
+                let mut mode = [0u8; 4];
+                gather(mem, &input, IN_HEADER_LEN + 24, &mut mode).ok()?;
+                Some(u32::from_le_bytes(mode))
+            })
+            .flatten();
+        let slow = SlowKind::of(opcode, fallocate_mode);
         // A chain with nothing device-writable is not necessarily malformed.
         // FORGET and BATCH_FORGET carry no reply, and Linux sends them with
         // `virtqueue_add_outbuf` -- one out-only descriptor and nothing
@@ -397,13 +433,333 @@ impl Request {
             input,
             output,
             opcode,
+            unique,
+            nodeid,
+            listing,
+            slow,
         })
     }
+}
 
-    /// Returns whether serving the request can release a lock a parked SETLKW
-    /// waits for.
-    pub(super) fn may_release_lock(&self) -> bool {
-        matches!(self.opcode, SETLK | SETLKW | RELEASE)
+/// What became of a request that [`Server::serve`] or [`Server::resume`] took.
+pub(super) enum Outcome {
+    /// A written reply of this length.
+    Reply(u32),
+    /// A SETLKW that waits for its lock, completed later.
+    Parked,
+    /// Slow host work; see [`SlowRequest`].
+    Slow(SlowRequest),
+    /// A request deferred to the worker, with nothing of it served.
+    Deferred(Request),
+}
+
+/// A request with slow host work left, which runs with the server unlocked.
+///
+/// [`Server::serve`] prepares the work under the server's lock and returns it
+/// as [`Outcome::Slow`]. [`run`](Self::run) makes the host calls with the
+/// server unlocked, on files the work holds itself. [`Server::resume`] takes
+/// the result under the lock again and returns the reply or the next step. A
+/// request whose activation ended is abandoned between two steps, with
+/// [`Server::abandon`] or [`Server::abandon_output`].
+pub(super) struct SlowRequest {
+    /// The request's `unique`, for its reply.
+    unique: u64,
+    /// The request's opcode, for the statistics.
+    opcode: u32,
+    /// When the request began, for the statistics.
+    started: std::time::Instant,
+    /// The buffers the reply goes to.
+    output: Vec<(u64, u32)>,
+    /// What is left to do.
+    work: SlowWork,
+}
+
+/// The host work of a [`SlowRequest`] request.
+enum SlowWork {
+    /// A sync of one file, for an FSYNC or an FSYNCDIR.
+    Sync { file: Arc<File>, flags: u32 },
+    /// A sync of one open file of a SYNCFS, with the handles still to sync.
+    SyncHandle { file: Arc<File>, syncfs: Syncfs },
+    /// A sync of the export's volume, the last step of a SYNCFS.
+    SyncVolume { root: OwnedFd, syncfs: Syncfs },
+    /// A copy of up to `len` bytes between two files.
+    Copy {
+        source: Arc<File>,
+        target: Arc<File>,
+        source_offset: u64,
+        target_offset: u64,
+        len: u64,
+    },
+    /// The zeroing of a file from `start` to `end`, [`ZERO_STEP_LEN`] bytes a
+    /// step.
+    Zero {
+        file: Arc<File>,
+        start: u64,
+        end: u64,
+    },
+    /// The wait for the listing a readahead worker is preparing, for the
+    /// READDIRPLUS in `request` from queue `queue_idx`.
+    Listing {
+        wait: ListingWait,
+        request: Request,
+        queue_idx: usize,
+        queue_size: u16,
+        head: u16,
+    },
+}
+
+/// A FALLOCATE request, with the file its handle names.
+struct Fallocate {
+    file: Arc<File>,
+    offset: u64,
+    length: u64,
+    mode: u32,
+}
+
+/// How an open truncates its file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Truncation {
+    /// By the host's open, with the flags the guest sent. An open that does not
+    /// truncate is of this kind too.
+    ByHost,
+    /// Through the descriptor, once the open has it; see
+    /// [`Server::try_truncate`].
+    ByDescriptor,
+    /// By the worker, to which the request is deferred unopened.
+    Deferred,
+}
+
+impl Truncation {
+    /// Returns the open `flags` for the host's open.
+    fn host_flags(self, flags: u32) -> u32 {
+        match self {
+            Self::ByDescriptor => flags & !LINUX_O_TRUNC,
+            Self::ByHost | Self::Deferred => flags,
+        }
+    }
+}
+
+/// The progress of a SYNCFS.
+struct Syncfs {
+    /// The handles still to sync, as `(is_dir, fh)` pairs.
+    rest: Vec<(bool, u64)>,
+    /// The first failure. The reply reports it only after every handle and the
+    /// volume are synced, since stopping at it would skip the volume's sync
+    /// when a write already failed to reach the disk.
+    failed: Option<i32>,
+    /// Whether the volume is synced after the handles.
+    volume: bool,
+}
+
+/// The result of a [`SlowRequest`]'s host work, with what its reply needs.
+pub(super) struct SlowOutput {
+    /// The request's `unique`.
+    unique: u64,
+    /// The request's opcode.
+    opcode: u32,
+    /// When the request began.
+    started: std::time::Instant,
+    /// The buffers the reply goes to.
+    output: Vec<(u64, u32)>,
+    /// What the step produced.
+    step: WorkOutput,
+}
+
+/// What a step of a [`SlowRequest`]'s host work produced.
+enum WorkOutput {
+    /// The request's reply payload or errno.
+    Finished(Result<Vec<u8>, i32>),
+    /// A SYNCFS with one more handle synced.
+    HandleSynced(Syncfs),
+    /// A SYNCFS with its volume synced, or with the volume's sync failed.
+    VolumeSynced { synced: bool, syncfs: Syncfs },
+    /// A range zeroed up to `start`, with the rest of it to `end` still to
+    /// zero.
+    Zeroed {
+        file: Arc<File>,
+        start: u64,
+        end: u64,
+    },
+    /// The end of the wait for a listing, with the READDIRPLUS to serve.
+    Listed {
+        request: Request,
+        queue_idx: usize,
+        queue_size: u16,
+        head: u16,
+    },
+}
+
+impl SlowRequest {
+    /// Makes the host calls of the next step of the request.
+    pub(super) fn run(self) -> SlowOutput {
+        let SlowRequest {
+            unique,
+            opcode,
+            started,
+            output,
+            work,
+        } = self;
+        let step = match work {
+            SlowWork::Sync { file, flags } => {
+                WorkOutput::Finished(sync_file(&file, flags).map(|()| Vec::new()))
+            }
+            SlowWork::SyncHandle { file, mut syncfs } => {
+                if let Err(err) = file.sync_all() {
+                    syncfs.failed.get_or_insert(io_errno(err));
+                }
+                WorkOutput::HandleSynced(syncfs)
+            }
+            SlowWork::SyncVolume { root, mut syncfs } => {
+                let synced = match sync_volume(root.as_fd()) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        syncfs.failed.get_or_insert(io_errno(err));
+                        false
+                    }
+                };
+                WorkOutput::VolumeSynced { synced, syncfs }
+            }
+            SlowWork::Copy {
+                source,
+                target,
+                source_offset,
+                target_offset,
+                len,
+            } => WorkOutput::Finished(copy_range(
+                &source,
+                &target,
+                source_offset,
+                target_offset,
+                len,
+            )),
+            SlowWork::Zero { file, start, end } => {
+                let step_end = end.min(start.saturating_add(ZERO_STEP_LEN));
+                match zero_range(&file, start, step_end) {
+                    Ok(()) if step_end < end => WorkOutput::Zeroed {
+                        file,
+                        start: step_end,
+                        end,
+                    },
+                    result => WorkOutput::Finished(result.map(|()| Vec::new())),
+                }
+            }
+            SlowWork::Listing {
+                wait,
+                request,
+                queue_idx,
+                queue_size,
+                head,
+            } => {
+                wait.wait();
+                WorkOutput::Listed {
+                    request,
+                    queue_idx,
+                    queue_size,
+                    head,
+                }
+            }
+        };
+        SlowOutput {
+            unique,
+            opcode,
+            started,
+            output,
+            step,
+        }
+    }
+}
+
+/// The kind of slow host work a request has.
+#[derive(Clone, Copy)]
+enum SlowKind {
+    Fsync,
+    FsyncDir,
+    Syncfs,
+    ZeroRange,
+    Copy,
+}
+
+impl SlowKind {
+    /// Returns the kind of a request with `opcode`, or `None` for a request
+    /// that is served whole under the server's lock.
+    ///
+    /// `fallocate_mode` is the mode of a FALLOCATE. Only one that zeroes a
+    /// range writes for long; the other modes are quick.
+    fn of(opcode: u32, fallocate_mode: Option<u32>) -> Option<Self> {
+        match opcode {
+            FSYNC => Some(Self::Fsync),
+            FSYNCDIR => Some(Self::FsyncDir),
+            SYNCFS => Some(Self::Syncfs),
+            FALLOCATE => fallocate_mode
+                .is_some_and(|mode| mode & FALLOC_FL_ZERO_RANGE != 0)
+                .then_some(Self::ZeroRange),
+            COPY_FILE_RANGE => Some(Self::Copy),
+            _ => None,
+        }
+    }
+}
+
+/// Copies up to `len` bytes from `source` at `source_offset` to `target` at
+/// `target_offset`.
+///
+/// Returns the reply of a COPY_FILE_RANGE with the count of bytes copied, or
+/// the errno of the read or write that failed.
+fn copy_range(
+    source: &File,
+    target: &File,
+    source_offset: u64,
+    target_offset: u64,
+    len: u64,
+) -> Result<Vec<u8>, i32> {
+    let mut copied = 0u64;
+    let mut buffer = vec![0u8; MAX_WRITE as usize];
+    while copied < len {
+        let want = (len - copied).min(buffer.len() as u64) as usize;
+        let read = source
+            .read_at(&mut buffer[..want], source_offset.saturating_add(copied))
+            .map_err(io_errno)?;
+        if read == 0 {
+            break;
+        }
+        let mut written = 0usize;
+        while written < read {
+            let n = target
+                .write_at(
+                    &buffer[written..read],
+                    target_offset
+                        .saturating_add(copied)
+                        .saturating_add(written as u64),
+                )
+                .map_err(io_errno)?;
+            if n == 0 {
+                return Err(EIO);
+            }
+            written += n;
+        }
+        copied += read as u64;
+        if read < want {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(8);
+    put_u32(&mut out, copied as u32);
+    put_u32(&mut out, 0);
+    Ok(out)
+}
+
+/// The wait for a listing that a readahead worker is preparing.
+struct ListingWait {
+    /// The readahead's state.
+    state: Arc<ReadaheadShared>,
+    /// The directory being listed.
+    path: PathBuf,
+}
+
+impl ListingWait {
+    /// Waits for the listing to be ready, for up to [`READAHEAD_WAIT`].
+    fn wait(self) {
+        let guard = self.state.lock.lock().unwrap();
+        drop(self.state.wait_for(guard, &self.path));
     }
 }
 
@@ -428,8 +784,47 @@ impl LockWaiter {
     }
 }
 
+/// An open file description on the host that several handles share.
+///
+/// An open of an unlinked file duplicates a handle's descriptor, and the
+/// handles then share the description and its POSIX locks. Each of them holds
+/// an [`Arc`] of this, so the last one left knows that it is the last.
+struct SharedDescription {
+    /// Whether a POSIX lock was made through any of the handles.
+    locked: AtomicBool,
+}
+
+impl SharedDescription {
+    /// Returns a description for a handle that is about to be duplicated.
+    ///
+    /// `locked` says whether a POSIX lock was made through that handle.
+    fn new(locked: bool) -> Self {
+        Self {
+            locked: AtomicBool::new(locked),
+        }
+    }
+
+    /// Returns whether a POSIX lock was made through any of the handles.
+    fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
+    }
+
+    /// Records a POSIX lock made through one of the handles.
+    fn record_lock(&self) {
+        self.locked.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns whether `description` belongs to one handle only.
+    fn is_last(description: &Arc<Self>) -> bool {
+        Arc::strong_count(description) == 1
+    }
+}
+
+/// An open file of the guest, made by an OPEN or a CREATE.
 struct FileHandle {
-    file: File,
+    /// The open file, which a slow request in progress can keep open after the
+    /// handle is released.
+    file: Arc<File>,
     writable: bool,
     /// The flags the guest opened with, kept so that a descriptor parked when
     /// this handle is released is only reused for an open asking for the same.
@@ -455,6 +850,9 @@ struct FileHandle {
     /// to the host descriptor and goes when it is closed, so a descriptor that
     /// has served a lock request is closed at RELEASE instead of parked.
     locked: bool,
+    /// The open file description that the handle shares with other handles, or
+    /// `None` for a handle with a description of its own.
+    shared_description: Option<Arc<SharedDescription>>,
 }
 
 impl FileHandle {
@@ -469,7 +867,7 @@ impl FileHandle {
         node: u64,
     ) -> Self {
         Self {
-            file,
+            file: Arc::new(file),
             writable,
             open_flags,
             attrs,
@@ -477,6 +875,7 @@ impl FileHandle {
             temporary_path: None,
             node,
             locked: false,
+            shared_description: None,
         }
     }
 
@@ -546,6 +945,15 @@ struct ParkedFd {
 enum Reply {
     Buffered(Vec<u8>),
     Direct(usize),
+    /// Slow host work of a prepared request, which runs with the server
+    /// unlocked. `started` is when the request began.
+    Slow {
+        unique: u64,
+        started: std::time::Instant,
+        work: SlowWork,
+    },
+    /// No reply, because the handler left the request to the worker.
+    Deferred,
 }
 
 #[derive(Clone, Copy)]
@@ -574,8 +982,12 @@ struct DirEntryInfo {
     dtype: u32,
 }
 
+/// An open directory of the guest, with the entries its READDIR pages through.
 struct DirHandle {
-    file: File,
+    /// The descriptor that FSYNCDIR syncs, which a slow request in progress can
+    /// keep open after the handle is released.
+    file: Arc<File>,
+    /// The entries of the directory, read when the handle was opened.
     entries: Vec<DirEntryInfo>,
 }
 
@@ -664,10 +1076,29 @@ const READAHEAD_WORKERS: usize = 2;
 ///
 /// They are its root, the two ends of the pipe that wakes its worker, a parent
 /// for each directory queued for readahead, two for each readahead worker while
-/// it opens a directory, and four for the request being served. A SETATTR that
-/// truncates a file by name holds that many: the directory it walked to, a
-/// duplicate of it, the file, and the file opened for the truncate.
-pub(crate) const UNBUDGETED_DESCRIPTORS: usize = 7 + READAHEAD_MAX_QUEUED + 2 * READAHEAD_WORKERS;
+/// it opens a directory, four for the request being served, and two for the
+/// slow request its worker runs meanwhile. A SETATTR that truncates a file by
+/// name holds four: the directory it walked to, a duplicate of it, the file,
+/// and the file opened for the truncate. A COPY_FILE_RANGE keeps its two files
+/// open while it copies, even after the guest releases their handles.
+pub(crate) const UNBUDGETED_DESCRIPTORS: usize = 9 + READAHEAD_MAX_QUEUED + 2 * READAHEAD_WORKERS;
+
+/// The offset of the name in the arguments of a CREATE, after its two flag
+/// words, its mode and its umask.
+const CREATE_NAME_OFFSET: usize = 16;
+
+/// The most bytes one COPY_FILE_RANGE copies.
+///
+/// A request that asks for more gets this many bytes copied and their count
+/// back, as the call allows, and the guest asks again for the rest. The limit
+/// bounds how long one request occupies the worker.
+const MAX_COPY_LEN: u64 = 64 << 20;
+
+/// The most bytes one step of the zeroing of a range writes.
+///
+/// The bound keeps a step short. The worker serves the requests that wait for
+/// it, and sees the end of the activation, only between two steps.
+const ZERO_STEP_LEN: u64 = 64 << 20;
 
 /// How long a thread spins before it parks. A parked thread on macOS wakes
 /// tens of microseconds after it is signaled, which is longer than a small
@@ -694,6 +1125,39 @@ struct ReadaheadShared {
 }
 
 impl ReadaheadShared {
+    /// Waits up to [`READAHEAD_WAIT`] for the workers to finish the listing of
+    /// `path`.
+    ///
+    /// Returns the state locked again. It spins for [`READAHEAD_SPIN`] first,
+    /// since a listing is often ready within that.
+    fn wait_for<'a>(
+        &'a self,
+        mut guard: MutexGuard<'a, ReadaheadState>,
+        path: &Path,
+    ) -> MutexGuard<'a, ReadaheadState> {
+        let started = std::time::Instant::now();
+        let deadline = started + READAHEAD_WAIT;
+        while guard.in_flight.contains(path) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if now < started + READAHEAD_SPIN {
+                let seen = self.completed.load(Ordering::Acquire);
+                drop(guard);
+                while self.completed.load(Ordering::Acquire) == seen
+                    && std::time::Instant::now() < started + READAHEAD_SPIN
+                {
+                    std::hint::spin_loop();
+                }
+                guard = self.lock.lock().unwrap();
+            } else {
+                guard = self.done.wait_timeout(guard, deadline - now).unwrap().0;
+            }
+        }
+        guard
+    }
+
     /// Tells the workers to exit. A worker reading a directory leaves it at
     /// the next entry.
     ///
@@ -848,9 +1312,9 @@ impl ReadaheadState {
 /// the directory's change time still matches, so a host-side create, unlink
 /// or rename in between discards it. Its stats are served only while they
 /// are younger than the share's attribute timeout; see
-/// [`Server::prepared_is_fresh`]. Every request that changes the share
-/// clears the cache and bumps the generation, and a worker drops a
-/// listing it began under an older generation.
+/// [`Server::prepared_is_fresh`]. Every request that changes the share clears
+/// the cache and bumps the generation, and a worker drops a listing it began
+/// under an older generation.
 struct Readahead {
     state: Arc<ReadaheadShared>,
     hits: AtomicU64,
@@ -1010,48 +1474,30 @@ impl Readahead {
         self.state.work.notify_one();
     }
 
-    /// Removes and returns the prepared listing of `path`, if any. When a
-    /// worker is preparing it, waits up to [`READAHEAD_WAIT`] for it.
+    /// Returns the wait for the listing of `path`, or `None` when no worker is
+    /// preparing it.
+    fn listing_wait(&self, path: &Path) -> Option<ListingWait> {
+        let guard = self.state.lock.lock().unwrap();
+        guard.in_flight.contains(path).then(|| ListingWait {
+            state: Arc::clone(&self.state),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Counts a request that waited for a listing.
+    fn count_wait(&self) {
+        self.waits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Removes and returns the prepared listing of `path`, or `None` when it is
+    /// not ready.
     fn take(&self, path: &Path) -> Option<PreparedDir> {
-        let ReadaheadShared {
-            lock,
-            done,
-            completed,
-            ..
-        } = &*self.state;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = self.state.lock.lock().unwrap();
         if let Some(prepared) = guard.take_prepared(path) {
             return Some(prepared);
         }
-        if guard.in_flight.contains(path) {
-            self.waits.fetch_add(1, Ordering::Relaxed);
-            let started = std::time::Instant::now();
-            let deadline = started + READAHEAD_WAIT;
-            while guard.in_flight.contains(path) {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                if now < started + READAHEAD_SPIN {
-                    let seen = completed.load(Ordering::Acquire);
-                    drop(guard);
-                    while completed.load(Ordering::Acquire) == seen
-                        && std::time::Instant::now() < started + READAHEAD_SPIN
-                    {
-                        std::hint::spin_loop();
-                    }
-                    guard = lock.lock().unwrap();
-                } else {
-                    guard = done.wait_timeout(guard, deadline - now).unwrap().0;
-                }
-            }
-            if let Some(prepared) = guard.take_prepared(path) {
-                return Some(prepared);
-            }
-        }
-        // Not prepared, or not in time: the serving thread reads it, so a
-        // worker drops a queued request for it and a result that arrives
-        // late.
+        // Not prepared: the serving thread reads it, so a worker drops a queued
+        // request for it and a result that arrives late.
         guard.mark_served(path);
         None
     }
@@ -1724,6 +2170,19 @@ impl fmt::Display for ParkedStats {
 
 /// The FUSE server of a virtio-fs device, which exports exactly one canonical
 /// host directory.
+///
+/// # Truncation during slow work
+///
+/// While the guest's driver waits for the reply to a slow request that writes a
+/// file, it holds the lock of the file's inode, so its own writes and
+/// truncations through that inode wait. An OPEN that truncates is sent without
+/// that lock unless the writeback cache is on, and so is a CREATE that
+/// truncates a file through a name the guest holds a negative entry for. Such
+/// an open does not let the host truncate as it opens. An open for reading
+/// alone is deferred to the worker unopened. Any other open gets its descriptor
+/// first, by name without `O_TRUNC` or from a handle of an unlinked file, and
+/// truncates through it. When the descriptor is of the file the slow request
+/// writes, the open is deferred to the worker instead.
 pub struct Server {
     /// The canonical host directory the export serves.
     root: PathBuf,
@@ -1857,9 +2316,20 @@ pub struct Server {
     /// SETLKW requests waiting for a lock another holder has, oldest first.
     /// See [`LockWaiter`].
     lock_waiters: Vec<LockWaiter>,
-    /// The SETLKW `lock` has just declined to answer. `serve` takes it before
-    /// it returns, with the chain it belongs to; nothing else runs in between,
-    /// since both happen inside one request.
+    /// The `(dev, ino)` of the file that the slow request in progress writes
+    /// with the server unlocked, or `None` when no slow request writes a file.
+    ///
+    /// See [`truncation`](Self::truncation).
+    slow_target: Option<(u64, u64)>,
+    /// Whether the handler of the request being served deferred it to the
+    /// worker.
+    deferring: bool,
+    /// The requests deferred to the worker, oldest first, at most as many as a
+    /// queue has entries; see [`Server::can_defer`].
+    deferred: VecDeque<Deferred>,
+    /// The SETLKW `lock` has just declined to answer. `serve_ready` takes it
+    /// before it returns, with the chain it belongs to; nothing else runs in
+    /// between, since both happen inside one request.
     lock_to_park: Option<PendingLock>,
 }
 
@@ -1983,6 +2453,9 @@ impl Server {
             dirs,
             dirty: false,
             lock_waiters: Vec::new(),
+            slow_target: None,
+            deferring: false,
+            deferred: VecDeque::new(),
             lock_to_park: None,
             host_syncs: AtomicU64::new(0),
         })
@@ -2121,6 +2594,10 @@ impl Server {
     pub(super) fn end_session(&mut self) {
         self.session = None;
         self.ring_size = 0;
+        // The deferred requests' chains belong to the queues of the old
+        // session.
+        self.deferred.clear();
+        self.slow_target = None;
         // The handles are drained first, because removing a tmpfile borrows the
         // whole device to resolve its directory.
         let handles: Vec<FileHandle> = self.handles.drain().map(|(_, handle)| handle).collect();
@@ -2162,9 +2639,9 @@ impl Server {
     /// Repeats every parked SETLKW once, without blocking.
     ///
     /// Returns the waiters it answered, with their replies written, and whether
-    /// one is still waiting. A waiter whose handle is gone is answered EBADF,
-    /// and one whose queue is not among the `ready` ones is dropped with it, as
-    /// its chain was.
+    /// one is still waiting. A waiter whose handle is gone is answered EBADF. A
+    /// waiter whose queue is not marked in `ready` is dropped, since its chain
+    /// went with the queue.
     pub(super) fn retry_lock_waiters(
         &mut self,
         mem: &GuestRam,
@@ -2203,10 +2680,117 @@ impl Server {
         (answers, !self.lock_waiters.is_empty())
     }
 
+    /// Returns whether `request` has host work that can take long.
+    ///
+    /// That is a sync, a copy, the zeroing of a range, or a READDIRPLUS of a
+    /// directory whose listing a readahead worker is still preparing.
+    pub(super) fn has_slow_work(&self, request: &Request) -> bool {
+        request.slow.is_some()
+            || self
+                .listing_in_flight(request.nodeid, request.listing)
+                .is_some()
+    }
+
+    /// Returns whether the server can keep one more request for the worker,
+    /// from a queue with `queue_size` entries.
+    ///
+    /// A driver has at most a queue's worth of requests in flight. Without the
+    /// bound, a driver that makes the same chain available again and again
+    /// would get a request kept for each time.
+    pub(super) fn can_defer(&self, queue_size: u16) -> bool {
+        self.deferred.len() < usize::from(queue_size)
+    }
+
+    /// Returns how an open with `flags` truncates its file.
+    ///
+    /// See "Truncation during slow work" in the docs of [`Server`].
+    fn truncation(&self, flags: u32) -> Truncation {
+        if self.slow_target.is_none() || flags & LINUX_O_TRUNC == 0 {
+            Truncation::ByHost
+        } else if flags & LINUX_O_ACCMODE == 0 {
+            // An open for reading alone has no descriptor to truncate through.
+            Truncation::Deferred
+        } else {
+            Truncation::ByDescriptor
+        }
+    }
+
+    /// Truncates `file`, and returns whether it did.
+    ///
+    /// The file the slow request in progress writes is not truncated. Of the
+    /// others, only a regular file is, as by the host's own open.
+    fn try_truncate(&self, file: &File) -> Result<bool, i32> {
+        let meta = Stat::of_file(file)?;
+        if self.slow_target == Some((meta.dev(), meta.ino())) {
+            return Ok(false);
+        }
+        if meta.is_file() {
+            file.set_len(0).map_err(io_errno)?;
+        }
+        Ok(true)
+    }
+
+    /// Defers the request being served to the worker.
+    ///
+    /// Returns the errno for the handler to return, which no reply carries. The
+    /// handler must not have changed the file or its name.
+    fn defer_current(&mut self) -> i32 {
+        self.deferring = true;
+        EAGAIN
+    }
+
+    /// Keeps `request` for the worker.
+    pub(super) fn defer(&mut self, request: Deferred) {
+        self.deferred.push_back(request);
+    }
+
+    /// Returns whether a request is deferred to the worker.
+    pub(super) fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    /// Removes and returns the oldest request deferred to the worker, or `None`
+    /// when there is none.
+    pub(super) fn take_deferred(&mut self) -> Option<Deferred> {
+        self.deferred.pop_front()
+    }
+
+    /// Returns the wait for the listing that a READDIRPLUS of `node` would
+    /// take, or `None` when no readahead worker is preparing it.
+    ///
+    /// `listing` is the request's handle and offset, and `None` for any other
+    /// request. Only a request that begins a listing with no handle takes a
+    /// wait. A directory the guest bound a socket in has none; see
+    /// `fh0_listing_for`.
+    fn listing_in_flight(&self, node: u64, listing: Option<(u64, u64)>) -> Option<ListingWait> {
+        let (fh, offset) = listing?;
+        if fh != 0 || !self.readahead_enabled() {
+            return None;
+        }
+        if offset != 0 && self.fh0_listings.contains_key(&node) {
+            return None;
+        }
+        let dir = self.node_path(node).ok()?;
+        if self.has_socket(dir) {
+            return None;
+        }
+        self.readahead.listing_wait(dir)
+    }
+
+    /// Returns whether the guest bound a socket in the directory `dir`.
+    fn has_socket(&self, dir: &Path) -> bool {
+        self.sockets
+            .keys()
+            .any(|socket_path| socket_path.parent() == Some(dir))
+    }
+
     /// Serves `request`, which came in the chain `head` of queue `queue_idx`.
     ///
-    /// The queue has `queue_size` entries. Returns the length of the reply, or
-    /// `None` for a SETLKW that is now parked and will be completed later.
+    /// The queue has `queue_size` entries. A request with slow host work
+    /// returns as [`Outcome::Slow`] once the work is prepared; see
+    /// [`SlowRequest`]. With `wait_for_listing`, the wait for a listing that a
+    /// readahead worker is preparing is slow work too. Without it, the handler
+    /// reads the directory itself when its listing is not ready.
     pub(super) fn serve(
         &mut self,
         mem: &GuestRam,
@@ -2214,38 +2798,230 @@ impl Server {
         queue_size: u16,
         head: u16,
         request: Request,
-    ) -> Option<u32> {
-        let Request { input, output, .. } = request;
-        let max_out: usize = output.iter().map(|(_, len)| *len as usize).sum();
-        match self.handle_fuse_desc(mem, &input, &output, max_out) {
-            Reply::Direct(n) => Some(n as u32),
-            Reply::Buffered(response) => {
-                if let Some(pending) = self.lock_to_park.take() {
-                    let cap = LockWaiter::cap(queue_size);
-                    let held: usize = self
-                        .lock_waiters
-                        .iter()
-                        .filter(|w| w.queue_idx == queue_idx)
-                        .map(|w| w.descriptors)
-                        .sum();
-                    let descriptors = input.len() + output.len();
-                    if held + descriptors > cap {
-                        let response = error_response(pending.unique, ENOLCK);
-                        return Some(Self::write_reply(mem, &output, &response));
-                    }
-                    self.lock_waiters.push(LockWaiter {
-                        queue_idx,
-                        head,
-                        descriptors,
-                        output,
-                        unique: pending.unique,
-                        fh: pending.fh,
-                        call: pending.call,
-                    });
-                    return None;
-                }
-                Some(Self::write_reply(mem, &output, &response))
+        wait_for_listing: bool,
+    ) -> Outcome {
+        let wait = wait_for_listing
+            .then(|| self.listing_in_flight(request.nodeid, request.listing))
+            .flatten();
+        if let Some(wait) = wait {
+            return Outcome::Slow(SlowRequest {
+                unique: request.unique,
+                opcode: request.opcode,
+                started: std::time::Instant::now(),
+                output: Vec::new(),
+                work: SlowWork::Listing {
+                    wait,
+                    request,
+                    queue_idx,
+                    queue_size,
+                    head,
+                },
+            });
+        }
+        self.serve_ready(mem, queue_idx, queue_size, head, request)
+    }
+
+    /// Serves `request` with what the readahead has ready, without a wait for a
+    /// listing.
+    fn serve_ready(
+        &mut self,
+        mem: &GuestRam,
+        queue_idx: usize,
+        queue_size: u16,
+        head: u16,
+        request: Request,
+    ) -> Outcome {
+        let max_out: usize = request.output.iter().map(|(_, len)| *len as usize).sum();
+        let reply = self.handle_fuse_desc(
+            mem,
+            &request.input,
+            &request.output,
+            max_out,
+            request.opcode,
+            request.slow,
+        );
+        let response = match reply {
+            Reply::Deferred => return Outcome::Deferred(request),
+            Reply::Direct(n) => return Outcome::Reply(n as u32),
+            Reply::Slow {
+                unique,
+                started,
+                work,
+            } => {
+                return Outcome::Slow(SlowRequest {
+                    unique,
+                    opcode: request.opcode,
+                    started,
+                    output: request.output,
+                    work,
+                })
             }
+            Reply::Buffered(response) => response,
+        };
+        let Request { input, output, .. } = request;
+        if let Some(pending) = self.lock_to_park.take() {
+            let cap = LockWaiter::cap(queue_size);
+            let held: usize = self
+                .lock_waiters
+                .iter()
+                .filter(|w| w.queue_idx == queue_idx)
+                .map(|w| w.descriptors)
+                .sum();
+            let descriptors = input.len() + output.len();
+            if held + descriptors > cap {
+                let response = error_response(pending.unique, ENOLCK);
+                return Outcome::Reply(Self::write_reply(mem, &output, &response));
+            }
+            self.lock_waiters.push(LockWaiter {
+                queue_idx,
+                head,
+                descriptors,
+                output,
+                unique: pending.unique,
+                fh: pending.fh,
+                call: pending.call,
+            });
+            return Outcome::Parked;
+        }
+        Outcome::Reply(Self::write_reply(mem, &output, &response))
+    }
+
+    /// Continues a slow request after a step of its host work.
+    ///
+    /// Returns the request answered, or with its next step of work.
+    pub(super) fn resume(&mut self, mem: &GuestRam, slow: SlowOutput) -> Outcome {
+        let SlowOutput {
+            unique,
+            opcode,
+            started,
+            output,
+            step,
+        } = slow;
+        let next = match step {
+            WorkOutput::Listed {
+                request,
+                queue_idx,
+                queue_size,
+                head,
+            } => {
+                self.readahead.count_wait();
+                return self.serve_ready(mem, queue_idx, queue_size, head, request);
+            }
+            step => self.next_step(step),
+        };
+        let response = match next {
+            Ok(Ok(work)) => {
+                return Outcome::Slow(SlowRequest {
+                    unique,
+                    opcode,
+                    started,
+                    output,
+                    work,
+                })
+            }
+            Ok(Err(payload)) => success_response(unique, &payload),
+            Err(errno) => error_response(unique, errno),
+        };
+        self.finish_slow_work(opcode, started);
+        Outcome::Reply(Self::write_reply(mem, &output, &response))
+    }
+
+    /// Ends a slow request before a step of its host work, with no reply.
+    pub(super) fn abandon(&mut self, slow: SlowRequest) {
+        let unsynced = match &slow.work {
+            SlowWork::SyncHandle { syncfs, .. } => syncfs.volume,
+            SlowWork::SyncVolume { .. } => true,
+            _ => false,
+        };
+        let listing = matches!(slow.work, SlowWork::Listing { .. });
+        self.abandon_slow_work(slow.opcode, slow.started, unsynced, listing);
+    }
+
+    /// Ends a slow request after a step of its host work, with no reply.
+    pub(super) fn abandon_output(&mut self, slow: SlowOutput) {
+        let unsynced = match &slow.step {
+            WorkOutput::HandleSynced(syncfs) => syncfs.volume,
+            WorkOutput::VolumeSynced { synced, .. } => {
+                self.host_syncs.fetch_add(1, Ordering::Relaxed);
+                !synced
+            }
+            _ => false,
+        };
+        let listing = matches!(slow.step, WorkOutput::Listed { .. });
+        if listing {
+            self.readahead.count_wait();
+        }
+        self.abandon_slow_work(slow.opcode, slow.started, unsynced, listing);
+    }
+
+    /// Updates the server for a slow request that is abandoned.
+    ///
+    /// `unsynced` says that the request is a SYNCFS that did not sync the
+    /// volume, which leaves the export unsynced. With `listing`, the request
+    /// only waited for a listing, and nothing of the server changed for it.
+    fn abandon_slow_work(
+        &mut self,
+        opcode: u32,
+        started: std::time::Instant,
+        unsynced: bool,
+        listing: bool,
+    ) {
+        if unsynced {
+            self.dirty = true;
+        }
+        if !listing {
+            self.finish_slow_work(opcode, started);
+        }
+    }
+
+    /// Updates the server after the last step of a slow request with `opcode`.
+    fn finish_slow_work(&mut self, opcode: u32, started: std::time::Instant) {
+        // The readahead workers could stat the file while the work changed it.
+        if !request_is_read_only(opcode, &[]) {
+            self.drop_prepared();
+        }
+        self.slow_target = None;
+        self.note_op_time(opcode, started);
+    }
+
+    /// Returns the step of slow work after `step`, the request's reply payload
+    /// as the inner error when none is left, or the request's errno.
+    fn next_step(&mut self, step: WorkOutput) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+        match step {
+            // `resume` serves the request that waited for a listing.
+            WorkOutput::Listed { .. } => unreachable!("a listing wait has no next step"),
+            WorkOutput::Finished(result) => result.map(Err),
+            WorkOutput::HandleSynced(syncfs) => self.next_syncfs_step(syncfs),
+            WorkOutput::Zeroed { file, start, end } => Ok(Ok(SlowWork::Zero { file, start, end })),
+            WorkOutput::VolumeSynced { synced, syncfs } => {
+                self.host_syncs.fetch_add(1, Ordering::Relaxed);
+                // See `begin_syncfs`.
+                if !synced {
+                    self.dirty = true;
+                }
+                syncfs.failed.map_or(Ok(Err(Vec::new())), Err)
+            }
+        }
+    }
+
+    /// Returns the slow work of a request of `kind`, prepared.
+    ///
+    /// Preparing checks the request and clones the [`Arc`] of each file the
+    /// work uses. The work then needs nothing of the server, and a RELEASE that
+    /// the guest sends meanwhile does not close its files. The inner error is
+    /// the reply payload of a request that has no slow work.
+    fn prepare_slow_work(
+        &mut self,
+        kind: SlowKind,
+        node: u64,
+        input: &[u8],
+    ) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+        match kind {
+            SlowKind::Fsync => self.begin_fsync(input).map(Ok),
+            SlowKind::FsyncDir => self.begin_fsync_dir(node, input).map(Ok),
+            SlowKind::ZeroRange => self.begin_fallocate(input),
+            SlowKind::Copy => self.begin_copy_file_range(input).map(Ok),
+            SlowKind::Syncfs => self.begin_syncfs(),
         }
     }
 
@@ -2271,11 +3047,11 @@ impl Server {
         copied as u32
     }
 
-    /// Descriptor-aware dispatch, called from `serve`. Every opcode other than
-    /// READ/WRITE, and any READ/WRITE that does not fit the direct path, ends
-    /// up here gathered into one request buffer, which is handed to
-    /// `handle_fuse`. The tests of the handlers call `handle_fuse` directly
-    /// with no `GuestRam` at all.
+    /// Descriptor-aware dispatch, called from `serve_ready`. Every opcode other
+    /// than READ/WRITE, and any READ/WRITE that does not fit the direct path,
+    /// ends up here gathered into one request buffer, which is handed to
+    /// `handle`. `opcode` is the one [`Request::parse`] read. The header is
+    /// read from guest RAM again here, and the guest may have changed it since.
     ///
     /// Only READ and WRITE ever take the direct path below, and only when
     /// the shape is exactly what they need (a real file handle, descriptor
@@ -2287,13 +3063,14 @@ impl Server {
         input: &[(u64, u32)],
         output: &[(u64, u32)],
         max_out: usize,
+        opcode: u32,
+        slow: Option<SlowKind>,
     ) -> Reply {
         let mut header = [0u8; IN_HEADER_LEN];
         if gather(mem, input, 0, &mut header).is_err() {
             return Reply::Buffered(error_response(0, EIO));
         }
         let declared = get_u32(&header, 0).unwrap_or(0) as usize;
-        let opcode = get_u32(&header, 4).unwrap_or(0);
         let unique = get_u64(&header, 8).unwrap_or(0);
 
         let direct_start = std::time::Instant::now();
@@ -2307,8 +3084,8 @@ impl Server {
         };
         if let Some(reply) = direct {
             // READ and WRITE leave through the direct descriptor path, which
-            // returns before `handle_fuse`, so they are recorded here. They
-            // are the two opcodes a data workload is mostly made of.
+            // returns before `handle`, so they are recorded here. They are the
+            // two opcodes a data workload is mostly made of.
             self.count_op(opcode);
             self.note_op_time(opcode, direct_start);
             return reply;
@@ -2324,15 +3101,74 @@ impl Server {
             self.note_op_time(opcode, direct_start);
             return Reply::Buffered(error_response(unique, EIO));
         }
-        Reply::Buffered(self.handle_fuse(&request, max_out))
+        self.handle(&request, max_out, opcode, slow)
     }
 
+    /// Returns the reply to the request `raw`, served to its end.
+    ///
+    /// It waits for a listing that a readahead worker is preparing, and runs
+    /// slow work to its end with the server held.
+    #[cfg(test)]
     fn handle_fuse(&mut self, raw: &[u8], max_out: usize) -> Vec<u8> {
-        let declared = get_u32(raw, 0).unwrap_or(0) as usize;
         let opcode = get_u32(raw, 4).unwrap_or(0);
+        let node = get_u64(raw, 16).unwrap_or(0);
+        let listing = (opcode == READDIRPLUS)
+            .then(|| {
+                Some((
+                    get_u64(raw, IN_HEADER_LEN)?,
+                    get_u64(raw, IN_HEADER_LEN + 8)?,
+                ))
+            })
+            .flatten();
+        if let Some(wait) = self.listing_in_flight(node, listing) {
+            self.readahead.count_wait();
+            wait.wait();
+        }
+        let slow = SlowKind::of(opcode, get_u32(raw, IN_HEADER_LEN + 24));
+        match self.handle(raw, max_out, opcode, slow) {
+            Reply::Buffered(reply) => reply,
+            Reply::Direct(_) => unreachable!("a request in a buffer gets its reply in a buffer"),
+            Reply::Deferred => {
+                panic!("a request served to its end should not be deferred to the worker")
+            }
+            Reply::Slow {
+                unique,
+                started,
+                mut work,
+            } => {
+                let result = loop {
+                    let slow = SlowRequest {
+                        unique,
+                        opcode,
+                        started,
+                        output: Vec::new(),
+                        work,
+                    };
+                    match self.next_step(slow.run().step) {
+                        Ok(Ok(next)) => work = next,
+                        Ok(Err(payload)) => break Ok(payload),
+                        Err(errno) => break Err(errno),
+                    }
+                };
+                self.finish_slow_work(opcode, started);
+                match result {
+                    Ok(payload) => success_response(unique, &payload),
+                    Err(errno) => error_response(unique, errno),
+                }
+            }
+        }
+    }
+
+    /// Serves the request in `raw` and returns its reply.
+    ///
+    /// `opcode` is the one [`Request::parse`] read, and `kind` is the slow work
+    /// it has. A request with slow work is prepared and returns as
+    /// [`Reply::Slow`], and one that its handler deferred returns as
+    /// [`Reply::Deferred`]. `max_out` is the room the guest left for the reply.
+    fn handle(&mut self, raw: &[u8], max_out: usize, opcode: u32, kind: Option<SlowKind>) -> Reply {
+        let declared = get_u32(raw, 0).unwrap_or(0) as usize;
         let unique = get_u64(raw, 8).unwrap_or(0);
         let nodeid = get_u64(raw, 16).unwrap_or(0);
-        self.count_op(opcode);
         let op_start = std::time::Instant::now();
         if !request_is_read_only(opcode, raw.get(IN_HEADER_LEN..).unwrap_or_default()) {
             self.drop_prepared();
@@ -2342,8 +3178,9 @@ impl Server {
             gid: get_u32(raw, 28).unwrap_or(0),
         };
         if declared < IN_HEADER_LEN || declared > raw.len() {
+            self.count_op(opcode);
             self.note_op_time(opcode, op_start);
-            return error_response(unique, EINVAL);
+            return Reply::Buffered(error_response(unique, EINVAL));
         }
         let payload = &raw[IN_HEADER_LEN..declared];
         // FORGET, BATCH_FORGET and DESTROY are answered with nothing at all,
@@ -2363,13 +3200,68 @@ impl Server {
             _ => false,
         };
         if no_reply {
+            self.count_op(opcode);
             self.note_op_time(opcode, op_start);
-            return Vec::new();
+            return Reply::Buffered(Vec::new());
         }
         // The guest can rename a path between two requests, so a walk left in
         // `scratch` is not reused across them.
         self.dirs.clear_scratch();
-        let result = match opcode {
+        let mut slow = None;
+        let result = match kind.map(|kind| self.prepare_slow_work(kind, nodeid, payload)) {
+            // The slow work runs after this returns, with the server unlocked,
+            // so the state below is settled first.
+            Some(Ok(Ok(work))) => {
+                slow = Some(work);
+                Ok(Vec::new())
+            }
+            Some(Ok(Err(payload))) => Ok(payload),
+            Some(Err(errno)) => Err(errno),
+            None => self.handle_request(opcode, nodeid, payload, max_out, unique, request_context),
+        };
+        // The budget's own ENFILE comes from `try_reserve_descriptor`, which
+        // has already closed everything `shrink_caches` could, so the shrink
+        // below closes nothing.
+        if matches!(result, Err(EMFILE | ENFILE)) {
+            self.shrink_caches();
+        }
+        self.claimed = false;
+        self.publish_exclusive();
+        // A deferred request is counted when the worker serves it.
+        if std::mem::take(&mut self.deferring) {
+            return Reply::Deferred;
+        }
+        self.count_op(opcode);
+        if let Some(work) = slow {
+            return Reply::Slow {
+                unique,
+                started: op_start,
+                work,
+            };
+        }
+        self.note_op_time(opcode, op_start);
+        if self.lock_to_park.is_some() {
+            // A SETLKW on a held lock: answered from `retry_lock_waiters`
+            // once the lock is free, so there is no reply yet.
+            return Reply::Buffered(Vec::new());
+        }
+        Reply::Buffered(match result {
+            Ok(payload) => success_response(unique, &payload),
+            Err(errno) => error_response(unique, errno),
+        })
+    }
+
+    /// Returns the reply payload or errno of a request that has no slow work.
+    fn handle_request(
+        &mut self,
+        opcode: u32,
+        nodeid: u64,
+        payload: &[u8],
+        max_out: usize,
+        unique: u64,
+        request_context: RequestContext,
+    ) -> Result<Vec<u8>, i32> {
+        match opcode {
             INIT => self.init(payload),
             LOOKUP => self.lookup(nodeid, payload),
             GETATTR => self.getattr(nodeid, payload),
@@ -2414,45 +3306,23 @@ impl Server {
             RELEASE => self.release(payload),
             RELEASEDIR => self.release_dir(payload),
             FLUSH => self.flush(payload),
-            FSYNC => self.fsync(payload),
-            FSYNCDIR => self.fsync_dir(nodeid, payload),
             GETLK => self.lock(payload, GETLK, unique),
             SETLK => self.lock(payload, SETLK, unique),
             SETLKW => self.lock(payload, SETLKW, unique),
             POLL => self.poll(payload),
-            FALLOCATE => self.fallocate(payload),
             READDIRPLUS => self.readdir(
                 nodeid,
                 payload,
                 max_out.saturating_sub(OUT_HEADER_LEN),
                 true,
             ),
+            FALLOCATE => self.fallocate(payload),
             LSEEK => self.lseek(payload),
-            COPY_FILE_RANGE => self.copy_file_range(payload),
-            SYNCFS => self.syncfs(),
             TMPFILE => self.tmpfile(nodeid, payload, request_context),
             STATX => self.statx(nodeid, payload),
             IOCTL => Err(ENOTTY),
             SETUPMAPPING | REMOVEMAPPING => Err(EOPNOTSUPP),
             _ => Err(ENOSYS),
-        };
-        // The budget's own ENFILE comes from `try_reserve_descriptor`, which
-        // has already closed everything `shrink_caches` could, so the shrink
-        // below closes nothing.
-        if matches!(result, Err(EMFILE | ENFILE)) {
-            self.shrink_caches();
-        }
-        self.claimed = false;
-        self.publish_exclusive();
-        self.note_op_time(opcode, op_start);
-        if self.lock_to_park.is_some() {
-            // A SETLKW on a held lock: answered from `retry_lock_waiters`
-            // once the lock is free, so there is no reply yet.
-            return Vec::new();
-        }
-        match result {
-            Ok(payload) => success_response(unique, &payload),
-            Err(errno) => error_response(unique, errno),
         }
     }
 
@@ -2938,7 +3808,7 @@ impl Server {
     /// answering that here as well would be a second walk for the same
     /// question. A directory symlink inside the export is expanded by that
     /// walk, so a mutation below one still lands where the guest means.
-    fn child_path(&mut self, parent: u64, name: &[u8]) -> Result<PathBuf, i32> {
+    fn child_path(&self, parent: u64, name: &[u8]) -> Result<PathBuf, i32> {
         validate_mutation_name(name)?;
         let parent = self.node_path(parent)?;
         Ok(parent.join(OsStr::from_bytes(name)))
@@ -3243,6 +4113,12 @@ impl Server {
         }
     }
 
+    /// Serves CREATE, which opens a file in the directory `parent` after making
+    /// it when it does not exist.
+    ///
+    /// A request that would truncate the file a slow request writes is deferred
+    /// to the worker; see "Truncation during slow work" in the docs of
+    /// [`Server`].
     fn create(
         &mut self,
         parent: u64,
@@ -3253,16 +4129,24 @@ impl Server {
         let flags = get_u32(input, 0).ok_or(EINVAL)?;
         let mode = get_u32(input, 4).ok_or(EINVAL)?;
         let open_flags = get_u32(input, 12).ok_or(EINVAL)?;
-        let name = nul_name(input, 16)?;
+        let name = nul_name(input, CREATE_NAME_OFFSET)?;
         let path = self.child_path(parent, name)?;
+        let truncation = self.truncation(flags);
+        if truncation == Truncation::Deferred {
+            return Err(self.defer_current());
+        }
         // The handle holds a descriptor as an OPEN's does. Checked before the
         // file is made, so a refusal leaves nothing behind.
         self.try_reserve_descriptor()?;
         let host_mode = host_creation_mode(mode, false);
+        // A file this open makes is not the one a slow request writes.
         let file = {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
-            open_host_file_at(dirfd, &name, flags, true, host_mode)?
+            open_host_file_at(dirfd, &name, truncation.host_flags(flags), true, host_mode)?
         };
+        if truncation == Truncation::ByDescriptor && !self.try_truncate(&file)? {
+            return Err(self.defer_current());
+        }
         {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
             initialize_guest_metadata(dirfd, &name, mode, context)?;
@@ -3294,13 +4178,19 @@ impl Server {
     /// Serves OPEN of `node`, or OPENDIR when `directory`.
     ///
     /// Only a regular file or a directory is opened. A node whose name is gone
-    /// is opened through a handle the guest still holds.
+    /// is opened through a handle the guest still holds. A request that would
+    /// truncate the file a slow request writes is deferred to the worker; see
+    /// "Truncation during slow work" in the docs of [`Server`].
     fn open(&mut self, node: u64, input: &[u8], directory: bool) -> Result<Vec<u8>, i32> {
         let flags = get_u32(input, 0).ok_or(EINVAL)?;
         let open_flags = get_u32(input, 4).ok_or(EINVAL)?;
         let wants_write = open_wants_write(flags, open_flags);
         if wants_write && !self.writable {
             return Err(EROFS);
+        }
+        let truncation = self.truncation(flags);
+        if !directory && truncation == Truncation::Deferred {
+            return Err(self.defer_current());
         }
         // A node the guest unlinked while holding it open has no name left to
         // open through, but `/proc/self/fd/N` in the guest is a path the
@@ -3373,9 +4263,10 @@ impl Server {
                     self.dirs.touch(parent);
                     self.try_reserve_descriptor()?;
                     self.parked_misses += 1;
+                    let host_flags = truncation.host_flags(flags);
                     let file = {
                         let dirfd = self.dir_fd(parent)?;
-                        match open_host_file_at(dirfd, &name, flags, false, 0) {
+                        match open_host_file_at(dirfd, &name, host_flags, false, 0) {
                             Ok(file) => file,
                             // O_NOFOLLOW turns a symlink into ELOOP, and a
                             // special file fails its own way, so the errno the
@@ -3385,6 +4276,11 @@ impl Server {
                             Err(err) => return Err(open_failure_errno_at(dirfd, &name, err)),
                         }
                     };
+                    if truncation == Truncation::ByDescriptor && !self.try_truncate(&file)? {
+                        // The open is counted when the worker serves it.
+                        self.parked_misses -= 1;
+                        return Err(self.defer_current());
+                    }
                     let meta = Stat::of_file(&file)?;
                     meta.check_regular_file()?;
                     (file, HandleAttrs::of(&meta))
@@ -3454,7 +4350,11 @@ impl Server {
         let path = handle.path.clone();
         // SAFETY: a descriptor this call owns and hands over.
         let file = File::from(dup_cloexec(handle.file.as_fd())?);
-        if flags & LINUX_O_TRUNC != 0 {
+        if self.truncation(flags) == Truncation::ByDescriptor {
+            if !self.try_truncate(&file)? {
+                return Err(self.defer_current());
+            }
+        } else if flags & LINUX_O_TRUNC != 0 {
             file.set_len(0).map_err(io_errno)?;
         }
         if open_flags & FUSE_OPEN_KILL_SUIDGID != 0 {
@@ -3470,7 +4370,15 @@ impl Server {
         // requested, so the handle's own flag is the only thing standing
         // between an O_RDONLY open and a later FUSE_WRITE. O_TRUNC and
         // KILL_SUIDGID need write access to proceed without granting it.
-        let fh = self.insert_handle(FileHandle::new(file, writable, flags, attrs, path, node));
+        let mut duplicate = FileHandle::new(file, writable, flags, attrs, path, node);
+        if let Some(original) = self.handles.get_mut(&fh) {
+            let locked = original.locked;
+            let shared = original
+                .shared_description
+                .get_or_insert_with(|| Arc::new(SharedDescription::new(locked)));
+            duplicate.shared_description = Some(Arc::clone(shared));
+        }
+        let fh = self.insert_handle(duplicate);
         let mut out = Vec::with_capacity(16);
         put_open_out(&mut out, fh, self.cache_policy != CachePolicy::None);
         Ok(out)
@@ -3558,10 +4466,10 @@ impl Server {
         max_out: usize,
     ) -> Option<Reply> {
         // fuse_read_in: fh(8) offset(8) size(4), the fields `read` uses.
-        // `declared > total_in` mirrors `handle_fuse`'s own top-level check
-        // (a guest cannot declare more than it physically supplied); without
-        // it this shortcut would accept a malformed request the buffered
-        // path has always rejected with EINVAL.
+        // `declared > total_in` mirrors `handle`'s own top-level check (a guest
+        // cannot declare more than it physically supplied); without it this
+        // shortcut would accept a malformed request the buffered path has
+        // always rejected with EINVAL.
         let total_in: usize = input.iter().map(|(_, len)| *len as usize).sum();
         if declared < IN_HEADER_LEN + 20 || declared > total_in {
             return None;
@@ -3612,8 +4520,8 @@ impl Server {
             return None;
         }
         // The buffered path reaches this through `require_writable` and the
-        // non-read-only check in `handle_fuse`. This one reaches neither, so
-        // it marks the export dirty and drops what was prepared itself.
+        // non-read-only check in `handle`. This one reaches neither, so it
+        // marks the export dirty and drops what was prepared itself.
         self.dirty = true;
         self.drop_prepared();
         let total_in: usize = input.iter().map(|(_, len)| *len as usize).sum();
@@ -3980,11 +4888,7 @@ impl Server {
         // A directory this device holds a socket under is listed the plain
         // way: the prepared entries are host entries in name order, and
         // the socket would have to be merged in.
-        let has_socket = self
-            .sockets
-            .keys()
-            .any(|socket_path| socket_path.parent() == Some(dir));
-        if plus && self.readahead_enabled() && !has_socket {
+        if plus && self.readahead_enabled() && !self.has_socket(dir) {
             if let Some(prepared) = self.readahead.take(dir) {
                 // `readdir` left the directory's descriptor cached, so this is
                 // an fstat and no walk from the root.
@@ -4027,6 +4931,7 @@ impl Server {
         })
     }
 
+    /// Opens the directory at `path` and returns its handle.
     fn insert_dir_handle(&mut self, path: &Path) -> Result<u64, i32> {
         let relative = self.relative_of_path(path)?;
         // A second descriptor, because `fdopendir` takes the one it lists
@@ -4034,16 +4939,38 @@ impl Server {
         let file = File::from(self.dir_fd_owned(&relative)?);
         let entries = self.dir_entries(path)?;
         let fh = self.next_handle();
-        self.dir_handles.insert(fh, DirHandle { file, entries });
+        self.dir_handles.insert(
+            fh,
+            DirHandle {
+                file: Arc::new(file),
+                entries,
+            },
+        );
         self.note_handle_peak();
         Ok(fh)
     }
 
+    /// Serves RELEASE, which closes a handle.
+    ///
+    /// The handle's locks are given up. A temporary file is removed, and the
+    /// descriptor of any other file is parked for the next open of it when it
+    /// can be used again.
     fn release(&mut self, input: &[u8]) -> Result<Vec<u8>, i32> {
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let flags = get_u32(input, 12).unwrap_or(0);
         let handle = self.handles.remove(&fh).ok_or(EBADF)?;
         self.release_node(handle.node);
+        // A POSIX lock is unlocked here, because a slow request in progress can
+        // keep the file open past this release, and the lock with it. The POSIX
+        // locks of handles that share a description are unlocked when the last
+        // of those handles is released.
+        let (locked, last) = match &handle.shared_description {
+            Some(shared) => (shared.is_locked(), SharedDescription::is_last(shared)),
+            None => (handle.locked, true),
+        };
+        if locked && last {
+            unlock_posix(&handle.file);
+        }
         if flags & FUSE_RELEASE_FLOCK_UNLOCK != 0 {
             let result = unsafe { libc::flock(handle.file.as_raw_fd(), libc::LOCK_UN) };
             if result != 0 {
@@ -4055,13 +4982,10 @@ impl Server {
             return Ok(Vec::new());
         }
         // The descriptor is kept for the guest's next open of the same file
-        // rather than closed here. One that carried a lock is not: the flock
-        // unlock above is this device's word that the lock is gone, and a POSIX
-        // lock has had no unlock at all, so closing the descriptor is what
-        // releases it.
+        // rather than closed here. One that carried a lock is closed.
         if self.cache_policy != CachePolicy::None
             && flags & FUSE_RELEASE_FLOCK_UNLOCK == 0
-            && !handle.locked
+            && !locked
         {
             // A writable handle's attributes are read afresh rather than
             // reused from what the open decided on. The guest's own writes
@@ -4081,7 +5005,11 @@ impl Server {
             } else {
                 handle.attrs
             };
-            self.park_descriptor(handle.node, handle.open_flags, attrs, handle.file);
+            // A slow request that still uses the file keeps it, and the
+            // descriptor closes with that request.
+            if let Ok(file) = Arc::try_unwrap(handle.file) {
+                self.park_descriptor(handle.node, handle.open_flags, attrs, file);
+            }
         }
         Ok(Vec::new())
     }
@@ -4130,29 +5058,37 @@ impl Server {
         Ok(Vec::new())
     }
 
-    fn fsync(&self, input: &[u8]) -> Result<Vec<u8>, i32> {
+    /// Returns the sync of the file an FSYNC names.
+    fn begin_fsync(&self, input: &[u8]) -> Result<SlowWork, i32> {
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let flags = get_u32(input, 8).ok_or(EINVAL)?;
         let handle = self.handles.get(&fh).ok_or(EBADF)?;
-        sync_file(&handle.file, flags)?;
-        Ok(Vec::new())
+        Ok(SlowWork::Sync {
+            file: Arc::clone(&handle.file),
+            flags,
+        })
     }
 
-    fn fsync_dir(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
+    /// Returns the sync of the directory `node` that an FSYNCDIR asks for.
+    ///
+    /// The directory is synced through its handle, or through a descriptor of
+    /// its own when the request has none.
+    fn begin_fsync_dir(&mut self, node: u64, input: &[u8]) -> Result<SlowWork, i32> {
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let flags = get_u32(input, 8).ok_or(EINVAL)?;
         if fh != 0 {
             let handle = self.dir_handles.get(&fh).ok_or(EBADF)?;
-            sync_file(&handle.file, flags)?;
-            return Ok(Vec::new());
+            return Ok(SlowWork::Sync {
+                file: Arc::clone(&handle.file),
+                flags,
+            });
         }
-        // A guest that stopped sending OPENDIR holds no handle, so the
-        // directory's cached descriptor is what gets synced.
+        // A guest that stopped sending OPENDIR holds no handle, so a duplicate
+        // of the directory's cached descriptor is what gets synced.
         let dir = self.node_path(node)?.to_owned();
         let relative = self.relative_of_path(&dir)?;
-        let file = File::from(self.dir_fd_owned(&relative)?);
-        sync_file(&file, flags)?;
-        Ok(Vec::new())
+        let file = Arc::new(File::from(self.dir_fd_owned(&relative)?));
+        Ok(SlowWork::Sync { file, flags })
     }
 
     /// Serves GETLK, SETLK and SETLKW, for POSIX locks and for flock.
@@ -4277,13 +5213,16 @@ impl Server {
 
     /// Records that a POSIX lock request went through `fh`.
     ///
-    /// The lock lives on the host descriptor, so that descriptor is closed at
-    /// RELEASE rather than parked for the next open. A flock is given up by
-    /// an explicit unlock at RELEASE, so it leaves no mark.
+    /// The lock lives on the host descriptor, so RELEASE gives the lock up and
+    /// closes that descriptor rather than parking it for the next open. A flock
+    /// is given up by an unlock of its own at RELEASE, so it leaves no mark.
     fn note_posix_lock(&mut self, fh: u64, call: LockCall) {
         if let LockCall::Posix(_) = call {
             if let Some(handle) = self.handles.get_mut(&fh) {
                 handle.locked = true;
+                if let Some(shared) = &handle.shared_description {
+                    shared.record_lock();
+                }
             }
         }
     }
@@ -4300,7 +5239,9 @@ impl Server {
         Ok(out)
     }
 
-    fn fallocate(&mut self, input: &[u8]) -> Result<Vec<u8>, i32> {
+    /// Returns the FALLOCATE in `input`, checked against the export and the
+    /// handle.
+    fn parse_fallocate(&mut self, input: &[u8]) -> Result<Fallocate, i32> {
         self.require_writable()?;
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let offset = get_u64(input, 8).ok_or(EINVAL)?;
@@ -4310,8 +5251,57 @@ impl Server {
         if !handle.writable {
             return Err(EBADF);
         }
-        host_fallocate(&handle.file, offset, length, mode)?;
+        Ok(Fallocate {
+            file: Arc::clone(&handle.file),
+            offset,
+            length,
+            mode,
+        })
+    }
+
+    /// Serves a FALLOCATE that zeroes no range.
+    ///
+    /// The request is read from guest RAM again here. A mode that zeroes a
+    /// range means the guest rewrote the request after [`Request::parse`] read
+    /// it, and such a request is refused, since only slow work zeroes a range.
+    fn fallocate(&mut self, input: &[u8]) -> Result<Vec<u8>, i32> {
+        let request = self.parse_fallocate(input)?;
+        if request.mode & FALLOC_FL_ZERO_RANGE != 0 {
+            return Err(EINVAL);
+        }
+        host_fallocate(&request.file, request.offset, request.length, request.mode)?;
         Ok(Vec::new())
+    }
+
+    /// Returns the zeroing that a FALLOCATE asks for, with the file grown for
+    /// it.
+    ///
+    /// The inner error is the reply of a request that zeroes no range at this
+    /// read.
+    fn begin_fallocate(&mut self, input: &[u8]) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+        let Fallocate {
+            file,
+            offset,
+            length,
+            mode,
+        } = self.parse_fallocate(input)?;
+        // The request was read from guest RAM again. A mode that zeroes no
+        // range at this read has no slow work, and is served here like any
+        // other.
+        if mode & FALLOC_FL_ZERO_RANGE == 0 {
+            return host_fallocate(&file, offset, length, mode).map(|()| Err(Vec::new()));
+        }
+        // The file is grown here, with the server locked, so no write that a
+        // vCPU serves comes between the read of its size and its growth. Only
+        // the zeroing runs unlocked.
+        let (_, _, end) = fallocate_range(offset, length, mode)?;
+        let (end, key) = prepare_zero_range(&file, end, mode)?;
+        self.slow_target = Some(key);
+        Ok(Ok(SlowWork::Zero {
+            file,
+            start: offset,
+            end,
+        }))
     }
 
     fn lseek(&self, input: &[u8]) -> Result<Vec<u8>, i32> {
@@ -4337,13 +5327,15 @@ impl Server {
         Ok(out)
     }
 
-    fn copy_file_range(&mut self, input: &[u8]) -> Result<Vec<u8>, i32> {
+    /// Returns the copy that a COPY_FILE_RANGE asks for, of at most
+    /// [`MAX_COPY_LEN`] bytes.
+    fn begin_copy_file_range(&mut self, input: &[u8]) -> Result<SlowWork, i32> {
         self.require_writable()?;
         let source_fh = get_u64(input, 0).ok_or(EINVAL)?;
         let source_offset = get_u64(input, 8).ok_or(EINVAL)?;
         let target_fh = get_u64(input, 24).ok_or(EINVAL)?;
         let target_offset = get_u64(input, 32).ok_or(EINVAL)?;
-        let requested = get_u64(input, 40).ok_or(EINVAL)?.min(u32::MAX as u64);
+        let requested = get_u64(input, 40).ok_or(EINVAL)?.min(MAX_COPY_LEN);
         let flags = get_u64(input, 48).ok_or(EINVAL)?;
         if flags != 0 {
             return Err(EINVAL);
@@ -4361,64 +5353,34 @@ impl Server {
         {
             return Err(EINVAL);
         }
-        let mut copied = 0u64;
-        let mut buffer = vec![0u8; MAX_WRITE as usize];
-        while copied < requested {
-            let want = (requested - copied).min(buffer.len() as u64) as usize;
-            let read = source
-                .file
-                .read_at(&mut buffer[..want], source_offset.saturating_add(copied))
-                .map_err(io_errno)?;
-            if read == 0 {
-                break;
-            }
-            let mut written = 0usize;
-            while written < read {
-                let n = target
-                    .file
-                    .write_at(
-                        &buffer[written..read],
-                        target_offset
-                            .saturating_add(copied)
-                            .saturating_add(written as u64),
-                    )
-                    .map_err(io_errno)?;
-                if n == 0 {
-                    return Err(EIO);
-                }
-                written += n;
-            }
-            copied += read as u64;
-            if read < want {
-                break;
-            }
-        }
-        let mut out = Vec::with_capacity(8);
-        put_u32(&mut out, copied as u32);
-        put_u32(&mut out, 0);
-        Ok(out)
+        let work = SlowWork::Copy {
+            source: Arc::clone(&source.file),
+            target: Arc::clone(&target.file),
+            source_offset,
+            target_offset,
+            len: requested,
+        };
+        self.slow_target = Some((target_meta.dev(), target_meta.ino()));
+        Ok(work)
     }
 
-    fn syncfs(&mut self) -> Result<Vec<u8>, i32> {
-        // The first failure is reported, and every handle is still flushed.
-        // Returning early would skip the host sync below in exactly the case
-        // where something already failed to reach the disk.
-        let mut failed = None;
-        for handle in self.handles.values() {
-            if let Err(err) = handle.file.sync_all() {
-                failed.get_or_insert(io_errno(err));
-            }
-        }
-        for handle in self.dir_handles.values() {
-            if let Err(err) = handle.file.sync_all() {
-                failed.get_or_insert(io_errno(err));
-            }
-        }
-        // The loops above reach only the files the guest still holds open,
-        // and they flush the drive cache: `File::sync_all` is
-        // `fcntl(F_FULLFSYNC)` on macOS. A guest that writes a file, closes
-        // it and then calls `sync` expects those bytes on the host too, and
-        // this server has closed the descriptor they would have gone through.
+    /// Returns the first step of a SYNCFS, or its reply when there is nothing
+    /// to sync.
+    ///
+    /// The steps sync the guest's open files one at a time, and then the volume
+    /// when the export was written since the last sync.
+    fn begin_syncfs(&mut self) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+        let rest = self
+            .handles
+            .keys()
+            .map(|&fh| (false, fh))
+            .chain(self.dir_handles.keys().map(|&fh| (true, fh)))
+            .collect();
+        // The handles reach only the files the guest still holds open, and they
+        // flush the drive cache: `File::sync_all` is `fcntl(F_FULLFSYNC)` on
+        // macOS. A guest that writes a file, closes it and then calls `sync`
+        // expects those bytes on the host too, and this server has closed the
+        // descriptor they would have gone through.
         //
         // A sync of the export's volume is what reaches them; see
         // `sync_volume`. A second volume mounted inside the export is not
@@ -4439,19 +5401,51 @@ impl Server {
         // nothing new: a guest that writes one byte between syncs already
         // gets a volume sync per SYNCFS, which is all the dirty bit is there
         // to stop a guest that has written nothing from getting.
-        if self.writable && self.dirty {
-            self.host_syncs.fetch_add(1, Ordering::Relaxed);
-            match sync_volume(self.dirs.root_fd()) {
-                Ok(()) => self.dirty = false,
-                Err(err) => {
-                    failed.get_or_insert(io_errno(err));
+        let volume = self.writable && self.dirty;
+        if volume {
+            // Cleared before the sync and not after it, so a write that the
+            // guest makes while the sync runs leaves the next batch pending.
+            self.dirty = false;
+        }
+        self.next_syncfs_step(Syncfs {
+            rest,
+            failed: None,
+            volume,
+        })
+    }
+
+    /// Returns the next step of a SYNCFS: the next handle the guest still holds
+    /// open, then the volume, then the reply.
+    fn next_syncfs_step(&mut self, mut syncfs: Syncfs) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+        while let Some((is_dir, fh)) = syncfs.rest.pop() {
+            let file = if is_dir {
+                self.dir_handles.get(&fh).map(|handle| &handle.file)
+            } else {
+                self.handles.get(&fh).map(|handle| &handle.file)
+            };
+            // A handle the guest released meanwhile has nothing left to sync
+            // through it.
+            if let Some(file) = file {
+                let file = Arc::clone(file);
+                return Ok(Ok(SlowWork::SyncHandle { file, syncfs }));
+            }
+        }
+        if syncfs.volume {
+            syncfs.volume = false;
+            match self.dirs.root_fd().try_clone_to_owned() {
+                Ok(root) => return Ok(Ok(SlowWork::SyncVolume { root, syncfs })),
+                // With no descriptor left for the duplicate, the volume is
+                // synced here, with the server locked.
+                Err(_) => {
+                    self.host_syncs.fetch_add(1, Ordering::Relaxed);
+                    if let Err(err) = sync_volume(self.dirs.root_fd()) {
+                        self.dirty = true;
+                        syncfs.failed.get_or_insert(io_errno(err));
+                    }
                 }
             }
         }
-        match failed {
-            Some(errno) => Err(errno),
-            None => Ok(Vec::new()),
-        }
+        syncfs.failed.map_or(Ok(Err(Vec::new())), Err)
     }
 
     fn tmpfile(
@@ -7300,8 +8294,9 @@ fn host_rename(old: &Path, new: &Path, flags: u32) -> Result<(), i32> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn host_fallocate(file: &File, offset: u64, length: u64, mode: u32) -> Result<(), i32> {
+/// Returns the offset, the length and the end of the range of a FALLOCATE with
+/// `mode`, or the errno of a request the host cannot serve.
+fn fallocate_range(offset: u64, length: u64, mode: u32) -> Result<(i64, i64, u64), i32> {
     let unsupported = FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE | FALLOC_FL_UNSHARE_RANGE;
     if mode & unsupported != 0
         || mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE) != 0
@@ -7314,6 +8309,55 @@ fn host_fallocate(file: &File, offset: u64, length: u64, mode: u32) -> Result<()
     let end = offset.checked_add(length).ok_or(EFBIG)?;
     let offset = i64::try_from(offset).map_err(|_| EFBIG)?;
     let length = i64::try_from(length).map_err(|_| EFBIG)?;
+    Ok((offset, length, end))
+}
+
+/// Returns where the zeroing of a range that ends at `end` stops, and the
+/// `(dev, ino)` of `file`, after growing `file` to `end` when `mode` does not
+/// keep its size.
+fn prepare_zero_range(file: &File, end: u64, mode: u32) -> Result<(u64, (u64, u64)), i32> {
+    if mode & !(FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE) != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let meta = Stat::of_file(file)?;
+    let key = (meta.dev(), meta.ino());
+    if mode & FALLOC_FL_KEEP_SIZE != 0 {
+        return Ok((end.min(meta.size()), key));
+    }
+    if end > meta.size() {
+        file.set_len(end).map_err(io_errno)?;
+    }
+    Ok((end, key))
+}
+
+/// Writes zeros to `file` from `start` to `end`.
+fn zero_range(file: &File, start: u64, end: u64) -> Result<(), i32> {
+    let zeros = vec![0u8; MAX_WRITE as usize];
+    let mut cursor = start;
+    while cursor < end {
+        let count = (end - cursor).min(zeros.len() as u64) as usize;
+        let mut written = 0;
+        while written < count {
+            let n = file
+                .write_at(&zeros[written..count], cursor + written as u64)
+                .map_err(io_errno)?;
+            if n == 0 {
+                return Err(EIO);
+            }
+            written += n;
+        }
+        cursor += count as u64;
+    }
+    Ok(())
+}
+
+/// Serves a FALLOCATE that zeroes no range on `file`.
+///
+/// A hole is punched only with the size kept. Any other mode allocates the
+/// range, and grows the file to its end unless the mode keeps the size.
+#[cfg(target_os = "macos")]
+fn host_fallocate(file: &File, offset: u64, length: u64, mode: u32) -> Result<(), i32> {
+    let (offset, length, end) = fallocate_range(offset, length, mode)?;
 
     if mode & FALLOC_FL_PUNCH_HOLE != 0 {
         if mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
@@ -7333,36 +8377,10 @@ fn host_fallocate(file: &File, offset: u64, length: u64, mode: u32) -> Result<()
         };
     }
 
+    // `Server::begin_fallocate` and `zero_range` serve a range to zero, so no
+    // caller passes this mode here.
     if mode & FALLOC_FL_ZERO_RANGE != 0 {
-        if mode & !(FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE) != 0 {
-            return Err(EOPNOTSUPP);
-        }
-        let old_size = Stat::of_file(file)?.size();
-        let zero_end = if mode & FALLOC_FL_KEEP_SIZE != 0 {
-            end.min(old_size)
-        } else {
-            if end > old_size {
-                file.set_len(end).map_err(io_errno)?;
-            }
-            end
-        };
-        let zeros = vec![0u8; MAX_WRITE as usize];
-        let mut cursor = offset as u64;
-        while cursor < zero_end {
-            let count = (zero_end - cursor).min(zeros.len() as u64) as usize;
-            let mut written = 0;
-            while written < count {
-                let n = file
-                    .write_at(&zeros[written..count], cursor + written as u64)
-                    .map_err(io_errno)?;
-                if n == 0 {
-                    return Err(EIO);
-                }
-                written += n;
-            }
-            cursor += count as u64;
-        }
-        return Ok(());
+        return Err(EOPNOTSUPP);
     }
 
     let mut store = libc::fstore_t {
@@ -7696,6 +8714,15 @@ fn write_direct_out_header(
     Ok(())
 }
 
+/// Gives up every POSIX lock made through `file`.
+fn unlock_posix(file: &File) {
+    // SAFETY: all zeros is a valid `flock`, and names the whole file.
+    let mut whole: libc::flock = unsafe { std::mem::zeroed() };
+    whole.l_type = libc::F_UNLCK as libc::c_short;
+    // A failure leaves the lock to the close of the descriptor.
+    let _ = try_lock(file, LockCall::Posix(whole));
+}
+
 /// Makes one non-blocking lock call. `Err(None)` means another holder has
 /// the lock; `Err(Some(errno))` is any other failure, as the guest sees it.
 ///
@@ -7872,7 +8899,9 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    use crate::devices::virtio::fs::device::{VirtioFs, INLINE_BUDGET};
+    use crate::devices::virtio::fs::device::{
+        run_slow_request, serve_next, wait_for_last_pass, Step, VirtioFs, INLINE_BUDGET,
+    };
     use crate::devices::virtio::fs::worker::ServeContext;
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
@@ -8443,9 +9472,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // A WRITE on the direct path never reaches `handle_fuse`, so it has to
-    // drop what was prepared itself, or the next listing reports the size
-    // the file had before the write.
+    // A WRITE on the direct path never reaches `handle`, so it has to drop what
+    // was prepared itself, or the next listing reports the size the file had
+    // before the write.
     #[test]
     fn direct_write_drops_the_prepared_listing() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -8468,7 +9497,14 @@ mod tests {
         req.extend_from_slice(&write);
         req.extend_from_slice(&data);
         mem.write(in_buf, &req).unwrap();
-        let reply = dev.handle_fuse_desc(&mem, &[(in_buf, req.len() as u32)], &[(out_buf, 24)], 24);
+        let reply = dev.handle_fuse_desc(
+            &mem,
+            &[(in_buf, req.len() as u32)],
+            &[(out_buf, 24)],
+            24,
+            WRITE,
+            None,
+        );
         assert!(matches!(reply, Reply::Buffered(_)));
         assert_eq!(
             dev.zero_copy_writes.load(Ordering::Relaxed),
@@ -8676,8 +9712,11 @@ mod tests {
             .unwrap()
             .in_flight
             .insert(sub.clone());
+        dev.readahead
+            .listing_wait(&sub)
+            .expect("the listing should be in flight")
+            .wait();
         assert!(dev.readahead.take(&sub).is_none());
-        assert_eq!(dev.readahead.stats(), (0, 1, 0));
         assert!(dev.readahead.state.lock.lock().unwrap().skip.contains(&sub));
         let _ = fs::remove_dir_all(dir);
     }
@@ -15723,6 +16762,1787 @@ mod tests {
 
         let _ = fs::remove_file(dir.join("d"));
         let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Returns `req` as a request laid out in `mem` at `at`, with its reply at
+    /// `at + 0x1000`.
+    fn request_at(mem: &GuestRam, at: u64, req: &[u8]) -> Request {
+        mem.write(at, req).unwrap();
+        Request {
+            input: vec![(at, req.len() as u32)],
+            output: vec![(at + 0x1000, 0x1000)],
+            opcode: get_u32(req, 4).unwrap(),
+            unique: get_u64(req, 8).unwrap(),
+            nodeid: get_u64(req, 16).unwrap(),
+            listing: (get_u32(req, 4) == Some(READDIRPLUS)).then(|| {
+                (
+                    get_u64(req, IN_HEADER_LEN).unwrap(),
+                    get_u64(req, IN_HEADER_LEN + 8).unwrap(),
+                )
+            }),
+            slow: SlowKind::of(get_u32(req, 4).unwrap(), get_u32(req, IN_HEADER_LEN + 24)),
+        }
+    }
+
+    /// Returns the errno of the reply at `at + 0x1000`, 0 for none.
+    fn reply_errno(mem: &GuestRam, at: u64) -> i32 {
+        let mut header = [0u8; OUT_HEADER_LEN];
+        mem.read(at + 0x1000, &mut header).unwrap();
+        -(get_u32(&header, 4).unwrap() as i32)
+    }
+
+    /// Runs the host work of `slow` to its reply, as the worker does.
+    ///
+    /// Returns the number of steps the work took.
+    fn finish(dev: &mut Server, mem: &GuestRam, mut slow: SlowRequest) -> usize {
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            match dev.resume(mem, slow.run()) {
+                Outcome::Slow(next) => slow = next,
+                Outcome::Reply(_) => return steps,
+                Outcome::Parked => panic!("slow work should not park its request"),
+                Outcome::Deferred(_) => panic!("slow work should not leave its request"),
+            }
+        }
+    }
+
+    // The sync keeps the handle's file open itself, so the guest can release
+    // the handle before the sync runs.
+    #[test]
+    fn fsync_outlives_a_release_of_its_handle() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+        let mut payload = vec![0u8; 16];
+        payload[0..8].copy_from_slice(&fh.to_le_bytes());
+
+        let request = request_at(&mem, base, &request(FSYNC, node, &payload));
+        let Outcome::Slow(slow) = dev.serve(&mem, 0, 16, 0, request, true) else {
+            panic!("an FSYNC should leave its sync to the caller");
+        };
+        release_handle(&mut dev, node, fh);
+        assert_eq!(dev.open_handle_count(), 0);
+        assert_eq!(finish(&mut dev, &mem, slow), 1);
+        assert_eq!(reply_errno(&mem, base), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A SYNCFS syncs one handle at a time between two locks of the server. A
+    // handle the guest releases in between is skipped, and a write made while
+    // the volume syncs leaves the next SYNCFS a sync to make.
+    #[test]
+    fn syncfs_in_steps_skips_a_released_handle_and_keeps_a_later_write() {
+        let (dir, mut dev) = fixture_with_access(true);
+        for name in ["a", "b"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        write_and_close(&mut dev, "c", b"hello");
+        let a = lookup_node(&mut dev, FUSE_ROOT_ID, b"a");
+        let b = lookup_node(&mut dev, FUSE_ROOT_ID, b"b");
+        let (fh_a, fh_b) = (open_rw(&mut dev, a), open_rw(&mut dev, b));
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let request_bytes = request(SYNCFS, FUSE_ROOT_ID, &[0u8; 8]);
+        let Outcome::Slow(slow) =
+            dev.serve(&mem, 0, 16, 0, request_at(&mem, base, &request_bytes), true)
+        else {
+            panic!("a SYNCFS with open handles should leave its syncs to the caller");
+        };
+        // The first handle's file is in the slow work already, and the guest
+        // releases the other before its turn.
+        let done = slow.run();
+        release_handle(&mut dev, a, fh_a);
+        release_handle(&mut dev, b, fh_b);
+        let Outcome::Slow(volume) = dev.resume(&mem, done) else {
+            panic!("the volume's sync should follow the handles");
+        };
+        write_and_close(&mut dev, "d", b"later");
+        assert_eq!(finish(&mut dev, &mem, volume), 1);
+        assert_eq!(reply_errno(&mem, base), 0);
+        assert_eq!(dev.host_sync_count(), 1);
+
+        let out = dev.handle_fuse(&request_bytes, 4096);
+        assert_eq!(get_u32(&out, 4), Some(0));
+        assert_eq!(dev.host_sync_count(), 2, "the later write was not synced");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A SYNCFS keeps a file open while it syncs it. A lock that the guest made
+    // through a handle it releases meanwhile must not last as long as that
+    // sync.
+    #[test]
+    fn release_during_a_syncfs_gives_up_the_handles_lock() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let holder = open_rw(&mut dev, node);
+        let out = dev.handle_fuse(
+            &request(SETLK, node, &whole_file_write_lock(holder, false)),
+            4096,
+        );
+        assert_eq!(get_u32(&out, 4), Some(0));
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let sync = request(SYNCFS, FUSE_ROOT_ID, &[0u8; 8]);
+        let Outcome::Slow(slow) = dev.serve(&mem, 0, 16, 0, request_at(&mem, base, &sync), true)
+        else {
+            panic!("a SYNCFS with an open handle should leave its sync to the caller");
+        };
+        release_handle(&mut dev, node, holder);
+        let other = open_rw(&mut dev, node);
+        let out = dev.handle_fuse(
+            &request(SETLK, node, &whole_file_write_lock(other, false)),
+            4096,
+        );
+        assert_eq!(
+            get_u32(&out, 4),
+            Some(0),
+            "the released handle's lock outlived the release"
+        );
+        finish(&mut dev, &mem, slow);
+        assert_eq!(reply_errno(&mem, base), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The readahead workers can stat a file while a copy grows it, with the
+    // server unlocked. What they prepared meanwhile carries a size from the
+    // middle of the copy.
+    #[test]
+    fn listing_prepared_during_a_copy_is_dropped_when_the_copy_ends() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let sub = fs::canonicalize(&dir).unwrap().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("source"), vec![7u8; 4096]).unwrap();
+        fs::write(sub.join("target"), b"").unwrap();
+        let sub_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
+        let source_node = lookup_node(&mut dev, sub_node, b"source");
+        let target_node = lookup_node(&mut dev, sub_node, b"target");
+        let source_fh = open_rw(&mut dev, source_node);
+        let target_fh = open_rw(&mut dev, target_node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let mut payload = vec![0u8; 56];
+        payload[0..8].copy_from_slice(&source_fh.to_le_bytes());
+        payload[16..24].copy_from_slice(&target_node.to_le_bytes());
+        payload[24..32].copy_from_slice(&target_fh.to_le_bytes());
+        payload[40..48].copy_from_slice(&4096u64.to_le_bytes());
+        let copy = request(COPY_FILE_RANGE, source_node, &payload);
+        let Outcome::Slow(slow) = dev.serve(&mem, 0, 16, 0, request_at(&mem, base, &copy), true)
+        else {
+            panic!("a COPY_FILE_RANGE should leave its copy to the caller");
+        };
+        dev.readahead.prepare_now(&sub);
+        finish(&mut dev, &mem, slow);
+        assert_eq!(reply_errno(&mem, base), 0);
+        assert!(
+            dev.readahead.take(&sub).is_none(),
+            "a listing from the middle of the copy survived it"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The request is read from guest RAM a second time when it is served, and
+    // the guest can have rewritten it since the device decided who serves it.
+    // The opcode the device read decides what runs.
+    #[test]
+    fn opcode_rewritten_after_the_parse_starts_no_slow_work() {
+        let (dir, mut dev) = fixture_with_access(true);
+        write_and_close(&mut dev, "file", b"hello");
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let getattr = request(GETATTR, FUSE_ROOT_ID, &[0u8; 16]);
+        let parsed = request_at(&mem, base, &getattr);
+        assert!(!dev.has_slow_work(&parsed));
+        mem.write(base + 4, &SYNCFS.to_le_bytes()).unwrap();
+        assert!(matches!(
+            dev.serve(&mem, 0, 16, 0, parsed, false),
+            Outcome::Reply(_)
+        ));
+        assert_eq!(reply_errno(&mem, base), 0, "the request is a GETATTR");
+        assert_eq!(dev.host_sync_count(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A lock request makes host calls that do not block, so a vCPU serves it,
+    // and it does not wait for a sync or a copy the worker is in.
+    #[test]
+    fn vcpu_serves_a_lock_request_that_may_wait() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+        let lock = request(SETLKW, node, &whole_file_write_lock(fh, false));
+        assert!(!dev.has_slow_work(&request_at(&mem, base, &lock)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_file_range_copies_at_most_its_cap() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let source = File::create(dir.join("source")).unwrap();
+        source.set_len(MAX_COPY_LEN + (1 << 20)).unwrap();
+        fs::write(dir.join("target"), b"").unwrap();
+        let source_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"source");
+        let target_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"target");
+        let source_fh = open_rw(&mut dev, source_node);
+        let target_fh = open_rw(&mut dev, target_node);
+
+        let mut payload = vec![0u8; 56];
+        payload[0..8].copy_from_slice(&source_fh.to_le_bytes());
+        payload[16..24].copy_from_slice(&target_node.to_le_bytes());
+        payload[24..32].copy_from_slice(&target_fh.to_le_bytes());
+        payload[40..48].copy_from_slice(&(MAX_COPY_LEN + (1 << 20)).to_le_bytes());
+        let out = dev.handle_fuse(&request(COPY_FILE_RANGE, source_node, &payload), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0));
+        assert_eq!(
+            get_u32(&out, OUT_HEADER_LEN).map(u64::from),
+            Some(MAX_COPY_LEN)
+        );
+        assert_eq!(
+            fs::metadata(dir.join("target")).unwrap().len(),
+            MAX_COPY_LEN
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The caller waits for a listing that a readahead worker is preparing, with
+    // the server unlocked. The request is then served with what the wait left,
+    // here nothing, so it reads the directory itself.
+    #[test]
+    fn readdirplus_of_a_listing_in_flight_waits_outside_the_server() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let sub = fs::canonicalize(&dir).unwrap().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a"), b"a").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
+        dev.readahead
+            .state
+            .lock
+            .lock()
+            .unwrap()
+            .in_flight
+            .insert(sub.clone());
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+        let mut payload = vec![0u8; 40];
+        payload[16..20].copy_from_slice(&2048u32.to_le_bytes());
+
+        // A page read through a handle takes no prepared listing, so it has
+        // none to wait for.
+        let mut through_handle = payload.clone();
+        through_handle[0..8].copy_from_slice(&5u64.to_le_bytes());
+        let paged = request_at(&mem, base, &request(READDIRPLUS, node, &through_handle));
+        assert!(!dev.has_slow_work(&paged));
+
+        let request = request_at(&mem, base, &request(READDIRPLUS, node, &payload));
+        assert!(dev.has_slow_work(&request));
+        let Outcome::Slow(slow) = dev.serve(&mem, 0, 16, 0, request, true) else {
+            panic!("the wait for the listing should be left to the caller");
+        };
+        let started = Instant::now();
+        assert_eq!(finish(&mut dev, &mem, slow), 1);
+        assert!(started.elapsed() >= READAHEAD_WAIT);
+        assert_eq!(reply_errno(&mem, base), 0);
+        assert_eq!(dev.readahead_stats().1, 1, "the wait was not counted");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Returns a device with `f` open and two chains on its request queue, an
+    /// FSYNC of `f` and a FLUSH of it behind the FSYNC.
+    ///
+    /// The tuple holds the export's directory, the device, guest RAM, the
+    /// address of the used ring and the addresses of the two replies.
+    fn device_with_a_sync_queued() -> (PathBuf, VirtioFs, Arc<GuestRam>, u64, [u64; 2]) {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
+        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+        dev.take_wake();
+
+        let replies = [base + 0x8000, base + 0x9000];
+        let mut sync = fuse_in_header(56, FSYNC, 0x77, node);
+        let mut payload = vec![0u8; 16];
+        payload[0..8].copy_from_slice(&fh.to_le_bytes());
+        sync.extend_from_slice(&payload);
+        queue_chain(&mem, desc, avail, 0, base + 0x1000, replies[0], &sync);
+        let mut flush = fuse_in_header(64, FLUSH, 0x78, node);
+        let mut payload = vec![0u8; 24];
+        payload[0..8].copy_from_slice(&fh.to_le_bytes());
+        flush.extend_from_slice(&payload);
+        queue_chain(&mem, desc, avail, 1, base + 0x2000, replies[1], &flush);
+        (dir, dev, mem, used, replies)
+    }
+
+    // A readahead worker marks a directory in flight under its own lock, so it
+    // can do so right after a vCPU decided to serve the directory's listing.
+    // The vCPU then reads the directory itself and does not wait.
+    #[test]
+    fn vcpu_serves_a_listing_that_a_readahead_worker_began_meanwhile() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let sub = fs::canonicalize(&dir).unwrap().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a"), b"a").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+        let mut payload = vec![0u8; 40];
+        payload[16..20].copy_from_slice(&2048u32.to_le_bytes());
+
+        let request = request_at(&mem, base, &request(READDIRPLUS, node, &payload));
+        assert!(!dev.has_slow_work(&request));
+        dev.readahead
+            .state
+            .lock
+            .lock()
+            .unwrap()
+            .in_flight
+            .insert(sub.clone());
+        let started = Instant::now();
+        assert!(matches!(
+            dev.serve(&mem, 0, 16, 0, request, false),
+            Outcome::Reply(_)
+        ));
+        assert!(started.elapsed() < READAHEAD_WAIT, "the vCPU waited");
+        assert_eq!(reply_errno(&mem, base), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A vCPU that finds the server locked leaves its chain on the queue and
+    // only wakes the worker, so no vCPU serves that chain while the sync runs.
+    #[test]
+    fn worker_serves_a_waiting_quick_request_before_a_slow_step() {
+        let (dir, dev, mem, used, _) = device_with_a_sync_queued();
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the sync's work back");
+        };
+        run_slow_request(&shared, &server, &mem, *pending);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
+        assert_eq!(mem.read_u16(used + 4).unwrap(), 3, "the flush is first");
+        assert_eq!(mem.read_u16(used + 12).unwrap(), 0, "the sync follows");
+        drop(dev);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The requests a vCPU handed to the worker hold chains of the queues the
+    // reset takes back. One that outlived the reset would be answered into the
+    // ring the driver lays out next.
+    #[test]
+    fn reset_drops_the_requests_deferred_to_the_worker() {
+        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
+        dev.notify(&mem, REQ_QUEUE);
+        assert!(dev.lock().has_deferred(), "the sync waits for the worker");
+
+        dev.reset();
+        let base = 0x4000_0000u64;
+        let (desc, avail) = (base, base + 0x100);
+        mem.write_u16(avail + 2, 0).unwrap();
+        mem.write_u16(used + 2, 0).unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+        assert!(!dev.lock().has_deferred());
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Between two slow steps the worker serves as a vCPU does, and a vCPU runs
+    // no slow work.
+    #[test]
+    fn worker_keeps_a_waiting_slow_request_for_its_next_pass() {
+        let (dir, dev, mem, used, _) = device_with_a_sync_queued();
+        let base = 0x4000_0000u64;
+        let mut syncfs = fuse_in_header(48, SYNCFS, 0x79, FUSE_ROOT_ID);
+        syncfs.extend_from_slice(&[0u8; 8]);
+        queue_chain(
+            &mem,
+            base,
+            base + 0x100,
+            2,
+            base + 0x3000,
+            base + 0xa000,
+            &syncfs,
+        );
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the sync's work back");
+        };
+
+        run_slow_request(&shared, &server, &mem, *pending);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 2, "the flush and the sync");
+        assert!(dev.lock().has_deferred(), "the SYNCFS is kept");
+        dev.drain_notified(&mem);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
+        assert_eq!(
+            mem.read_u16(used + 4 + 16).unwrap(),
+            6,
+            "the SYNCFS is last"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A driver that makes one chain available again and again gets no request
+    // kept for each time. What the server does not keep stays on the queue, and
+    // the worker serves it there.
+    #[test]
+    fn vcpu_leaves_no_more_requests_than_the_queue_has_entries() {
+        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
+        let avail = 0x4000_0000u64 + 0x100;
+        // The ring of 16 entries names the sync's chain 16 times, and then 16
+        // times more.
+        for slot in 0..16u64 {
+            mem.write_u16(avail + 4 + slot * 2, 0).unwrap();
+        }
+        mem.write_u16(avail + 2, 16).unwrap();
+        dev.notify(&mem, REQ_QUEUE);
+        dev.notify(&mem, REQ_QUEUE);
+        assert!(!dev.lock().can_defer(16), "the vCPU kept 16 for the worker");
+        mem.write_u16(avail + 2, 32).unwrap();
+        dev.notify(&mem, REQ_QUEUE);
+        assert!(
+            dev.lock().can_defer(17),
+            "more were kept than a queue holds"
+        );
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
+
+        dev.drain_notified(&mem);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            32,
+            "each chain made available is answered once"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Returns a FALLOCATE of `length` bytes from offset 0 of `fh` in `mode`.
+    fn fallocate_request(node: u64, fh: u64, length: u64, mode: u32) -> Vec<u8> {
+        let mut payload = vec![0u8; 32];
+        payload[0..8].copy_from_slice(&fh.to_le_bytes());
+        payload[16..24].copy_from_slice(&length.to_le_bytes());
+        payload[24..28].copy_from_slice(&mode.to_le_bytes());
+        request(FALLOCATE, node, &payload)
+    }
+
+    // A FALLOCATE that zeroes no range reads the file's size and then sets its
+    // length, and no write may come between the two.
+    #[test]
+    fn fallocate_without_a_zero_range_is_served_whole() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let request = request_at(&mem, base, &fallocate_request(node, fh, 8192, 0));
+        assert!(!dev.has_slow_work(&request));
+        assert!(matches!(
+            dev.serve(&mem, 0, 16, 0, request, false),
+            Outcome::Reply(_)
+        ));
+        assert_eq!(reply_errno(&mem, base), 0);
+        assert_eq!(fs::metadata(dir.join("f")).unwrap().len(), 8192);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The zeroing of a range is the worker's, and runs unlocked. The file is
+    // grown before that, with the server locked.
+    #[test]
+    fn fallocate_zero_range_grows_the_file_before_its_slow_work() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
+        let request = request_at(&mem, base, &zero);
+        assert!(dev.has_slow_work(&request));
+        let Outcome::Slow(slow) = dev.serve(&mem, 0, 16, 0, request, true) else {
+            panic!("the zeroing should be left to the caller");
+        };
+        assert_eq!(fs::metadata(dir.join("f")).unwrap().len(), 8192);
+        assert_eq!(&fs::read(dir.join("f")).unwrap()[..5], b"hello");
+        finish(&mut dev, &mem, slow);
+        assert_eq!(reply_errno(&mem, base), 0);
+        assert_eq!(fs::read(dir.join("f")).unwrap(), vec![0u8; 8192]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The mode of a FALLOCATE decides who serves it, and the device reads it
+    // where the driver put it: in the descriptor after the header.
+    #[test]
+    fn fallocate_from_the_queue_is_served_by_its_mode() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
+        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+
+        let grow = fallocate_request(node, fh, 4096, 0);
+        queue_chain(&mem, desc, avail, 0, base + 0x1000, base + 0x8000, &grow);
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 1, "the vCPU serves mode 0");
+        assert!(!dev.lock().has_deferred());
+
+        let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
+        queue_chain(&mem, desc, avail, 1, base + 0x2000, base + 0x9000, &zero);
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            1,
+            "the vCPU zeroed a range"
+        );
+        assert!(dev.lock().has_deferred());
+        dev.drain_notified(&mem);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
+        assert_eq!(fs::read(dir.join("f")).unwrap(), vec![0u8; 8192]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The request is read from guest RAM again when it is served. A guest that
+    // gives a FALLOCATE a zero range after the device read its mode would have
+    // a vCPU zero it, however long that takes, so the request is refused.
+    #[test]
+    fn fallocate_mode_rewritten_to_a_zero_range_is_refused() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let parsed = request_at(&mem, base, &fallocate_request(node, fh, 8192, 0));
+        assert!(!dev.has_slow_work(&parsed));
+        mem.write(
+            base + IN_HEADER_LEN as u64 + 24,
+            &FALLOC_FL_ZERO_RANGE.to_le_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            dev.serve(&mem, 0, 16, 0, parsed, false),
+            Outcome::Reply(_)
+        ));
+        assert_eq!(reply_errno(&mem, base), EINVAL);
+        assert_eq!(fs::read(dir.join("f")).unwrap(), b"hello");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Returns an OPEN of `node` for writing that truncates the file.
+    fn truncating_open(node: u64) -> Vec<u8> {
+        let mut payload = vec![0u8; 8];
+        payload[0..4].copy_from_slice(&(LINUX_O_WRONLY | LINUX_O_TRUNC).to_le_bytes());
+        request(OPEN, node, &payload)
+    }
+
+    #[test]
+    fn truncating_open_from_the_queue_is_served_after_the_zeroing() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
+        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+
+        let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
+        queue_chain(&mem, desc, avail, 0, base + 0x1000, base + 0x8000, &zero);
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the zeroing back");
+        };
+
+        // An OPEN that keeps the file is not held up.
+        let keep = request(OPEN, node, &[0u8; 8]);
+        queue_chain(&mem, desc, avail, 1, base + 0x2000, base + 0x9000, &keep);
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
+        assert!(!dev.lock().has_deferred());
+
+        let open = truncating_open(node);
+        queue_chain(&mem, desc, avail, 2, base + 0x3000, base + 0xa000, &open);
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            1,
+            "the vCPU served the OPEN"
+        );
+        assert!(dev.lock().has_deferred());
+        assert_eq!(
+            shared.lock().in_flight(),
+            1,
+            "only the zeroing should be in flight"
+        );
+
+        run_slow_request(&shared, &server, &mem, *pending);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
+        assert_eq!(fs::read(dir.join("f")).unwrap(), vec![0u8; 8192]);
+        dev.drain_notified(&mem);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
+        assert_eq!(fs::metadata(dir.join("f")).unwrap().len(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Returns a CREATE of `name` in the directory `parent` for writing that
+    /// truncates the file when it exists.
+    fn truncating_create(parent: u64, name: &[u8]) -> Vec<u8> {
+        let mut payload = vec![0u8; CREATE_NAME_OFFSET];
+        payload[0..4].copy_from_slice(&(LINUX_O_WRONLY | LINUX_O_TRUNC).to_le_bytes());
+        payload[4..8].copy_from_slice(&(S_IFREG | 0o640).to_le_bytes());
+        payload.extend_from_slice(name);
+        payload.push(0);
+        request(CREATE, parent, &payload)
+    }
+
+    #[test]
+    fn truncating_create_from_the_queue_is_served_after_the_zeroing() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("a"), b"hello").unwrap();
+        fs::hard_link(dir.join("a"), dir.join("b")).unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"a");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
+        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+
+        let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
+        queue_chain(&mem, desc, avail, 0, base + 0x1000, base + 0x8000, &zero);
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the zeroing back");
+        };
+
+        // A file that is made is not held up.
+        let new = truncating_create(FUSE_ROOT_ID, b"new");
+        queue_chain(&mem, desc, avail, 1, base + 0x2000, base + 0x9000, &new);
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
+        assert!(!dev.lock().has_deferred());
+
+        let link = truncating_create(FUSE_ROOT_ID, b"b");
+        queue_chain(&mem, desc, avail, 2, base + 0x3000, base + 0xa000, &link);
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 1, "the vCPU served it");
+        assert!(dev.lock().has_deferred());
+        assert_eq!(
+            shared.lock().in_flight(),
+            1,
+            "only the zeroing should be in flight"
+        );
+
+        run_slow_request(&shared, &server, &mem, *pending);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
+        assert_eq!(fs::read(dir.join("a")).unwrap(), vec![0u8; 8192]);
+        dev.drain_notified(&mem);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
+        assert_eq!(fs::metadata(dir.join("a")).unwrap().len(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Returns a zeroing of 8192 bytes through `fh`, prepared and not yet run.
+    ///
+    /// The file has its new length already, which a truncation would undo.
+    fn begin_zeroing(dev: &mut Server, mem: &GuestRam, at: u64, node: u64, fh: u64) -> SlowRequest {
+        let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
+        match dev.serve(mem, 0, 16, 0, request_at(mem, at, &zero), true) {
+            Outcome::Slow(slow) => slow,
+            _ => panic!("the zeroing should be left to the caller"),
+        }
+    }
+
+    /// Returns whether `req`, served as a vCPU serves it, is deferred to the
+    /// worker by its handler.
+    ///
+    /// A request that is served must succeed.
+    fn deferred_by_its_handler(dev: &mut Server, mem: &GuestRam, at: u64, req: &[u8]) -> bool {
+        match dev.serve(mem, 0, 16, 1, request_at(mem, at, req), false) {
+            Outcome::Deferred(_) => true,
+            Outcome::Reply(_) => {
+                assert_eq!(reply_errno(mem, at), 0);
+                false
+            }
+            _ => panic!("an OPEN or a CREATE has no slow work and does not park"),
+        }
+    }
+
+    // The guest's driver sends an OPEN that truncates without the lock of the
+    // inode, unless the writeback cache is on. One that a vCPU served in the
+    // middle of an unlocked zeroing would empty the file, and the rest of the
+    // zeroing would grow it back.
+    #[test]
+    fn truncating_open_of_a_file_being_zeroed_waits_for_the_worker() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        fs::write(dir.join("other"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let other = lookup_node(&mut dev, FUSE_ROOT_ID, b"other");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x8000)]);
+        let at = base + 0x4000;
+        let slow = begin_zeroing(&mut dev, &mem, base, node, fh);
+
+        let opens = dev.op_counts[OPEN as usize].load(Ordering::Relaxed);
+        let handles = dev.handles.len();
+        let misses = dev.parked_misses;
+        assert!(deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_open(node)
+        ));
+        assert_eq!(fs::metadata(dir.join("f")).unwrap().len(), 8192);
+        assert_eq!(dev.op_counts[OPEN as usize].load(Ordering::Relaxed), opens);
+        assert_eq!(dev.handles.len(), handles);
+        assert_eq!(dev.parked_misses, misses);
+
+        // Another file is truncated at once.
+        assert!(!deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_open(other)
+        ));
+        assert_eq!(fs::metadata(dir.join("other")).unwrap().len(), 0);
+        // An OPEN that keeps the file is not held up.
+        let keep = request(OPEN, node, &[0u8; 8]);
+        assert!(!deferred_by_its_handler(&mut dev, &mem, at, &keep));
+
+        finish(&mut dev, &mem, slow);
+        assert_eq!(fs::read(dir.join("f")).unwrap(), vec![0u8; 8192]);
+        assert!(!deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_open(node)
+        ));
+        assert_eq!(fs::metadata(dir.join("f")).unwrap().len(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A file whose first name is unlinked while it is open gets a second node
+    // when the guest looks it up through another name. Either node can be the
+    // one the zeroing runs through, and either the one the OPEN names.
+    #[test]
+    fn truncating_open_through_another_node_of_the_file_waits_too() {
+        for through_the_unlinked in [true, false] {
+            let (dir, mut dev) = fixture_with_access(true);
+            fs::write(dir.join("a"), b"hello").unwrap();
+            fs::hard_link(dir.join("a"), dir.join("b")).unwrap();
+            let first = lookup_node(&mut dev, FUSE_ROOT_ID, b"a");
+            let first_fh = open_rw(&mut dev, first);
+            let out = dev.handle_fuse(&request(UNLINK, FUSE_ROOT_ID, b"a\0"), 4096);
+            assert_eq!(get_u32(&out, 4), Some(0));
+            let second = lookup_node(&mut dev, FUSE_ROOT_ID, b"b");
+            assert_ne!(
+                first, second,
+                "the file has one node, so this tests nothing"
+            );
+            let second_fh = open_rw(&mut dev, second);
+            let base = 0x4000_0000u64;
+            let mem = GuestRam::from_ranges(&[(base, 0x8000)]);
+
+            let (zeroed, fh, opened) = if through_the_unlinked {
+                (first, first_fh, second)
+            } else {
+                (second, second_fh, first)
+            };
+            let slow = begin_zeroing(&mut dev, &mem, base, zeroed, fh);
+            assert!(deferred_by_its_handler(
+                &mut dev,
+                &mem,
+                base + 0x4000,
+                &truncating_open(opened)
+            ));
+            assert_eq!(fs::metadata(dir.join("b")).unwrap().len(), 8192);
+            finish(&mut dev, &mem, slow);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    // A file whose name is gone is opened again through the descriptor the
+    // guest holds.
+    #[test]
+    fn truncating_open_of_an_unlinked_file_being_zeroed_waits_too() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        fs::write(dir.join("other"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let other = lookup_node(&mut dev, FUSE_ROOT_ID, b"other");
+        let other_fh = open_rw(&mut dev, other);
+        for name in [&b"f\0"[..], b"other\0"] {
+            let out = dev.handle_fuse(&request(UNLINK, FUSE_ROOT_ID, name), 4096);
+            assert_eq!(get_u32(&out, 4), Some(0));
+        }
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x8000)]);
+        let at = base + 0x4000;
+        let slow = begin_zeroing(&mut dev, &mem, base, node, fh);
+
+        assert!(deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_open(node)
+        ));
+        let file = &dev.handles.get(&fh).unwrap().file;
+        assert_eq!(file.metadata().unwrap().len(), 8192);
+        // Another unlinked file is truncated at once.
+        assert!(!deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_open(other)
+        ));
+        let other_file = &dev.handles.get(&other_fh).unwrap().file;
+        assert_eq!(other_file.metadata().unwrap().len(), 0);
+        finish(&mut dev, &mem, slow);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The host can rename the file being zeroed onto a name the guest already
+    // looked up, over the file that name led to. An OPEN of that name's node
+    // then opens the file being zeroed.
+    #[test]
+    fn truncating_open_of_a_name_the_host_moved_the_file_to_waits_too() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("a"), b"other").unwrap();
+        fs::write(dir.join("x"), b"hello").unwrap();
+        let other = lookup_node(&mut dev, FUSE_ROOT_ID, b"a");
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"x");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x8000)]);
+        let slow = begin_zeroing(&mut dev, &mem, base, node, fh);
+
+        fs::rename(dir.join("x"), dir.join("a")).unwrap();
+        assert!(deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            base + 0x4000,
+            &truncating_open(other)
+        ));
+        assert_eq!(fs::metadata(dir.join("a")).unwrap().len(), 8192);
+        finish(&mut dev, &mem, slow);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The host can replace a file under its name after the guest looked it up.
+    // The node then still carries the old file's identity, and a handle opened
+    // through it has the new file's.
+    #[test]
+    fn truncating_open_of_a_node_whose_file_the_host_replaced_waits_too() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"old").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        fs::write(dir.join("g"), b"hello").unwrap();
+        fs::rename(dir.join("g"), dir.join("f")).unwrap();
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x8000)]);
+        let slow = begin_zeroing(&mut dev, &mem, base, node, fh);
+
+        assert!(deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            base + 0x4000,
+            &truncating_open(node)
+        ));
+        assert_eq!(fs::metadata(dir.join("f")).unwrap().len(), 8192);
+        finish(&mut dev, &mem, slow);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The host can move a directory away and put another in its place, and give
+    // the file being zeroed another name inside the old one.
+    #[test]
+    fn truncating_open_through_a_directory_the_host_replaced_waits_too() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::write(dir.join("d/t"), b"hello").unwrap();
+        fs::write(dir.join("d/x"), b"other").unwrap();
+        let parent = lookup_node(&mut dev, FUSE_ROOT_ID, b"d");
+        let node = lookup_node(&mut dev, parent, b"t");
+        let other = lookup_node(&mut dev, parent, b"x");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x8000)]);
+        let at = base + 0x4000;
+        let slow = begin_zeroing(&mut dev, &mem, base, node, fh);
+
+        fs::rename(dir.join("d"), dir.join("e")).unwrap();
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::rename(dir.join("e/t"), dir.join("e/x")).unwrap();
+        // The lookups cached a descriptor of the old directory, and the open
+        // goes through it.
+        assert!(deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_open(other)
+        ));
+        assert_eq!(fs::metadata(dir.join("e/x")).unwrap().len(), 8192);
+        finish(&mut dev, &mem, slow);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A copy writes its destination alone, so only a truncating OPEN or CREATE
+    // of the destination waits. The guest's driver lets writes to the source
+    // run during a copy as well.
+    #[test]
+    fn truncating_open_of_the_destination_of_a_copy_waits_for_the_worker() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("source"), vec![7u8; 4096]).unwrap();
+        fs::write(dir.join("target"), b"old").unwrap();
+        fs::hard_link(dir.join("target"), dir.join("link")).unwrap();
+        let source_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"source");
+        let target_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"target");
+        let source_fh = open_rw(&mut dev, source_node);
+        let target_fh = open_rw(&mut dev, target_node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x8000)]);
+        let at = base + 0x4000;
+
+        let mut payload = vec![0u8; 56];
+        payload[0..8].copy_from_slice(&source_fh.to_le_bytes());
+        payload[16..24].copy_from_slice(&target_node.to_le_bytes());
+        payload[24..32].copy_from_slice(&target_fh.to_le_bytes());
+        payload[40..48].copy_from_slice(&4096u64.to_le_bytes());
+        let copy = request(COPY_FILE_RANGE, source_node, &payload);
+        let Outcome::Slow(slow) = dev.serve(&mem, 0, 16, 0, request_at(&mem, base, &copy), true)
+        else {
+            panic!("a COPY_FILE_RANGE should leave its copy to the caller");
+        };
+        assert!(deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_open(target_node)
+        ));
+        assert!(deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_create(FUSE_ROOT_ID, b"link")
+        ));
+        assert_eq!(fs::read(dir.join("target")).unwrap(), b"old");
+        assert!(!deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_open(source_node)
+        ));
+        finish(&mut dev, &mem, slow);
+        assert!(!deferred_by_its_handler(
+            &mut dev,
+            &mem,
+            at,
+            &truncating_open(target_node)
+        ));
+        assert_eq!(fs::metadata(dir.join("target")).unwrap().len(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The guest creates a file with O_TRUNC under a name it holds a negative
+    // entry for, and the host has made the name another link to the file being
+    // zeroed. Its driver holds no lock of that file for the CREATE.
+    #[test]
+    fn truncating_create_of_a_link_to_a_file_being_zeroed_waits_for_the_worker() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("a"), b"hello").unwrap();
+        fs::hard_link(dir.join("a"), dir.join("b")).unwrap();
+        fs::write(dir.join("other"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"a");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x8000)]);
+        let at = base + 0x4000;
+        let slow = begin_zeroing(&mut dev, &mem, base, node, fh);
+
+        let creates = dev.op_counts[CREATE as usize].load(Ordering::Relaxed);
+        let handles = dev.handles.len();
+        let link = truncating_create(FUSE_ROOT_ID, b"b");
+        assert!(deferred_by_its_handler(&mut dev, &mem, at, &link));
+        assert_eq!(fs::metadata(dir.join("a")).unwrap().len(), 8192);
+        assert_eq!(
+            dev.op_counts[CREATE as usize].load(Ordering::Relaxed),
+            creates
+        );
+        assert_eq!(dev.handles.len(), handles);
+
+        // Another file is truncated at once, and a new one is made.
+        let other = truncating_create(FUSE_ROOT_ID, b"other");
+        assert!(!deferred_by_its_handler(&mut dev, &mem, at, &other));
+        assert_eq!(fs::metadata(dir.join("other")).unwrap().len(), 0);
+        let new = truncating_create(FUSE_ROOT_ID, b"new");
+        assert!(!deferred_by_its_handler(&mut dev, &mem, at, &new));
+        assert!(dir.join("new").exists());
+
+        finish(&mut dev, &mem, slow);
+        assert_eq!(fs::read(dir.join("a")).unwrap(), vec![0u8; 8192]);
+        assert!(!deferred_by_its_handler(&mut dev, &mem, at, &link));
+        assert_eq!(fs::metadata(dir.join("a")).unwrap().len(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // An open for reading alone gets no descriptor to truncate through, so an
+    // OPEN or a CREATE of that kind waits for the slow request whatever its
+    // file. The worker serves it then, and the host truncates as it opens.
+    #[test]
+    fn truncating_open_for_reading_waits_for_a_slow_request_that_writes_a_file() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        fs::write(dir.join("other"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let other = lookup_node(&mut dev, FUSE_ROOT_ID, b"other");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x8000)]);
+        let at = base + 0x4000;
+        let mut payload = vec![0u8; 8];
+        payload[0..4].copy_from_slice(&LINUX_O_TRUNC.to_le_bytes());
+        let open = request(OPEN, other, &payload);
+
+        let mut payload = vec![0u8; CREATE_NAME_OFFSET];
+        payload[0..4].copy_from_slice(&LINUX_O_TRUNC.to_le_bytes());
+        payload[4..8].copy_from_slice(&(S_IFREG | 0o640).to_le_bytes());
+        payload.extend_from_slice(b"new\0");
+        let create = request(CREATE, FUSE_ROOT_ID, &payload);
+
+        let slow = begin_zeroing(&mut dev, &mem, base, node, fh);
+        assert!(deferred_by_its_handler(&mut dev, &mem, at, &open));
+        assert_eq!(fs::read(dir.join("other")).unwrap(), b"hello");
+        assert!(deferred_by_its_handler(&mut dev, &mem, at, &create));
+        assert!(!dir.join("new").exists());
+        finish(&mut dev, &mem, slow);
+        assert!(!deferred_by_its_handler(&mut dev, &mem, at, &open));
+        assert_eq!(fs::metadata(dir.join("other")).unwrap().len(), 0);
+        assert!(!deferred_by_its_handler(&mut dev, &mem, at, &create));
+        assert!(dir.join("new").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The worker serves the chains that wait when a slow step begins, as a vCPU
+    // would. A truncating OPEN among them is deferred to the worker as well.
+    #[test]
+    fn truncating_open_that_the_worker_meets_before_a_slow_step_waits_too() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
+        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+
+        let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
+        queue_chain(&mem, desc, avail, 0, base + 0x1000, base + 0x8000, &zero);
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the zeroing back");
+        };
+
+        // No vCPU notifies: the chain waits on the queue.
+        let open = truncating_open(node);
+        queue_chain(&mem, desc, avail, 1, base + 0x2000, base + 0x9000, &open);
+        run_slow_request(&shared, &server, &mem, *pending);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            1,
+            "only the zeroing should be answered"
+        );
+        assert!(dev.lock().has_deferred());
+        assert_eq!(shared.lock().in_flight(), 0);
+        assert_eq!(fs::read(dir.join("f")).unwrap(), vec![0u8; 8192]);
+        dev.drain_notified(&mem);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
+        assert_eq!(fs::metadata(dir.join("f")).unwrap().len(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Makes `path` a file of `length` bytes that holds 0xff at each offset of
+    /// `marks` and a hole everywhere else.
+    fn write_marked(path: &Path, length: u64, marks: &[u64]) {
+        let file = File::create(path).unwrap();
+        file.set_len(length).unwrap();
+        for mark in marks {
+            file.write_at(&[0xff], *mark).unwrap();
+        }
+    }
+
+    /// Returns the bytes of `path` at the offsets of `marks`.
+    fn read_marks(path: &Path, marks: &[u64]) -> Vec<u8> {
+        let file = File::open(path).unwrap();
+        let mut byte = [0u8; 1];
+        marks
+            .iter()
+            .map(|mark| {
+                file.read_at(&mut byte, *mark).unwrap();
+                byte[0]
+            })
+            .collect()
+    }
+
+    /// Returns a device with one chain on its request queue, the zeroing of the
+    /// first `length` bytes of `f`.
+    ///
+    /// `f` is made by `write_marked` with `length` and `marks`. The tuple holds
+    /// the export's directory, the device, guest RAM, the address of the used
+    /// ring and the address of the reply, which is filled with 0xaa.
+    fn device_with_a_zeroing_queued(
+        length: u64,
+        marks: &[u64],
+    ) -> (PathBuf, VirtioFs, Arc<GuestRam>, u64, u64) {
+        let (dir, mut dev) = fixture_with_access(true);
+        write_marked(&dir.join("f"), length, marks);
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
+        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+        let reply = base + 0x8000;
+        let zero = fallocate_request(node, fh, length, FALLOC_FL_ZERO_RANGE);
+        queue_chain(&mem, desc, avail, 0, base + 0x1000, reply, &zero);
+        mem.write(reply, &[0xaa; 16]).unwrap();
+        (dir, dev, mem, used, reply)
+    }
+
+    #[test]
+    fn zeroing_of_a_long_range_takes_a_step_for_each_part() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let length = ZERO_STEP_LEN + 4096;
+        let marks = [0, ZERO_STEP_LEN - 1, ZERO_STEP_LEN, length - 1];
+        write_marked(&dir.join("f"), length, &marks);
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let zero = fallocate_request(node, fh, length, FALLOC_FL_ZERO_RANGE);
+        let Outcome::Slow(slow) = dev.serve(&mem, 0, 16, 0, request_at(&mem, base, &zero), true)
+        else {
+            panic!("the zeroing should be left to the caller");
+        };
+        assert_eq!(finish(&mut dev, &mem, slow), 2);
+        assert_eq!(reply_errno(&mem, base), 0);
+        assert_eq!(fs::metadata(dir.join("f")).unwrap().len(), length);
+        assert_eq!(read_marks(&dir.join("f"), &marks), [0; 4]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stop_during_a_step_of_a_zeroing_abandons_it_after_the_step() {
+        // The stop must land while the one step of the zeroing runs. A try in
+        // which the step ended first shows nothing, and is made again.
+        let marks = [0, ZERO_STEP_LEN - 1];
+        for _ in 0..20 {
+            let (dir, dev, mem, used, reply) = device_with_a_zeroing_queued(ZERO_STEP_LEN, &marks);
+            let (server, shared) = dev.serving_parts();
+            let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+            let Step::Slow(pending) = step else {
+                panic!("the worker should get the zeroing back");
+            };
+
+            let worker = std::thread::spawn({
+                let shared = Arc::clone(&shared);
+                let server = Arc::clone(&server);
+                let mem = Arc::clone(&mem);
+                move || run_slow_request(&shared, &server, &mem, *pending)
+            });
+            // The step writes from the front of the range.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while read_marks(&dir.join("f"), &marks[..1]) != [0] {
+                assert!(Instant::now() < deadline, "the step should begin");
+                std::thread::yield_now();
+            }
+            // With the server held, the worker cannot be past its look at the
+            // activation after the step.
+            let stopped = {
+                let server = server.lock().unwrap();
+                let in_step = server.slow_target.is_some();
+                if in_step {
+                    shared.take_at_stop();
+                }
+                in_step
+            };
+            worker.join().unwrap();
+            if stopped {
+                let mut written = [0u8; 16];
+                mem.read(reply, &mut written).unwrap();
+                assert_eq!(
+                    written, [0xaa; 16],
+                    "an abandoned request should get no reply"
+                );
+                assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
+                assert!(server.lock().unwrap().slow_target.is_none());
+                assert_eq!(read_marks(&dir.join("f"), &marks), [0; 2]);
+            }
+            drop(dev);
+            let _ = fs::remove_dir_all(dir);
+            if stopped {
+                return;
+            }
+        }
+        panic!("the stop should land during the step in one of the tries");
+    }
+
+    // No reply goes to the queues that the reset took back.
+    #[test]
+    fn reset_before_a_step_of_a_zeroing_abandons_it() {
+        let marks = [0, 8191];
+        let (dir, mut dev, mem, used, reply) = device_with_a_zeroing_queued(8192, &marks);
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the zeroing back");
+        };
+
+        let reset = std::thread::spawn(move || {
+            dev.reset();
+            dev
+        });
+        while shared.lock().active.is_some() {
+            std::thread::yield_now();
+        }
+        assert!(
+            !reset.is_finished(),
+            "the reset should wait for the request"
+        );
+        run_slow_request(&shared, &server, &mem, *pending);
+        let dev = reset.join().unwrap();
+        let mut written = [0u8; 16];
+        mem.read(reply, &mut written).unwrap();
+        assert_eq!(
+            written, [0xaa; 16],
+            "an abandoned request should get no reply"
+        );
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
+        assert!(server.lock().unwrap().slow_target.is_none());
+        assert_eq!(read_marks(&dir.join("f"), &marks), [0xff; 2]);
+        drop(dev);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn abandoned_syncfs_leaves_the_volume_to_the_next_one_unless_it_synced_it() {
+        // The steps the SYNCFS finishes, whether the next one runs before the
+        // request is abandoned, and whether the volume was synced by then. The
+        // first step syncs the open handle and the second the volume.
+        for (finished, runs_next, volume_synced) in [
+            (0, false, false),
+            (0, true, false),
+            (1, false, false),
+            (1, true, true),
+        ] {
+            let (dir, mut dev) = fixture_with_access(true);
+            write_and_close(&mut dev, "written", b"hello");
+            fs::write(dir.join("f"), b"").unwrap();
+            let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+            let _fh = open_rw(&mut dev, node);
+            let base = 0x4000_0000u64;
+            let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+            let syncs = dev.host_sync_count();
+
+            let sync = request(SYNCFS, FUSE_ROOT_ID, &[0u8; 8]);
+            let served = dev.serve(&mem, 0, 16, 0, request_at(&mem, base, &sync), true);
+            let Outcome::Slow(mut slow) = served else {
+                panic!("a SYNCFS with an open handle should leave its sync to the caller");
+            };
+            for _ in 0..finished {
+                let Outcome::Slow(next) = dev.resume(&mem, slow.run()) else {
+                    panic!("the SYNCFS should have the volume left to sync");
+                };
+                slow = next;
+            }
+            if runs_next {
+                dev.abandon_output(slow.run());
+            } else {
+                dev.abandon(slow);
+            }
+            let synced = dev.host_sync_count();
+            assert_eq!(synced, syncs + u64::from(volume_synced));
+
+            // The next SYNCFS syncs the volume only when it is still unsynced.
+            let out = dev.handle_fuse(&sync, 4096);
+            assert_eq!(get_u32(&out, 4), Some(0));
+            assert_eq!(dev.host_sync_count(), syncs + 1);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    // A handle opened for an unlinked file is a duplicate of another handle's
+    // descriptor, and the two share their POSIX locks on the host. A release of
+    // either must not unlock what the guest locked through the other.
+    #[test]
+    fn release_of_a_duplicated_handle_keeps_the_other_handles_lock() {
+        for release_the_duplicate in [true, false] {
+            let (dir, mut dev) = fixture_with_access(true);
+            fs::write(dir.join("f"), vec![0u8; 256]).unwrap();
+            let host = File::open(dir.join("f")).unwrap();
+            let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+            let first = open_rw(&mut dev, node);
+            let out = dev.handle_fuse(&request(UNLINK, FUSE_ROOT_ID, b"f\0"), 4096);
+            assert_eq!(get_u32(&out, 4), Some(0));
+            let second = open_rw(&mut dev, node);
+
+            let range_lock = |fh: u64, start: u64, end: u64| {
+                let mut lock = whole_file_write_lock(fh, false);
+                lock[16..24].copy_from_slice(&start.to_le_bytes());
+                lock[24..32].copy_from_slice(&end.to_le_bytes());
+                lock
+            };
+            for (fh, start, end) in [(first, 0, 9), (second, 100, 109)] {
+                let lock = range_lock(fh, start, end);
+                let out = dev.handle_fuse(&request(SETLK, node, &lock), 4096);
+                assert_eq!(get_u32(&out, 4), Some(0));
+            }
+            let (released, kept_start) = if release_the_duplicate {
+                (second, 0)
+            } else {
+                (first, 100)
+            };
+            release_handle(&mut dev, node, released);
+
+            // SAFETY: all zeros is a valid `flock`.
+            let mut probe: libc::flock = unsafe { std::mem::zeroed() };
+            probe.l_type = libc::F_RDLCK as libc::c_short;
+            probe.l_start = kept_start;
+            probe.l_len = 10;
+            assert!(
+                matches!(try_lock(&host, LockCall::Posix(probe)), Err(None)),
+                "the other handle should still hold its lock"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    // Slow work can keep a file open past the release of its last handle. The
+    // locks that the guest made through handles sharing one description go at
+    // the release of the last of them, whichever of them made the locks and
+    // whenever it did.
+    #[test]
+    fn release_of_the_last_duplicated_handle_gives_up_the_locks() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Locks {
+            BeforeTheDuplicate,
+            ThroughTheHandleReleasedFirst,
+            ThroughTheHandleLeft,
+        }
+        for locks in [
+            Locks::BeforeTheDuplicate,
+            Locks::ThroughTheHandleReleasedFirst,
+            Locks::ThroughTheHandleLeft,
+        ] {
+            let (dir, mut dev) = fixture_with_access(true);
+            fs::write(dir.join("f"), vec![0u8; 256]).unwrap();
+            let host = File::open(dir.join("f")).unwrap();
+            let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+            let first = open_rw(&mut dev, node);
+            let lock = request(SETLK, node, &whole_file_write_lock(first, false));
+            if locks == Locks::BeforeTheDuplicate {
+                assert_eq!(get_u32(&dev.handle_fuse(&lock, 4096), 4), Some(0));
+            }
+            let out = dev.handle_fuse(&request(UNLINK, FUSE_ROOT_ID, b"f\0"), 4096);
+            assert_eq!(get_u32(&out, 4), Some(0));
+            let second = open_rw(&mut dev, node);
+
+            let last = match locks {
+                Locks::BeforeTheDuplicate => {
+                    release_handle(&mut dev, node, second);
+                    first
+                }
+                Locks::ThroughTheHandleReleasedFirst => {
+                    assert_eq!(get_u32(&dev.handle_fuse(&lock, 4096), 4), Some(0));
+                    release_handle(&mut dev, node, first);
+                    second
+                }
+                Locks::ThroughTheHandleLeft => {
+                    release_handle(&mut dev, node, second);
+                    assert_eq!(get_u32(&dev.handle_fuse(&lock, 4096), 4), Some(0));
+                    first
+                }
+            };
+            let base = 0x4000_0000u64;
+            let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+            let sync = request(SYNCFS, FUSE_ROOT_ID, &[0u8; 8]);
+            let Outcome::Slow(slow) =
+                dev.serve(&mem, 0, 16, 0, request_at(&mem, base, &sync), true)
+            else {
+                panic!("a SYNCFS with an open handle should leave its sync to the caller");
+            };
+            release_handle(&mut dev, node, last);
+
+            // SAFETY: all zeros is a valid `flock`, and names the whole file.
+            let mut probe: libc::flock = unsafe { std::mem::zeroed() };
+            probe.l_type = libc::F_RDLCK as libc::c_short;
+            assert!(
+                try_lock(&host, LockCall::Posix(probe)).is_ok(),
+                "the locks should go at the release of the last handle"
+            );
+            finish(&mut dev, &mem, slow);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    // The sync can take long, and the freed request must not wait for it.
+    #[test]
+    fn worker_answers_a_lock_freed_by_a_waiting_unlock_before_a_slow_step() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let holder = open_rw(&mut dev, node);
+        let waiter = open_rw(&mut dev, node);
+        let out = dev.handle_fuse(
+            &request(SETLK, node, &whole_file_write_lock(holder, false)),
+            4096,
+        );
+        assert_eq!(get_u32(&out, 4), Some(0));
+        let (dev, mem, (desc, avail, used), _) = park_a_setlkw(dev, waiter, node, false);
+
+        let base = 0x4000_0000u64;
+        let mut sync = fuse_in_header(56, FSYNC, 0x78, node);
+        let mut payload = vec![0u8; 16];
+        payload[0..8].copy_from_slice(&waiter.to_le_bytes());
+        sync.extend_from_slice(&payload);
+        queue_chain(&mem, desc, avail, 1, base + 0x2000, base + 0x9000, &sync);
+        let mut unlock = fuse_in_header(88, SETLK, 0x79, node);
+        unlock.extend_from_slice(&whole_file_lock(holder, LINUX_F_UNLCK, false));
+        queue_chain(&mem, desc, avail, 2, base + 0x3000, base + 0xa000, &unlock);
+
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the sync's work back");
+        };
+        run_slow_request(&shared, &server, &mem, *pending);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
+        assert_eq!(mem.read_u16(used + 4).unwrap(), 6, "the unlock is first");
+        assert_eq!(mem.read_u16(used + 12).unwrap(), 0, "then the waiter");
+        assert_eq!(mem.read_u16(used + 20).unwrap(), 3, "then the sync");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A guest can also clear the zero range after the device read the mode. The
+    // worker then finds no zeroing to run unlocked and serves the request under
+    // the server's lock.
+    #[test]
+    fn fallocate_mode_rewritten_from_a_zero_range_has_no_slow_work() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
+        let parsed = request_at(&mem, base, &zero);
+        assert!(dev.has_slow_work(&parsed));
+        mem.write(base + IN_HEADER_LEN as u64 + 24, &0u32.to_le_bytes())
+            .unwrap();
+        assert!(matches!(
+            dev.serve(&mem, 0, 16, 0, parsed, true),
+            Outcome::Reply(_)
+        ));
+        assert_eq!(reply_errno(&mem, base), 0);
+        let content = fs::read(dir.join("f")).unwrap();
+        assert_eq!(content.len(), 8192);
+        assert_eq!(&content[..5], b"hello", "mode 0 zeroes nothing");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A lock can be given up while the worker is between two steps of a slow
+    // request, and nothing on the queues brings a vCPU in to retry.
+    #[test]
+    fn worker_retries_a_parked_lock_request_before_a_slow_step() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let holder = open_rw(&mut dev, node);
+        let waiter = open_rw(&mut dev, node);
+        let out = dev.handle_fuse(
+            &request(SETLK, node, &whole_file_write_lock(holder, false)),
+            4096,
+        );
+        assert_eq!(get_u32(&out, 4), Some(0));
+        let (dev, mem, (desc, avail, used), _) = park_a_setlkw(dev, waiter, node, false);
+        // The holder unlocks outside the queue, so nothing retries the waiter.
+        let unlock = request(SETLK, node, &whole_file_lock(holder, LINUX_F_UNLCK, false));
+        let out = dev.lock().handle_fuse(&unlock, 4096);
+        assert_eq!(get_u32(&out, 4), Some(0));
+        assert!(dev.lock().has_lock_waiters());
+
+        let base = 0x4000_0000u64;
+        let mut sync = fuse_in_header(56, FSYNC, 0x78, node);
+        let mut payload = vec![0u8; 16];
+        payload[0..8].copy_from_slice(&waiter.to_le_bytes());
+        sync.extend_from_slice(&payload);
+        queue_chain(&mem, desc, avail, 1, base + 0x2000, base + 0x9000, &sync);
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the sync's work back");
+        };
+        run_slow_request(&shared, &server, &mem, *pending);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
+        assert_eq!(mem.read_u16(used + 4).unwrap(), 0, "the waiter is first");
+        assert!(!dev.lock().has_lock_waiters());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The worker sets a slow request aside while it is in another. The last
+    // pass before the stop is not over until that one is served too.
+    #[test]
+    fn last_pass_before_the_stop_serves_a_request_it_set_aside() {
+        let (dir, dev, mem, used, _) = device_with_a_sync_queued();
+        let base = 0x4000_0000u64;
+        let mut syncfs = fuse_in_header(48, SYNCFS, 0x79, FUSE_ROOT_ID);
+        syncfs.extend_from_slice(&[0u8; 8]);
+        queue_chain(
+            &mem,
+            base,
+            base + 0x100,
+            2,
+            base + 0x3000,
+            base + 0xa000,
+            &syncfs,
+        );
+        let (server, shared) = dev.serving_parts();
+
+        let worker = {
+            let (server, shared, mem) =
+                (Arc::clone(&server), Arc::clone(&shared), Arc::clone(&mem));
+            std::thread::spawn(move || {
+                while shared.pending_last_pass().is_none() {
+                    std::thread::yield_now();
+                }
+                ServeContext {
+                    server: &server,
+                    shared: &shared,
+                    ram: &mem,
+                }
+                .serve();
+            })
+        };
+        wait_for_last_pass(&shared, &server, &mem);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            3,
+            "the SYNCFS was left out"
+        );
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The vCPU that serves a guest holder's unlock answers the parked request
+    // itself, whatever the worker is in.
+    #[test]
+    fn vcpu_answers_a_parked_lock_request_after_the_unlock_it_serves() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let holder = open_rw(&mut dev, node);
+        let waiter = open_rw(&mut dev, node);
+        let out = dev.handle_fuse(
+            &request(SETLK, node, &whole_file_write_lock(holder, false)),
+            4096,
+        );
+        assert_eq!(get_u32(&out, 4), Some(0));
+        let (mut dev, mem, (desc, avail, used), _) = park_a_setlkw(dev, waiter, node, false);
+
+        let base = 0x4000_0000u64;
+        let mut unlock = fuse_in_header(88, SETLK, 0x78, node);
+        unlock.extend_from_slice(&whole_file_lock(holder, LINUX_F_UNLCK, false));
+        queue_chain(&mem, desc, avail, 1, base + 0x2000, base + 0x9000, &unlock);
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            2,
+            "the unlock and the waiter it freed"
+        );
+        assert!(!dev.lock().has_lock_waiters());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A copy keeps its two files open by itself once it has begun.
+    #[test]
+    fn copy_outlives_a_release_of_its_handles() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("source"), vec![7u8; 4096]).unwrap();
+        fs::write(dir.join("target"), b"").unwrap();
+        let source_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"source");
+        let target_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"target");
+        let source_fh = open_rw(&mut dev, source_node);
+        let target_fh = open_rw(&mut dev, target_node);
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x4000)]);
+
+        let mut payload = vec![0u8; 56];
+        payload[0..8].copy_from_slice(&source_fh.to_le_bytes());
+        payload[16..24].copy_from_slice(&target_node.to_le_bytes());
+        payload[24..32].copy_from_slice(&target_fh.to_le_bytes());
+        payload[40..48].copy_from_slice(&4096u64.to_le_bytes());
+        let copy = request(COPY_FILE_RANGE, source_node, &payload);
+        let Outcome::Slow(slow) = dev.serve(&mem, 0, 16, 0, request_at(&mem, base, &copy), true)
+        else {
+            panic!("a COPY_FILE_RANGE should leave its copy to the caller");
+        };
+        release_handle(&mut dev, source_node, source_fh);
+        release_handle(&mut dev, target_node, target_fh);
+        finish(&mut dev, &mem, slow);
+        assert_eq!(reply_errno(&mem, base), 0);
+        assert_eq!(fs::metadata(dir.join("target")).unwrap().len(), 4096);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The vCPUs' stop gives the worker a bounded time to serve what the guest
+    // left on the queue, and what the vCPUs handed to it.
+    #[test]
+    fn last_pass_before_the_stop_serves_the_requests_left() {
+        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
+        // The vCPU serves the flush and hands the sync to the worker.
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
+        let (server, shared) = dev.serving_parts();
+
+        let worker = {
+            let (server, shared, mem) =
+                (Arc::clone(&server), Arc::clone(&shared), Arc::clone(&mem));
+            std::thread::spawn(move || {
+                while shared.pending_last_pass().is_none() {
+                    std::thread::yield_now();
+                }
+                ServeContext {
+                    server: &server,
+                    shared: &shared,
+                    ram: &mem,
+                }
+                .serve();
+            })
+        };
+        wait_for_last_pass(&shared, &server, &mem);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            2,
+            "the sync was not served"
+        );
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The guest waits for the reply and sends no second notification, so the
+    // vCPU must wake the worker for a request it leaves. The requests behind
+    // that one are not held up by it.
+    #[test]
+    fn vcpu_leaves_a_slow_request_to_the_worker_and_serves_the_next() {
+        let (dir, mut dev, mem, used, replies) = device_with_a_sync_queued();
+
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            1,
+            "the vCPU serves the flush and not the sync"
+        );
+        assert_eq!(mem.read_u16(used + 4).unwrap(), 3, "the flush's chain");
+        assert!(dev.take_wake(), "the vCPU left the sync and woke no worker");
+        dev.drain_notified(&mem);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
+        for reply in replies {
+            let mut header = [0u8; OUT_HEADER_LEN];
+            mem.read(reply, &mut header).unwrap();
+            assert_eq!(get_u32(&header, 4), Some(0));
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A reset waits for a slow request in flight, and the worker abandons the
+    // request, so no reply reaches a ring that the driver lays out afterwards.
+    #[test]
+    fn reset_waits_for_a_slow_request_in_flight() {
+        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the sync's work back");
+        };
+
+        let reset = std::thread::spawn(move || {
+            dev.reset();
+            dev
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!reset.is_finished(), "the reset overtook the sync");
+        run_slow_request(&shared, &server, &mem, *pending);
+        let dev = reset.join().unwrap();
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
+        drop(dev);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A sync has no bound, and the VM's stop must not wait for one behind a
+    // vCPU that is in a reset.
+    #[test]
+    fn vcpu_stop_frees_a_reset_that_waits_for_a_slow_request() {
+        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
+        let (server, shared) = dev.serving_parts();
+        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
+        let Step::Slow(pending) = step else {
+            panic!("the worker should get the sync's work back");
+        };
+
+        let reset = std::thread::spawn(move || {
+            dev.reset();
+            dev
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        shared.stop();
+        let dev = reset.join().unwrap();
+        run_slow_request(&shared, &server, &mem, *pending);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
+        drop(dev);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn driver_failure_ends_the_session() {
+        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
+        dev.driver_failed();
+        assert!(dev.take_wake(), "the worker ends the session");
+        dev.notify(&mem, REQ_QUEUE);
+        dev.drain_notified(&mem);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
+        assert_eq!(dev.lock().open_handle_count(), 0);
         let _ = fs::remove_dir_all(dir);
     }
 }

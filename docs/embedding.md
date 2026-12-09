@@ -75,9 +75,10 @@ network file system, holds the file and its lock until it returns, so a later
 run needs another ledger path (see [When a record reaches the
 file](observability.md#when-a-record-reaches-the-file)). The waits `boot` cannot
 interrupt are a plugin blocking in `on_request`, in `on_safepoint` or on a
-thread it started with `VmHandle::spawn`, and a virtio-fs worker waiting on a
-host file lock. On macOS such a lock wait can also stall a vCPU (see [Known
-limits](limitations.md#virtio-fs-resource-limits)).
+thread it started with `VmHandle::spawn`, and a virtio-fs worker in a host call
+that does not return, such as a sync on a hung file system. On macOS such a file
+system can also stall a vCPU, since a vCPU makes a share's quick host calls
+itself (see [Known limits](limitations.md#virtio-fs-resource-limits)).
 
 A plugin that keeps the `Arc<dyn VmHandle>` it was given keeps guest RAM and the
 block, net and vsock devices until it drops the handle. It also keeps the VM,
