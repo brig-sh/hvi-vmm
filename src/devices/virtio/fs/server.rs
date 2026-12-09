@@ -21,10 +21,10 @@
 //! dependency, and no block-image conversion.
 //!
 //! The backend intentionally starts with the conservative shape needed to
-//! boot an OCI bundle: one request queue, no DAX window, no indirect
-//! descriptors. Each device is independently read-only or read-write, allowing
-//! an immutable OCI cache to remain protected while an instance-owned APFS
-//! clone or an explicit volume is exported without a block image.
+//! boot an OCI bundle: one request queue and no DAX window. Each device is
+//! independently read-only or read-write, allowing an immutable OCI cache to
+//! remain protected while an instance-owned APFS clone or an explicit volume is
+//! exported without a block image.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -337,18 +337,17 @@ struct PendingLock {
 /// `retry_lock_waiters` repeats the call without blocking until it is
 /// answered.
 ///
-/// Each one keeps its descriptor chain until it is answered, and a ring with
-/// no room for the holder's own unlock is the freeze again with more
-/// waiters. So waiters hold at most [`LockWaiter::cap`] entries of a queue,
-/// and `handle_chain` answers the next with `ENOLCK`, the error fcntl(2)
-/// gives for too many locks, which a program can report where a hang cannot
-/// be. `init` sizes the largest request to fit beside them.
+/// Each one keeps its descriptor chain until it is answered, and a ring with no
+/// room for the holder's own unlock is the freeze again with more waiters. So
+/// waiters hold at most [`LockWaiter::cap`] descriptors of a queue, and
+/// `handle_chain` answers the next with `ENOLCK`, the error fcntl(2) gives for
+/// too many locks, which a program can report where a hang cannot be. `init`
+/// sizes the largest request to fit beside them.
 struct LockWaiter {
     queue_idx: usize,
     head: u16,
-    /// How many ring entries the chain takes, which is what the cap counts.
-    /// Linux sends a SETLKW as three: the header, its arguments and the
-    /// reply.
+    /// The number of descriptors the chain has, which the cap counts. Linux
+    /// sends a SETLKW as three: the header, its arguments and the reply.
     descriptors: usize,
     /// The chain's device-writable descriptors, where the reply goes.
     output: Vec<(u64, u32)>,
@@ -358,11 +357,11 @@ struct LockWaiter {
 }
 
 impl LockWaiter {
-    /// How many entries of a queue of `size` the waiters may hold between
-    /// them: a quarter of the ring. The device offers no indirect
-    /// descriptors, so a chain is as many entries as it has buffers, and the
-    /// three quarters left hold the largest request `init` offers with room
-    /// to spare.
+    /// How many entries of a queue of `size` the waiters may hold between them:
+    /// a quarter of the ring. A chain counts as many entries as it has buffers,
+    /// in an indirect table too, because the driver uses the descriptor table
+    /// whenever it cannot allocate an indirect one. The three quarters left
+    /// hold the largest request `init` offers with room to spare.
     fn cap(size: u16) -> usize {
         usize::from(size / 4)
     }
@@ -569,6 +568,12 @@ fn clock_with_sleep() -> std::time::Duration {
     unsafe { libc::clock_gettime(CLOCK, &mut now) };
     std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
+
+/// The `VIRTIO_RING_F_INDIRECT_DESC` feature bit, which lets the guest put a
+/// request's descriptors in a table of its own.
+///
+/// A request then takes one entry of the queue, whatever it carries.
+const F_INDIRECT_DESC: u64 = 1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_INDIRECT_DESC;
 
 /// Listings paged through with fh 0 that the device keeps at once.
 const FH0_LISTINGS_MAX: usize = 64;
@@ -2603,6 +2608,8 @@ impl VirtioFs {
         }
     }
 
+    /// Serves FUSE_INIT, which settles the protocol version, the feature flags
+    /// and the largest request with the guest.
     fn init(&self, input: &[u8]) -> Result<Vec<u8>, i32> {
         let major = get_u32(input, 0).ok_or(EINVAL)?;
         let minor = get_u32(input, 4).ok_or(EINVAL)?;
@@ -2661,10 +2668,12 @@ impl VirtioFs {
         // entries of headers, so a request may take the whole ring, and then
         // one parked lock waiter leaves it nowhere to go: a holder writing a
         // megabyte under its lock would wait for the waiter, which waits for
-        // it. What is offered fits beside the waiters' quarter instead. The
-        // queues are ready before the mount sends INIT, both at the size this
-        // device advertises; the smaller is the safe one should they differ.
-        // With no queue ready, INIT offers the full size.
+        // it. What is offered fits beside the waiters' quarter instead, also
+        // for a request the driver lays out in the descriptor table because it
+        // could not allocate an indirect one. The queues are ready before the
+        // mount sends INIT, both at the size this device advertises; the
+        // smaller is the safe one should they differ. With no queue ready, INIT
+        // offers the full size.
         const FUSE_HEADER_OVERHEAD: u32 = 4;
         let ring = self
             .queues
@@ -6389,7 +6398,7 @@ impl virtio::Device for VirtioFs {
     }
 
     fn features(&self) -> u64 {
-        0
+        F_INDIRECT_DESC
     }
 
     fn queue_max_sizes(&self) -> &[u16] {
@@ -8035,7 +8044,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::devices::virtio::mmio::testing::{self, Rings};
-    use crate::devices::virtio::{Device as _, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+    use crate::devices::virtio::{
+        Device as _, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+    };
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
@@ -15263,6 +15274,59 @@ mod tests {
         mem.read(out + OUT_HEADER_LEN as u64, &mut got).unwrap();
         assert_eq!(&got, b"hello");
         assert!(dev.state.is_raised());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Linux lays a request out in an indirect table when the device offers
+    // `VIRTIO_RING_F_INDIRECT_DESC`.
+    #[test]
+    fn request_in_an_indirect_table_is_served() {
+        let (dir, mut dev) = fixture_with_access(true);
+        assert_ne!(
+            dev.features() & (1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_INDIRECT_DESC),
+            0
+        );
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x10000)]);
+        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let (in_buf, out, table) = (base + 0x1000, base + 0x2000, base + 0x3000);
+        set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
+
+        let mut req = fuse_in_header(80, READ, 0x1234, node);
+        let mut args = vec![0u8; 40];
+        args[0..8].copy_from_slice(&fh.to_le_bytes());
+        args[16..20].copy_from_slice(&5u32.to_le_bytes());
+        req.extend_from_slice(&args);
+        mem.write(in_buf, &req).unwrap();
+        write_desc(
+            &mem,
+            table,
+            0,
+            in_buf,
+            req.len() as u32,
+            VIRTQ_DESC_F_NEXT,
+            1,
+        );
+        write_desc(
+            &mem,
+            table,
+            1,
+            out,
+            OUT_HEADER_LEN as u32 + 5,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        );
+        write_desc(&mem, desc, 0, table, 2 * 16, VIRTQ_DESC_F_INDIRECT, 0);
+        notify_head(&mut dev, &mem, avail, 0);
+
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
+        let mut got = [0u8; 5];
+        mem.read(out + OUT_HEADER_LEN as u64, &mut got).unwrap();
+        assert_eq!(&got, b"hello");
         let _ = fs::remove_dir_all(dir);
     }
 

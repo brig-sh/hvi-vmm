@@ -473,10 +473,11 @@ can reach it as one interrupt.
   agent socket and every connection. See [The vsock worker](#the-vsock-worker).
 - **virtio-fs** (`devices/virtio/fs/`, id 26) has one device per export, each
   with a hiprio and a request queue. On macOS (`fs/server.rs`) the VMM answers
-  the guest's FUSE messages itself. On Linux (`fs/vhost_user.rs`) the device is
-  the vhost-user frontend of a daemon the caller runs, such as `virtiofsd`. The
-  daemon is handed the rings and the memfd behind guest RAM and serves the
-  requests in its own process. See
+  the guest's FUSE messages itself, and advertises
+  `VIRTIO_RING_F_INDIRECT_DESC`, so a request takes one entry of its queue. On
+  Linux (`fs/vhost_user.rs`) the device is the vhost-user frontend of a daemon
+  the caller runs, such as `virtiofsd`. The daemon is handed the rings and the
+  memfd behind guest RAM and serves the requests in its own process. See
   [storage-and-sharing.md](storage-and-sharing.md).
 
 A write of 0 to a device's STATUS register resets it: every queue returns to its
@@ -629,17 +630,18 @@ Every in-process device walks its descriptor chains through `DescriptorChain`,
 which ends after as many descriptors as the largest size its queue takes, those
 of an indirect table included, so a cycle runs out of budget. A chain in the
 descriptor table ends at the size the driver programmed. Of the in-process
-devices only virtio-blk offers `VIRTIO_RING_F_INDIRECT_DESC`, and a chain that
-uses a table on another one is followed within the same bound. A chain that
-never reaches a descriptor without NEXT is incomplete. The device completes it
-with a used length of 0, and on a receive queue the frame or packet then goes to
-the next buffer. A receive buffer with less writable room than the device's
-header goes back the same way. The replies to a transmit notification go to the
-receive queue in one pass after the drain. A vsock receive pass returns at most
-a queue's worth of malformed buffers, and the NIC drops a frame once a queue's
-worth has gone back for it. A head outside the ring gets no used entry. A queue
-becomes ready only with its rings aligned and in guest RAM and its avail ring
-not at address 0. Re-programming any queue register makes it not ready again.
+devices, virtio-blk and the macOS virtio-fs offer `VIRTIO_RING_F_INDIRECT_DESC`,
+and a chain that uses a table on another one is followed within the same bound.
+A chain that never reaches a descriptor without NEXT is incomplete. The device
+completes it with a used length of 0, and on a receive queue the frame or packet
+then goes to the next buffer. A receive buffer with less writable room than the
+device's header goes back the same way. The replies to a transmit notification
+go to the receive queue in one pass after the drain. A vsock receive pass
+returns at most a queue's worth of malformed buffers, and the NIC drops a frame
+once a queue's worth has gone back for it. A head outside the ring gets no used
+entry. A queue becomes ready only with its rings aligned and in guest RAM and
+its avail ring not at address 0. Re-programming any queue register makes it not
+ready again.
 
 ## 5. Concurrency and failure
 
