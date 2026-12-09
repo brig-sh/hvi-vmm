@@ -807,7 +807,7 @@ mod tests {
 }
 
 // A litmus test for the used-ring publish in `Queue::add_used`. It models what
-// `run_fs_worker` does on macOS: a host thread that is not the vCPU thread
+// a share's worker does on macOS: a host thread that is not the vCPU thread
 // appends completions to the used ring while the guest is running and consuming
 // that same ring.
 #[cfg(test)]

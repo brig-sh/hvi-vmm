@@ -12,25 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The macOS virtio-fs device behind the transport.
+//! The macOS virtio-fs device behind the transport, and the state it shares
+//! with its worker thread.
 //!
 //! The device has a hiprio queue, one request queue and no DAX window.
 //!
-//! The device holds the queues. A vCPU and the device's worker thread take the
-//! chains off them and serve each with the device's [`Server`].
+//! A request is served by the vCPU that notified its queue when the FUSE
+//! server is free, and by the device's worker otherwise. Either takes the
+//! chain off its queue under the lock of the shared state, serves it with the
+//! server under the server's own lock, and completes it under the first lock
+//! again. A vCPU only tries the server's lock and never waits for it.
 
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
-use std::task::Waker;
+#[cfg(test)]
+use std::os::fd::{AsFd, AsRawFd};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
-use super::server::Server;
+use super::server::{LockAnswer, Request, Server};
+use super::worker::Worker;
 use crate::devices::virtio::mmio::Interrupt;
-use crate::devices::virtio::{self, read_config_bytes, DeviceState, Queue, QUEUE_MAX_SIZE};
+use crate::devices::virtio::{self, read_config_bytes, worker, Queue, QUEUE_MAX_SIZE};
 use crate::memory::GuestRam;
 
-/// How many virtio-fs chains a vCPU services in its own exit before handing the
-/// rest to the device's worker thread.
+/// How many chains of a queue a vCPU serves in its own exit before it leaves
+/// the rest to the device's worker thread.
 ///
 /// A single guest syscall's requests stay on the vCPU, and a deep queue goes to
 /// the worker.
@@ -49,33 +54,197 @@ const TAG_LEN: usize = 36;
 /// The length of the configuration space.
 const CONFIG_LEN: usize = TAG_LEN + 4;
 
+/// The state that a share's device, its worker and the vCPUs have in common.
+pub(super) type Shared = worker::Shared<Active>;
+
+/// The queues of an activated device, and the interrupt they raise.
+pub(super) struct Active {
+    /// The hiprio and request queues, in that order, each `None` when the
+    /// driver did not make it ready.
+    queues: [Option<Queue>; NUM_QUEUES],
+    /// The interrupt a completed request raises.
+    interrupt: Arc<Interrupt>,
+    /// The number of the activation, which tells a session of the FUSE server
+    /// from the one before it.
+    session: u64,
+}
+
+impl Active {
+    /// Returns the number of the activation.
+    pub(super) fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// Returns the size of the smaller ready queue, or 0 with none ready.
+    pub(super) fn ring_size(&self) -> u16 {
+        self.queues
+            .iter()
+            .flatten()
+            .map(Queue::size)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Returns which queues are ready.
+    pub(super) fn ready_queues(&self) -> [bool; NUM_QUEUES] {
+        [self.queues[0].is_some(), self.queues[1].is_some()]
+    }
+}
+
+/// What became of the next chain of a queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Step {
+    /// The chain was served, and is on the used ring unless a reset took the
+    /// queue meanwhile. `releases` says whether it can have released a lock a
+    /// parked request waits for.
+    Served { releases: bool },
+    /// The chain is a lock request that now waits for its lock.
+    Parked,
+    /// The queue has no chain, or is not one of the server's session.
+    Idle,
+}
+
+/// Waits up to [`worker::LAST_PASS_TIMEOUT`] for the worker to serve the
+/// requests the guest left on the queues.
+///
+/// The vCPUs' stop calls it before it takes the queues back, so a request the
+/// guest made just before is still served.
+pub(super) fn wait_for_last_pass(shared: &Shared, ram: &GuestRam) {
+    shared.wait_for_last_pass(
+        |active| {
+            active
+                .queues
+                .iter()
+                .flatten()
+                .any(|queue| !queue.is_empty(ram))
+        },
+        worker::LAST_PASS_TIMEOUT,
+    );
+}
+
+/// Returns the server behind `lock`, whether or not a panic poisoned the lock.
+pub(super) fn lock_server(lock: &Mutex<Server>) -> MutexGuard<'_, Server> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes the next chain off queue `queue_idx` and serves it with `server`.
+///
+/// The chain is popped, parsed and counted in flight under the lock of
+/// `shared`. It is served with that lock released, and completed under it
+/// again. A reset therefore waits for it, and a chain whose queue the reset
+/// took is not completed. A chain of an activation other than the server's
+/// session is left on its queue.
+///
+/// `raise` says whether the interrupt is raised at once for a chain that
+/// reaches the used ring. A caller that passes `false` raises it once for the
+/// chains it served, with [`raise_interrupt`].
+pub(super) fn serve_next(
+    shared: &Shared,
+    server: &mut Server,
+    ram: &GuestRam,
+    queue_idx: usize,
+    raise: bool,
+) -> Step {
+    let session = server.session();
+    let mut state = shared.lock();
+    let Some(queue) = state
+        .active
+        .as_mut()
+        .filter(|active| Some(active.session) == session)
+        .and_then(|active| active.queues[queue_idx].as_mut())
+    else {
+        return Step::Idle;
+    };
+    let size = queue.size();
+    let Some(chain) = queue.pop(ram) else {
+        return Step::Idle;
+    };
+    let head = chain.head_index();
+    let request = Request::parse(ram, chain);
+    shared.begin_call(&mut state);
+    drop(state);
+    let releases = request.as_ref().is_some_and(Request::may_release_lock);
+    let reply = match request {
+        Some(request) => server.serve(ram, queue_idx, size, head, request),
+        // A chain that holds no request is returned with nothing written.
+        None => Some(0),
+    };
+    let mut state = shared.lock();
+    if let (Some(len), Some(active)) = (
+        reply,
+        state
+            .active
+            .as_mut()
+            .filter(|active| Some(active.session) == session),
+    ) {
+        let added = active.queues[queue_idx]
+            .as_mut()
+            .is_some_and(|queue| queue.add_used(ram, head, len));
+        if added && raise {
+            active.interrupt.signal_used_buffer();
+        }
+    }
+    shared.end_call(&mut state);
+    match reply {
+        Some(_) => Step::Served { releases },
+        None => Step::Parked,
+    }
+}
+
+/// Raises the interrupt of the activation `session`, while the device is in
+/// it.
+pub(super) fn raise_interrupt(shared: &Shared, session: Option<u64>) {
+    let state = shared.lock();
+    if let Some(active) = state
+        .active
+        .as_ref()
+        .filter(|active| Some(active.session) == session)
+    {
+        active.interrupt.signal_used_buffer();
+    }
+}
+
+/// Takes the call that answered the parked requests in `answers` out of flight,
+/// after putting them on their used rings.
+///
+/// The requests go on their rings, and the interrupt is raised, while the
+/// device is in the activation `session`.
+pub(super) fn complete_answers(
+    shared: &Shared,
+    ram: &GuestRam,
+    session: Option<u64>,
+    answers: &[LockAnswer],
+) {
+    let mut state = shared.lock();
+    if let Some(active) = state
+        .active
+        .as_mut()
+        .filter(|active| Some(active.session) == session)
+    {
+        let mut added = false;
+        for answer in answers {
+            added |= active.queues[answer.queue_idx]
+                .as_mut()
+                .is_some_and(|queue| queue.add_used(ram, answer.head, answer.len));
+        }
+        if added {
+            active.interrupt.signal_used_buffer();
+        }
+    }
+    shared.end_call(&mut state);
+}
+
 /// A virtio-fs device exporting exactly one canonical host directory.
 pub struct VirtioFs {
     /// The mount tag, zero-padded, which the configuration space holds.
     tag: [u8; TAG_LEN],
-    /// The hiprio and request queues, in that order, each `None` before
-    /// activation, after reset, or when the driver did not make it ready.
-    pub(super) queues: [Option<Queue>; NUM_QUEUES],
-    /// The activation state, with the interrupt once active.
-    pub(super) state: DeviceState,
-    /// The waker of the device's worker thread, or `None` until one is set.
-    waker: Option<Waker>,
-    /// A clone of `waker` when a notify left queue work for the worker, or
-    /// `None` when it left none.
-    pending_wake: Option<Waker>,
-    /// Bitmask of the queues notified since the last drain, with bit `i` set
-    /// for queue `i`.
-    ///
-    /// A bit is a flag rather than a count, so a queue notified twice before a
-    /// drain gets one pass.
-    ///
-    /// The set is a release and the take an acquire, so a drain on another
-    /// thread sees the descriptor table and avail ring the guest wrote before
-    /// the notify. Every access also holds the device mutex, but the orderings
-    /// keep the field sound without it.
-    notified: AtomicU32,
-    /// The FUSE session the chains are served with.
-    server: Server,
+    /// The state the device shares with the vCPUs that serve its requests and
+    /// with its worker.
+    shared: Arc<Shared>,
+    /// The FUSE server.
+    server: Arc<Mutex<Server>>,
+    /// The number of times the driver activated the device.
+    activations: u64,
 }
 
 impl VirtioFs {
@@ -84,7 +253,8 @@ impl VirtioFs {
     ///
     /// # Errors
     ///
-    /// Errors if `tag` is empty, longer than 36 bytes or holds a NUL.
+    /// Errors if `tag` is empty, longer than 36 bytes or holds a NUL, or the
+    /// worker's wake cannot be made.
     pub(crate) fn new(server: Server, tag: &str) -> io::Result<Self> {
         let bytes = tag.as_bytes();
         if bytes.is_empty() || bytes.len() > TAG_LEN || bytes.contains(&0) {
@@ -97,172 +267,32 @@ impl VirtioFs {
         padded[..bytes.len()].copy_from_slice(bytes);
         Ok(Self {
             tag: padded,
-            queues: [None, None],
-            state: DeviceState::Inactive,
-            waker: None,
-            pending_wake: None,
-            notified: AtomicU32::new(0),
-            server,
+            // One wake serves both queues, since the worker serves them in one
+            // pass.
+            shared: Arc::new(Shared::new(1)?),
+            server: Arc::new(Mutex::new(server)),
+            activations: 0,
         })
     }
 
-    /// Sets the waker of the worker thread that serves the queue work a vCPU
-    /// leaves.
-    pub(crate) fn set_waker(&mut self, waker: Waker) {
-        self.waker = Some(waker);
-    }
-
-    /// Returns the FUSE session.
-    pub(crate) fn server(&self) -> &Server {
+    /// Returns the FUSE server.
+    pub(crate) fn server(&self) -> &Arc<Mutex<Server>> {
         &self.server
     }
 
-    /// Takes the queues down and ends the FUSE session.
-    fn end_session(&mut self) {
-        self.queues = [None, None];
-        self.state = DeviceState::Inactive;
-        self.pending_wake = None;
-        self.notified.store(0, Ordering::Release);
-        self.server.end_session();
+    /// Returns the worker that serves the requests in `ram` left to it.
+    pub(crate) fn worker(&self, ram: &Arc<GuestRam>) -> Worker {
+        Worker::new(&self.server, &self.shared, ram)
     }
 
-    /// Flags `queue` as notified, for the next drain to serve.
-    pub(super) fn mark_notified(&self, queue: u16) {
-        if usize::from(queue) < NUM_QUEUES {
-            self.notified.fetch_or(1 << queue, Ordering::Release);
-        }
-    }
-
-    /// Clears and returns the set of queues notified since the last call.
-    fn take_notified(&mut self) -> u32 {
-        self.notified.swap(0, Ordering::Acquire)
-    }
-
-    /// Drains every queue marked notified since the last drain.
+    /// Takes the queues back for the worker to end the session.
     ///
-    /// The worker thread calls it, with the device mutex held, to serve every
-    /// chain on each flagged queue with no budget. A vCPU thread never calls
-    /// it.
-    pub(crate) fn drain_notified(&mut self, mem: &GuestRam) {
-        self.drain_notified_bounded(mem, u16::MAX);
-    }
-
-    /// Drains every flagged queue, servicing at most `budget` chains from
-    /// each. Returns true when work remained, meaning the caller should hand
-    /// the rest to the worker thread instead of finishing it itself. A lock
-    /// waiter left parked counts as work remaining: only the worker can retry
-    /// it on a timer, which a lock a host process holds needs.
-    ///
-    /// This is what lets the vCPU service a shallow queue in its own exit.
-    /// Waking the worker costs a park/unpark and a context switch -- around
-    /// 20us measured -- which is far more than a virtio-fs request against a
-    /// warm local filesystem actually takes (a 4 KiB write is ~7us of host
-    /// time). Handing every request over therefore made small-write workloads
-    /// 2.6x slower than servicing them inline. Deep queues still go to the
-    /// worker, where the handoff is amortised over many requests and the
-    /// overlap with the guest is what matters.
-    pub(super) fn drain_notified_bounded(&mut self, mem: &GuestRam, budget: u16) -> bool {
-        let mask = self.take_notified();
-        let mut served = false;
-        let mut remaining = false;
-        for idx in 0..NUM_QUEUES {
-            if mask & (1 << idx) == 0 {
-                continue;
-            }
-            let (queue_served, queue_remaining) = self.process_queue_bounded(mem, idx, budget);
-            served |= queue_served;
-            if queue_remaining {
-                // Re-flag: the queue still has chains the budget did not
-                // cover, and `take_notified` has already cleared the bit.
-                self.notified.fetch_or(1 << idx, Ordering::Release);
-                remaining = true;
-            }
-        }
-        // After the new chains: a guest holder's unlock or RELEASE was among
-        // them, so its waiter is answered in the pass that released it.
-        let (answered, waiting) = self.retry_lock_waiters(mem);
-        // One raise covers the whole pass, so the guest takes one interrupt for
-        // everything the pass served.
-        if served || answered {
-            self.state.signal_used_buffer();
-        }
-        remaining || waiting
-    }
-
-    /// Repeats every parked SETLKW once, without blocking, and puts the ones
-    /// it answered on their used rings.
-    ///
-    /// Returns whether it answered a waiter, and whether one is still waiting.
-    fn retry_lock_waiters(&mut self, mem: &GuestRam) -> (bool, bool) {
-        if !self.server.has_lock_waiters() {
-            return (false, false);
-        }
-        let ready = [self.queues[0].is_some(), self.queues[1].is_some()];
-        let (answers, waiting) = self.server.retry_lock_waiters(mem, ready);
-        let answered = !answers.is_empty();
-        for answer in answers {
-            self.add_used(mem, answer.queue_idx, answer.head, answer.len);
-        }
-        (answered, waiting)
-    }
-
-    /// Services at most `budget` chains from `queue_idx`.
-    ///
-    /// Returns whether it put a chain on the used ring, and whether the queue
-    /// still has chains available.
-    pub(super) fn process_queue_bounded(
-        &mut self,
-        mem: &GuestRam,
-        queue_idx: usize,
-        budget: u16,
-    ) -> (bool, bool) {
-        // At most a queue's worth per pass.
-        let mut served = false;
-        let size = self.queue_size(queue_idx);
-        for _ in 0..budget.min(size) {
-            let Some(chain) = self.queues[queue_idx]
-                .as_mut()
-                .and_then(|queue| queue.pop(mem))
-            else {
-                break;
-            };
-            let head = chain.head_index();
-            // A chain without a reply yet is a SETLKW parked on a held lock,
-            // which `retry_lock_waiters` completes.
-            if let Some(used) = self.server.serve_chain(mem, queue_idx, size, chain) {
-                served |= self.add_used(mem, queue_idx, head, used);
-            }
-        }
-        let remaining = self.queues[queue_idx]
-            .as_ref()
-            .is_some_and(|queue| !queue.is_empty(mem));
-        (served, remaining)
-    }
-
-    /// Puts chain `head` of queue `queue_idx` on its used ring with `len`
-    /// device-written bytes, and returns whether it did.
-    fn add_used(&mut self, mem: &GuestRam, queue_idx: usize, head: u16, len: u32) -> bool {
-        self.queues[queue_idx]
-            .as_mut()
-            .is_some_and(|queue| queue.add_used(mem, head, len))
-    }
-
-    /// Returns the size of queue `queue_idx`, or 0 when it is not ready.
-    fn queue_size(&self, queue_idx: usize) -> u16 {
-        self.queues[queue_idx].as_ref().map_or(0, Queue::size)
-    }
-
-    /// Tells the server the size of the smaller ready queue, or 0 with none
-    /// ready.
-    pub(super) fn publish_ring_size(&mut self) {
-        let size = self
-            .queues
-            .iter()
-            .flatten()
-            .map(Queue::size)
-            .min()
-            .unwrap_or(0);
-        self.server.set_ring_size(size);
+    /// It returns once no request is in flight, as [`worker::Shared::reset`]
+    /// describes. The worker closes the files the guest left open, so a vCPU
+    /// makes none of those host calls.
+    fn end_activation(&mut self) {
+        self.shared.reset();
+        self.shared.wake(0).signal();
     }
 }
 
@@ -287,6 +317,8 @@ impl virtio::Device for VirtioFs {
         read_config_bytes(&config, offset, data);
     }
 
+    // The worker begins the session of the new activation without waiting for
+    // the driver's first notification.
     fn activate(
         &mut self,
         _ram: &GuestRam,
@@ -294,49 +326,129 @@ impl virtio::Device for VirtioFs {
         queues: Vec<Option<Queue>>,
         interrupt: Arc<Interrupt>,
     ) -> io::Result<()> {
-        if let Ok(queues) = <[Option<Queue>; NUM_QUEUES]>::try_from(queues) {
-            self.queues = queues;
-        }
-        self.publish_ring_size();
-        self.state = DeviceState::Active(interrupt);
+        let queues = <[Option<Queue>; NUM_QUEUES]>::try_from(queues).unwrap_or([None, None]);
+        self.activations += 1;
+        self.shared.activate(Some(Active {
+            queues,
+            interrupt,
+            session: self.activations,
+        }));
+        self.shared.wake(0).signal();
         Ok(())
     }
 
-    // The vCPU is held for the host calls of the chains it serves here, so no
-    // request may make one that blocks.
+    // The vCPU serves up to `INLINE_BUDGET` chains of the queue when the
+    // server is free, and makes their host calls itself. It wakes the worker
+    // for the rest, and for everything when the worker or another vCPU has the
+    // server, or the server's session is not this activation's yet.
     fn notify(&mut self, ram: &GuestRam, queue: u16) {
-        if !self.state.is_active() {
+        let queue_idx = usize::from(queue);
+        if queue_idx >= NUM_QUEUES {
             return;
         }
-        self.mark_notified(queue);
-        if self.drain_notified_bounded(ram, INLINE_BUDGET) {
-            self.pending_wake = self.waker.clone();
+        let mut server = match self.server.try_lock() {
+            Ok(server) => server,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.shared.wake(0).signal();
+                return;
+            }
+        };
+        let session = server.session();
+        let mut served = false;
+        let mut releases = false;
+        for _ in 0..INLINE_BUDGET {
+            match serve_next(&self.shared, &mut server, ram, queue_idx, false) {
+                Step::Served { releases: released } => {
+                    served = true;
+                    releases |= released;
+                }
+                Step::Parked => {}
+                Step::Idle => break,
+            }
+        }
+        // A parked request is retried by the worker, which a request that can
+        // have released its lock wakes.
+        let retry = releases && server.has_lock_waiters();
+        drop(server);
+        if served {
+            raise_interrupt(&self.shared, session);
+        }
+        // The chains past the budget are the worker's, and so is a queue of an
+        // activation whose session the worker has not begun yet.
+        if retry || has_chain(&self.shared, ram, queue_idx) {
+            self.shared.wake(0).signal();
         }
     }
 
     fn reset(&mut self) {
-        self.end_session();
+        self.end_activation();
     }
 
-    fn take_pending_wake(&mut self) -> Option<Waker> {
-        self.pending_wake.take()
-    }
-}
-
-// The tests of the device drive it through the session's own fixtures, which
-// take the server.
-#[cfg(test)]
-impl std::ops::Deref for VirtioFs {
-    type Target = Server;
-
-    fn deref(&self) -> &Server {
-        &self.server
+    // The worker serves the queues from its own wake, which the transport's
+    // refusal of a notification does not reach.
+    fn driver_failed(&mut self) {
+        self.end_activation();
     }
 }
 
+/// Returns whether queue `queue_idx` of an active device has a chain.
+pub(super) fn has_chain(shared: &Shared, ram: &GuestRam, queue_idx: usize) -> bool {
+    let state = shared.lock();
+    state
+        .active
+        .as_ref()
+        .and_then(|active| active.queues[queue_idx].as_ref())
+        .is_some_and(|queue| !queue.is_empty(ram))
+}
+
+// The tests of the queues drive the device with these. They run the worker's
+// serving on the test's thread, and read the server and the interrupt.
 #[cfg(test)]
-impl std::ops::DerefMut for VirtioFs {
-    fn deref_mut(&mut self) -> &mut Server {
-        &mut self.server
+impl VirtioFs {
+    /// Serves the queues as the worker does, and returns whether a SETLKW is
+    /// left parked.
+    pub(super) fn drain_notified(&self, ram: &GuestRam) -> bool {
+        super::worker::ServeContext {
+            server: &self.server,
+            shared: &self.shared,
+            ram,
+        }
+        .serve()
+    }
+
+    /// Returns the server and the shared state, for a thread that serves the
+    /// queues beside the device's own.
+    pub(super) fn serving_parts(&self) -> (Arc<Mutex<Server>>, Arc<Shared>) {
+        (Arc::clone(&self.server), Arc::clone(&self.shared))
+    }
+
+    /// Returns the server, locked.
+    pub(super) fn lock(&self) -> MutexGuard<'_, Server> {
+        lock_server(&self.server)
+    }
+
+    /// Returns whether the device's interrupt is raised.
+    pub(super) fn is_raised(&self) -> bool {
+        let state = self.shared.lock();
+        state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.interrupt.is_raised())
+    }
+
+    /// Returns whether the worker's wake was signaled since the last call.
+    pub(super) fn take_wake(&self) -> bool {
+        let wake = self.shared.wake(0);
+        let mut fd = libc::pollfd {
+            fd: wake.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `fd` is one entry this function owns, and the wake keeps its
+        // descriptor open.
+        let signaled = unsafe { libc::poll(&mut fd, 1, 0) } > 0;
+        wake.clear();
+        signaled
     }
 }

@@ -157,7 +157,8 @@ a `._name` file fails only because the device stores its own mode record on a
 new file and macOS refuses attributes there; a rename onto the name works.
 
 Device nodes are refused. `OPEN` refuses anything that is not a regular file,
-because opening a FIFO under the device mutex blocked the VM.
+because opening one has effects of its own on the host: it wakes a writer that
+waits on a FIFO, and it runs a device's own open handler.
 
 Unix sockets are served from inside the device. The socket inode lives in hvi,
 by path, and never reaches the host filesystem. The guest kernel's own socket

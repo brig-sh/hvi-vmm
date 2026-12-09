@@ -19,10 +19,6 @@ use std::io;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 #[cfg(target_os = "macos")]
-use std::sync::Arc;
-#[cfg(target_os = "macos")]
-use std::task::Wake;
-#[cfg(target_os = "macos")]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -198,13 +194,6 @@ impl WorkerWake {
             "waiting for a worker's wake: cannot be read anymore"
         );
         true
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Wake for WorkerWake {
-    fn wake(self: Arc<Self>) {
-        self.signal();
     }
 }
 
