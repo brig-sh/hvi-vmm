@@ -82,9 +82,8 @@ Every export is one `--fs`, in a comma-separated syntax.
 
 On **macOS** hvi answers the guest's FUSE requests itself, and
 `--fs tag=<tag>,path=<dir>` names the directory. There is no macFUSE mount, no
-block image, no DAX window and no indirect descriptors. `--share-ro <dir> <tag>`
-and `--share-rw <dir> <tag>` are the old form, which still works and prints a
-note.
+block image and no DAX window. `--share-ro <dir> <tag>` and
+`--share-rw <dir> <tag>` are the old form, which still works and prints a note.
 
 On **Linux** the caller runs a vhost-user daemon, such as `virtiofsd`, for each
 export, and passes its socket with `--fs tag=<tag>,socket=<socket>`. hvi is the
