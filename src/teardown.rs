@@ -51,8 +51,8 @@ use crate::poll::{Interest, Poll};
 ///
 /// The waits the stop cannot interrupt are a plugin blocking in `on_request`,
 /// in `on_safepoint` or on a thread it started with `VmHandle::spawn`, a
-/// virtio-fs worker waiting on a host file lock, and a ledger write that blocks
-/// in the kernel.
+/// virtio-fs worker in a host call that does not return, and a ledger write
+/// that blocks in the kernel.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A count of the helper threads that have finished.

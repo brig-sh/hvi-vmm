@@ -13,11 +13,7 @@
 // limitations under the License.
 
 //! The exports of the macOS virtio-fs devices, as [`attach`] builds them, and
-//! the worker thread of each.
-//!
-//! A device's worker serves the requests the vCPUs leave: the chains past a
-//! vCPU's inline budget, and every chain that arrives while the server is
-//! busy. It also begins and ends the FUSE sessions.
+//! the worker thread of each; see [`Worker`].
 
 use std::io;
 use std::path::PathBuf;
@@ -196,17 +192,17 @@ impl Export {
 /// How often the worker retries the SETLKW requests parked on the server, while
 /// any is parked.
 ///
-/// A guest holder's unlock wakes the worker to retry them, so this only bounds
-/// the wait on a lock a host process holds. A tick costs one non-blocking lock
-/// call per waiter.
+/// Whoever serves a guest holder's unlock retries them at once, so this only
+/// bounds the wait on a lock a host process holds. A tick costs one
+/// non-blocking lock call per waiter.
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
-/// The thread that serves the requests of one share that are left to it.
+/// The thread that serves the requests of one share that are deferred to it.
 ///
-/// A vCPU serves a request itself when it finds the server free, so the worker
-/// takes the server's lock for one request at a time, and a vCPU's request is
-/// served between two of the worker's. The worker never takes the transport's
-/// device lock.
+/// The worker takes the server's lock for one request at a time, so a vCPU that
+/// notifies between two of them finds the server free. It makes the host calls
+/// of a slow request with the server unlocked. The worker never takes the
+/// transport's device lock.
 ///
 /// It begins the FUSE session of each activation and ends the one before it,
 /// with the host calls that closing the guest's files takes.
@@ -254,13 +250,17 @@ impl Worker {
         }
     }
 
-    /// Queues the worker's thread in `host`, with its hooks for the vCPUs' stop.
+    /// Queues the worker's thread in `host`, with its hooks for the vCPUs'
+    /// stop.
     ///
     /// The first hook waits for the worker's last pass over the queues, and the
     /// second is [`vcpu_stop_hook`](Self::vcpu_stop_hook).
     fn queue_thread(self, host: &mut HostWork) {
+        let server = Arc::clone(&self.server);
         self.shared
-            .queue_last_pass_wait(host, &self.ram, device::wait_for_last_pass);
+            .queue_last_pass_wait(host, &self.ram, move |shared, ram| {
+                device::wait_for_last_pass(shared, &server, ram)
+            });
         host.on_vcpu_stop(self.vcpu_stop_hook());
         host.spawn("virtio-fs worker", Thread::Vmm, move |stop| self.run(&stop));
     }
@@ -333,6 +333,17 @@ impl ServeContext<'_> {
             let last_pass = self.shared.pending_last_pass();
             self.follow_activation();
             let mut served = false;
+            // The requests deferred to the worker come first, since they are
+            // older than the chains on the queues.
+            for _ in 0..QUEUE_MAX_SIZE {
+                let mut server = device::lock_server(self.server);
+                let step = device::serve_deferred(self.shared, &mut server, self.ram);
+                drop(server);
+                if !self.finish(step) {
+                    break;
+                }
+                served = true;
+            }
             for queue_idx in 0..NUM_QUEUES {
                 // A pass takes at most a queue's worth of chains. The queue is
                 // checked without the server's lock, so a vCPU that notifies
@@ -342,17 +353,25 @@ impl ServeContext<'_> {
                         break;
                     }
                     let mut server = device::lock_server(self.server);
-                    match device::serve_next(self.shared, &mut server, self.ram, queue_idx, true) {
-                        Step::Served { .. } | Step::Parked => served = true,
-                        Step::Idle => break,
+                    let step =
+                        device::serve_next(self.shared, &mut server, self.ram, queue_idx, false);
+                    drop(server);
+                    if !self.finish(step) {
+                        break;
                     }
+                    served = true;
                 }
             }
-            // After the new chains: a guest holder's unlock or RELEASE can be
-            // among them, so its waiter is answered in the pass that released
-            // it.
-            let waiting = self.retry_lock_waiters();
-            if let Some(pass) = last_pass {
+            // The parked lock requests are retried after the chains, since a
+            // guest holder's unlock or RELEASE can be among them.
+            let (waiting, deferred) = {
+                let mut server = device::lock_server(self.server);
+                let waiting = device::retry_lock_waiters(self.shared, &mut server, self.ram);
+                (waiting, server.has_deferred())
+            };
+            // A request deferred to the worker during this pass, from within a
+            // slow request, is served by the next pass, which ends the wait.
+            if let Some(pass) = last_pass.filter(|_| !deferred) {
                 self.shared.end_last_pass(pass);
             }
             if !served {
@@ -361,11 +380,22 @@ impl ServeContext<'_> {
         }
     }
 
-    /// Ends the server's session when the device left the activation it
-    /// belongs to, and begins the session of the activation the device is in.
-    ///
-    /// The session ends with host calls, which the worker makes with the
-    /// server locked and the shared state not.
+    /// Returns whether `step` took a request, after running its slow work with
+    /// the server unlocked.
+    fn finish(&self, step: Step) -> bool {
+        match step {
+            Step::Served | Step::Parked | Step::Deferred => true,
+            // Only a vCPU and the worker between two slow steps get this.
+            Step::Full => false,
+            Step::Slow(pending) => {
+                device::run_slow_request(self.shared, self.server, self.ram, *pending);
+                true
+            }
+            Step::Idle => false,
+        }
+    }
+
+    /// Matches the server's session to the activation the device is in.
     ///
     /// It ends a session whose activation the device left, and begins the
     /// session of the activation the device is in. Ending a session makes host
@@ -398,33 +428,6 @@ impl ServeContext<'_> {
         if server.session().is_some() && server.session() != current {
             server.end_session();
         }
-    }
-
-    /// Repeats every parked SETLKW once, without blocking, and completes the
-    /// ones it answered. Returns whether one is still waiting.
-    ///
-    /// The retry is counted in flight like a request, since it writes replies
-    /// to guest RAM, so a reset waits for it.
-    fn retry_lock_waiters(&self) -> bool {
-        let mut server = device::lock_server(self.server);
-        if !server.has_lock_waiters() {
-            return false;
-        }
-        let session = server.session();
-        let mut state = self.shared.lock();
-        let Some(ready) = state
-            .active
-            .as_ref()
-            .filter(|active| Some(active.session()) == session)
-            .map(device::Active::ready_queues)
-        else {
-            return false;
-        };
-        self.shared.begin_call(&mut state);
-        drop(state);
-        let (answers, waiting) = server.retry_lock_waiters(self.ram, ready);
-        device::complete_answers(self.shared, self.ram, session, &answers);
-        waiting
     }
 }
 

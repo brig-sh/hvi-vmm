@@ -373,8 +373,10 @@ sequenceDiagram
 
 A disk, the NIC and the vsock device serve their queues on a worker thread, as
 the diagram shows. On KVM a queue notification reaches the worker through the
-queue's ioeventfd, with no exit to hvi. A macOS virtio-fs device serves its
-requests on the vCPU thread up to a budget, and leaves the rest to its worker.
+queue's ioeventfd, with no exit to hvi. A macOS virtio-fs device is the
+exception: the vCPU that notified a queue serves the quick requests itself, and
+the device's worker serves the rest. See [The share's
+worker](#the-shares-worker).
 
 Every virtio device sits behind the virtio-mmio transport in
 `devices/virtio/mmio.rs`, which decodes the common registers as virtio 1.2
@@ -613,6 +615,81 @@ activated. It drops every connection when the device is reset, since the agent
 that initializes the device again has never seen them. A client that connects in
 between waits in the socket's backlog.
 
+### The share's worker
+
+A macOS export has a device (`fs/device.rs`), a FUSE server (`fs/server.rs`) and
+one worker thread (`fs/worker.rs`). The other devices leave every request to
+their worker. A share does not, since a guest process that reads a file or walks
+a tree sends one request and sleeps until the reply. A reply from another host
+thread costs that process more than the host call it waited for. The vCPU that
+notified the queue therefore serves up to 8 requests itself, in its exit.
+
+The queues and the interrupt are in a state that the device, the vCPUs and the
+worker share under one lock, held only to take a chain off a queue and to put
+one on the used ring. The server has a lock of its own, which whoever serves a
+request holds for the whole request. A vCPU only tries the server's lock. When
+the worker has it, the vCPU wakes the worker and returns to the guest. The
+worker takes the lock for one request at a time and serves until the queues are
+empty, so a vCPU's request runs between two of the worker's. The transport's
+lock on the device lets one vCPU serve at a time, and a second one that notifies
+the share waits for the first.
+
+A vCPU leaves the requests whose host work can take long to the worker, without
+serving them: FSYNC, FSYNCDIR, SYNCFS, COPY_FILE_RANGE, a FALLOCATE that zeroes
+a range, and a READDIRPLUS whose listing a readahead thread is still preparing.
+The server keeps at most a queue's worth of them. The worker prepares such a
+request under the server's lock, makes the host calls with no lock held, and
+takes the lock again for the reply. The work holds the open files it uses, so
+the guest can release a handle meanwhile. The vCPUs serve the share's other
+requests in the meantime. Before each step of the work, the worker serves the
+quick requests that a vCPU left on the queues. One COPY_FILE_RANGE copies at
+most 64 MiB and returns the count, and the guest asks again for the rest. A
+FALLOCATE zeroes its range 64 MiB at a time, and a SYNCFS syncs the open files
+one at a time, with the server unlocked for each part.
+
+A write that a vCPU serves while such work runs is not held back. While the
+guest's driver waits for the reply to a FALLOCATE that zeroes a range, or to a
+copy, it holds the lock of the file's inode, or of the destination's. Through
+that inode it sends no write into the range and no truncation of the file. The
+exceptions are an OPEN that truncates, which it sends without that lock unless
+the writeback cache is on, and a CREATE that truncates the file through a name
+the guest holds a negative entry for. While such work runs, an OPEN or a CREATE
+that truncates opens its file without truncating it and reads the identity of
+the descriptor. When that is the file being written, the request is left to the
+worker, which serves it after the slow request. Any other file is truncated at
+once, through the descriptor. One that opens for reading alone asks for no
+descriptor to truncate through, and waits for the slow request whatever its
+file. The driver does not protect the source of a copy, so a write to the source
+can land between two parts of the copy.
+
+The worker raises the interrupt for each request it completes, and a vCPU once
+for the requests of its exit. The device does not suppress notifications. The
+guest's driver queues a request that found the ring full and retries it only
+when another request completes, so the device has to see every request the
+driver adds.
+
+A reset or a driver's FAILED takes the queues back, waits for the requests in
+flight and wakes the worker. It does not wait for the rest of a slow request. It
+waits for the step of host work in progress, and for what the worker does with
+the server locked before and after that step, which is the serving of the quick
+requests that wait and the preparing of the next step. A step is a copy of at
+most 64 MiB, the zeroing of 64 MiB of a range, the sync of one file, the sync of
+the export's volume, or a wait of up to 20 ms for a listing. Before each step
+and after it, the worker abandons a request whose activation is over. An
+abandoned request gets no reply, and the rest of its work is not done. The
+worker then ends the FUSE session, with the host calls that closing the guest's
+files takes, and begins the session of the next activation. A reset that the
+VM's stop overtakes still has its session ended, before the worker exits. A
+request served for one activation is never completed into the rings of another.
+
+The vCPUs' stop takes the queues back too, and leaves the session as it is. It
+does not wait for a slow request in progress. The worker abandons that request
+in the same way, and a vCPU that waits in a reset is freed at once.
+
+Before the vCPUs' stop takes the queues back, it waits up to 100 ms for the
+worker to serve the requests the guest already made, as it does for the NIC and
+the vsock device.
+
 ### Used-ring ordering
 
 `Queue::add_used` writes the used element and then stores the index with release
@@ -692,8 +769,9 @@ lock it needs, so it takes those locks with `try_lock`: the lock on the current
 run, the run's outcome, the vCPU table it kicks through and, on macOS, the lock
 a halted vCPU waits under. It skips a kick whose lock is held, and retries the
 lock on the current run until its deadline. The virtio-fs statistics at the stop
-skip a device that is busy or poisoned. A payload is serialized before the
-ledger's lock is taken, so a panic in a plugin's `Serialize` cannot poison it.
+skip a share whose server is busy or poisoned. A payload is serialized before
+the ledger's lock is taken, so a panic in a plugin's `Serialize` cannot poison
+it.
 
 ## 6. The event ledger
 
@@ -729,7 +807,7 @@ how it works.
 | arm64 guest support | `arch/aarch64/`: `loader.rs`, `layout.rs`, `fdt.rs`, `esr.rs`, `psci.rs` |
 | x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs` |
 | Guest memory | `memory/`: `guest.rs`, `shared.rs`, `region.rs`, `io.rs` |
-| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/server.rs`, `fs/budget.rs`, `fs/worker.rs`, `fs/vhost_user.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
+| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/device.rs`, `fs/server.rs`, `fs/budget.rs`, `fs/worker.rs`, `fs/vhost_user.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
 | Host terminal | `terminal/`: `filter.rs`, `raw.rs`, `input.rs` |
 | Confinement | `sandbox/seatbelt.rs` (macOS), `sandbox/seccomp/` (Linux): `mod.rs`, `allowlists.rs`, `selftest.rs` |
 | Extension and observation | `plugin/mod.rs`, `plugin/api.rs`, `hypervisor/guest.rs`, `plugin/builtin.rs`, `events.rs`, `examples/watch_guest.rs` |
