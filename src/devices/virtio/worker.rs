@@ -32,7 +32,7 @@ pub(in crate::devices::virtio) const LAST_PASS_TIMEOUT: Duration = Duration::fro
 /// `A` is what an activation hands the worker: the device's queues and the
 /// interrupt they raise.
 ///
-/// A worker with calls in flight outside the lock counts them with
+/// Calls in flight outside the lock are counted with
 /// [`begin_call`](Self::begin_call) and [`end_call`](Self::end_call), and
 /// [`reset`](Self::reset) waits for them. A worker with none asks nothing of a
 /// reset, and a device whose guest may leave it work asks the worker for a last
@@ -62,8 +62,8 @@ pub(crate) struct State<A> {
     pub(in crate::devices::virtio) active: Option<A>,
     /// The sink the worker also feeds, when a plugin installed one.
     pub(in crate::devices::virtio) sink: Option<Arc<dyn IoSink>>,
-    /// The number of calls a worker began with [`Shared::begin_call`] and has
-    /// not ended with [`Shared::end_call`].
+    /// The number of calls begun with [`Shared::begin_call`] and not ended with
+    /// [`Shared::end_call`].
     in_flight: u32,
     /// The records the worker captured that are not in the ledger yet.
     pub(in crate::devices::virtio) events: Vec<CapturedEvent>,
@@ -142,11 +142,11 @@ impl<A> Shared<A> {
 
     /// Takes back what the activation handed over.
     ///
-    /// It returns once no call is in flight or the vCPUs have stopped. The
-    /// worker completes a call in flight only while the device is active, so
-    /// once none is in flight, nothing of the reset device reaches guest RAM or
-    /// a used ring. When the vCPUs' stop ends the wait instead,
-    /// [`stop`](Self::stop) describes what still reaches guest RAM.
+    /// It returns once no call is in flight or the vCPUs have stopped. A call
+    /// in flight is completed only while the device is active, so once none is
+    /// in flight, nothing of the reset device reaches guest RAM or a used ring.
+    /// When the vCPUs' stop ends the wait instead, [`stop`](Self::stop)
+    /// describes what still reaches guest RAM.
     pub(in crate::devices::virtio) fn reset(&self) {
         let mut state = self.lock();
         state.active = None;
@@ -254,10 +254,19 @@ impl<A> Shared<A> {
     /// takes. A call in flight that writes guest RAM still does so after the
     /// reset returns, while the VM is ending.
     pub(in crate::devices::virtio) fn stop(&self) {
+        drop(self.take_at_stop());
+    }
+
+    /// Returns what [`stop`](Self::stop) takes back, or `None` when the device
+    /// was not active or the vCPUs had stopped already.
+    ///
+    /// It stops the device as `stop` does.
+    pub(in crate::devices::virtio) fn take_at_stop(&self) -> Option<A> {
         let mut state = self.lock();
         state.stopped = true;
-        state.active = None;
+        let active = state.active.take();
         self.idle.notify_all();
+        active
     }
 
     /// Counts one more call in flight, under the lock `state` was returned by.

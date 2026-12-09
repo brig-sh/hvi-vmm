@@ -633,19 +633,9 @@ impl<D: virtio::Device> Transport<D> {
     }
 
     /// Returns the result of `serve` run on the device.
-    ///
-    /// The thread the device left queue work to is woken once the device lock
-    /// is released.
     fn access_device<R>(&self, serve: impl FnOnce(&mut D, &GuestRam) -> R) -> R {
-        let (served, wake) = {
-            let mut device = self.device.lock().unwrap();
-            let served = serve(&mut device, &self.ram);
-            (served, device.take_pending_wake())
-        };
-        if let Some(waker) = wake {
-            waker.wake();
-        }
-        served
+        let mut device = self.device.lock().unwrap();
+        serve(&mut device, &self.ram)
     }
 }
 
@@ -989,7 +979,30 @@ mod tests {
     use super::testing::{self, Driver, Rings};
     use super::*;
     use crate::devices::bus::Device as _;
-    use crate::devices::virtio::{read_config_bytes, DeviceState, Queue};
+    use crate::devices::virtio::{read_config_bytes, Queue};
+
+    /// The activation state of a device, with the interrupt it raises while active.
+    enum DeviceState {
+        /// The state from build or reset until a successful activation.
+        Inactive,
+        /// The state after a successful activation, with the interrupt the device
+        /// raises.
+        Active(Arc<Interrupt>),
+    }
+
+    impl DeviceState {
+        /// Returns whether the device serves its queues.
+        fn is_active(&self) -> bool {
+            matches!(self, Self::Active(_))
+        }
+
+        /// Raises a used-buffer notification, when the device is active.
+        fn signal_used_buffer(&self) {
+            if let Self::Active(interrupt) = self {
+                interrupt.signal_used_buffer();
+            }
+        }
+    }
 
     const BASE: u64 = 0x4000_0000;
     /// The feature bits the stub offers besides `VIRTIO_F_VERSION_1`, one in

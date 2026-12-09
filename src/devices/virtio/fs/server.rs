@@ -303,7 +303,7 @@ enum LockCall {
 }
 
 /// A SETLKW `lock` could not answer because another holder has the lock,
-/// carried from `lock` to `serve_chain`, which parks it with its chain.
+/// carried from `lock` to `serve_ready`, which parks it with its chain.
 #[derive(Clone, Copy)]
 struct PendingLock {
     unique: u64,
@@ -313,21 +313,19 @@ struct PendingLock {
 
 /// A SETLKW parked on the server, still owning the chain it arrived in.
 ///
-/// The device never blocks for a lock. Every request runs under the one
-/// device mutex, on the vCPU or on the worker, and a holder inside the guest
-/// gives its lock up through a request on this same device. A blocking lock
-/// call therefore waited for an unlock that could not get past the mutex it
-/// held: one `go vet` contending its module cache lock from two processes
-/// froze a guest for good. A waiter keeps its chain instead, and
-/// `retry_lock_waiters` repeats the call without blocking until it is
-/// answered.
+/// The server never blocks for a lock. Every lock request runs under the
+/// server's lock, on a vCPU or on the worker, and a holder inside the guest
+/// releases its lock through a request on this same device. A blocking lock
+/// call would wait for an unlock that cannot get past the lock it holds. A
+/// waiter keeps its chain instead, and `retry_lock_waiters` repeats the call
+/// without blocking until it is answered.
 ///
 /// Each one keeps its descriptor chain until it is answered, and a ring with no
-/// room for the holder's own unlock is the freeze again with more waiters. So
-/// waiters hold at most [`LockWaiter::cap`] descriptors of a queue, and
-/// `serve_chain` answers the next with `ENOLCK`, the error fcntl(2) gives for
-/// too many locks, which a program can report where a hang cannot be. `init`
-/// sizes the largest request to fit beside them.
+/// room for the holder's own unlock stops the guest the same way. So waiters
+/// hold at most [`LockWaiter::cap`] descriptors of a queue, and `serve_ready`
+/// answers the next with `ENOLCK`, the error fcntl(2) gives for too many locks,
+/// which a program can report where a hang cannot be. `init` sizes the largest
+/// request to fit beside them.
 struct LockWaiter {
     queue_idx: usize,
     head: u16,
@@ -339,6 +337,74 @@ struct LockWaiter {
     unique: u64,
     fh: u64,
     call: LockCall,
+}
+
+/// A request as its chain lays it out in guest RAM.
+pub(super) struct Request {
+    /// The address and length of each buffer the device reads, in order.
+    input: Vec<(u64, u32)>,
+    /// The address and length of each buffer the device writes, in order.
+    output: Vec<(u64, u32)>,
+    /// The request's FUSE opcode.
+    pub(super) opcode: u32,
+}
+
+impl Request {
+    /// Returns the request `chain` holds, or `None` for a chain that is
+    /// incomplete, longer than the largest request or shorter than a FUSE
+    /// header, or that has no writable buffer for a request with a reply.
+    pub(super) fn parse(mem: &GuestRam, mut chain: DescriptorChain<'_>) -> Option<Self> {
+        // Descriptor-lists, not a concatenated buffer: Linux always lays a
+        // request out as header(+small fixed args) in the input descriptors
+        // and any bulk payload in its own descriptor(s), which is what lets
+        // READ/WRITE go straight to/from guest RAM instead of through an
+        // intermediate copy.
+        let mut input: Vec<(u64, u32)> = Vec::new();
+        let mut output: Vec<(u64, u32)> = Vec::new();
+        let mut total_in = 0usize;
+        for descriptor in chain.by_ref() {
+            let segment = (descriptor.addr().0, descriptor.len());
+            if descriptor.is_write_only() {
+                output.push(segment);
+            } else {
+                total_in = total_in.checked_add(descriptor.len() as usize)?;
+                if total_in > MAX_REQUEST {
+                    return None;
+                }
+                input.push(segment);
+            }
+        }
+        if !chain.is_complete() || total_in < IN_HEADER_LEN {
+            return None;
+        }
+        let mut opcode = [0u8; 4];
+        gather(mem, &input, 4, &mut opcode).ok()?;
+        let opcode = u32::from_le_bytes(opcode);
+        // A chain with nothing device-writable is not necessarily malformed.
+        // FORGET and BATCH_FORGET carry no reply, and Linux sends them with
+        // `virtqueue_add_outbuf` -- one out-only descriptor and nothing
+        // writable at all -- on the hiprio queue. Refusing every reply-less
+        // chain therefore discarded every one of them, and `forget` is what
+        // removes entries from `nodes` and `inode_ids` between resets, so
+        // those tables only ever grew for the life of a session.
+        //
+        // Anything that does reply still needs somewhere to put the reply, so
+        // it is refused.
+        if output.is_empty() && !matches!(opcode, FORGET | BATCH_FORGET) {
+            return None;
+        }
+        Some(Self {
+            input,
+            output,
+            opcode,
+        })
+    }
+
+    /// Returns whether serving the request can release a lock a parked SETLKW
+    /// waits for.
+    pub(super) fn may_release_lock(&self) -> bool {
+        matches!(self.opcode, SETLK | SETLKW | RELEASE)
+    }
 }
 
 /// A parked SETLKW that [`Server::retry_lock_waiters`] answered.
@@ -476,7 +542,7 @@ struct ParkedFd {
 
 /// What a handler produced. `Direct` means the handler already placed its
 /// payload in the guest's output descriptors, past the reply header, and
-/// `serve_chain` has nothing left to copy.
+/// `serve_ready` has nothing left to copy.
 enum Reply {
     Buffered(Vec<u8>),
     Direct(usize),
@@ -644,11 +710,11 @@ impl ReadaheadShared {
     }
 }
 
-/// Stops a device's readahead workers without taking the device's lock.
+/// Stops a device's readahead workers without taking the server's lock.
 ///
-/// `boot` stops the workers after the guest has powered off, and the FUSE
-/// worker may still hold the device then, stuck in a host call. Stopping
-/// through the device would wait for it and never reach the deadline that
+/// `boot` stops the workers after the guest has powered off, and the share's
+/// worker may still hold the server then, stuck in a host call. Stopping
+/// through the server would wait for it and never reach the deadline that
 /// reports it.
 pub struct ReadaheadStop(Arc<ReadaheadShared>);
 
@@ -1667,8 +1733,11 @@ pub struct Server {
     cache_policy: CachePolicy,
     /// The guest identity the host user's files carry in this export.
     ids: GuestIds,
-    /// The size of the smaller of the device's ready queues, or 0 while none
-    /// is ready.
+    /// The activation of the device the session belongs to, or `None` between
+    /// two sessions.
+    session: Option<u64>,
+    /// The size of the smaller of that activation's ready queues, or 0 between
+    /// two sessions.
     ring_size: u16,
     /// The nodes the guest looked up, by node id.
     nodes: HashMap<u64, Node>,
@@ -1754,10 +1823,8 @@ pub struct Server {
     /// alone -- so without a counter a regression that disables zero-copy
     /// entirely still passes every behavioural test.
     ///
-    /// Atomic for the same reason as `notified`: a `Cell` is sound only while
-    /// one mutex serializes every caller, and #32 removes that. These are
-    /// diagnostics rather than a synchronisation signal -- nothing reads them
-    /// to decide anything -- so relaxed is enough.
+    /// These are diagnostics rather than a synchronization signal, and nothing
+    /// reads them to decide anything, so relaxed ordering is enough.
     zero_copy_reads: AtomicU64,
     /// How many WRITEs took the zero-copy `pwritev` path, counted as
     /// `zero_copy_reads` is.
@@ -1790,9 +1857,9 @@ pub struct Server {
     /// SETLKW requests waiting for a lock another holder has, oldest first.
     /// See [`LockWaiter`].
     lock_waiters: Vec<LockWaiter>,
-    /// The SETLKW `lock` has just declined to answer. `serve_chain` takes it
-    /// before it returns, with the chain it belongs to; nothing else runs in
-    /// between, since both happen inside one request.
+    /// The SETLKW `lock` has just declined to answer. `serve` takes it before
+    /// it returns, with the chain it belongs to; nothing else runs in between,
+    /// since both happen inside one request.
     lock_to_park: Option<PendingLock>,
 }
 
@@ -1888,6 +1955,7 @@ impl Server {
             writable,
             cache_policy,
             ids: GuestIds::default(),
+            session: None,
             ring_size: 0,
             nodes,
             inode_ids,
@@ -2021,10 +2089,20 @@ impl Server {
         &self.root
     }
 
-    /// Sets the size of the smaller of the device's ready queues, or 0 when
-    /// none is ready.
-    pub(super) fn set_ring_size(&mut self, size: u16) {
-        self.ring_size = size;
+    /// Returns the activation of the device the session belongs to, or `None`
+    /// between two sessions.
+    pub(super) fn session(&self) -> Option<u64> {
+        self.session
+    }
+
+    /// Begins the session of activation `session`, whose smaller ready queue
+    /// has `ring_size` entries, after ending the session before it.
+    pub(super) fn begin_session(&mut self, session: u64, ring_size: u16) {
+        if self.session.is_some() {
+            self.end_session();
+        }
+        self.session = Some(session);
+        self.ring_size = ring_size;
     }
 
     /// Sets the guest identity the host user's files carry in this export.
@@ -2038,9 +2116,10 @@ impl Server {
     /// Open handles, the nodes the guest looked up and the sockets it bound
     /// exist only for the driver that created them, so they are dropped; the
     /// root node stays, since every session starts from `FUSE_ROOT_ID`. Closing
-    /// the handles and removing unlinked tmpfiles touches the host filesystem
-    /// on the vCPU thread, once per reset and bounded by the handle limit.
+    /// the handles and removing unlinked tmpfiles touches the host filesystem,
+    /// once per session and bounded by the handle limit.
     pub(super) fn end_session(&mut self) {
+        self.session = None;
         self.ring_size = 0;
         // The handles are drained first, because removing a tmpfile borrows the
         // whole device to resolve its directory.
@@ -2124,65 +2203,19 @@ impl Server {
         (answers, !self.lock_waiters.is_empty())
     }
 
-    /// Serves one chain of queue `queue_idx`, which has `queue_size` entries,
-    /// and returns the length of its reply, or `None` for a SETLKW that is now
-    /// parked and will be completed later.
-    pub(super) fn serve_chain(
+    /// Serves `request`, which came in the chain `head` of queue `queue_idx`.
+    ///
+    /// The queue has `queue_size` entries. Returns the length of the reply, or
+    /// `None` for a SETLKW that is now parked and will be completed later.
+    pub(super) fn serve(
         &mut self,
         mem: &GuestRam,
         queue_idx: usize,
         queue_size: u16,
-        mut chain: DescriptorChain<'_>,
+        head: u16,
+        request: Request,
     ) -> Option<u32> {
-        let head = chain.head_index();
-        // Descriptor-lists, not a concatenated buffer: Linux always lays a
-        // request out as header(+small fixed args) in the input descriptors
-        // and any bulk payload in its own descriptor(s), which is what lets
-        // READ/WRITE go straight to/from guest RAM below instead of through
-        // an intermediate copy.
-        let mut input: Vec<(u64, u32)> = Vec::new();
-        let mut output: Vec<(u64, u32)> = Vec::new();
-        let mut total_in = 0usize;
-        for descriptor in chain.by_ref() {
-            let segment = (descriptor.addr().0, descriptor.len());
-            if descriptor.is_write_only() {
-                output.push(segment);
-            } else {
-                let Some(total) = total_in.checked_add(descriptor.len() as usize) else {
-                    return Some(0);
-                };
-                if total > MAX_REQUEST {
-                    return Some(0);
-                }
-                total_in = total;
-                input.push(segment);
-            }
-        }
-        if !chain.is_complete() {
-            return Some(0);
-        }
-        if total_in < IN_HEADER_LEN {
-            return Some(0);
-        }
-        // A chain with nothing device-writable is not necessarily malformed.
-        // FORGET and BATCH_FORGET carry no reply, and Linux sends them with
-        // `virtqueue_add_outbuf` -- one out-only descriptor and nothing
-        // writable at all -- on the hiprio queue. Refusing every reply-less
-        // chain therefore discarded every one of them, and `forget` is what
-        // removes entries from `nodes` and `inode_ids` between resets, so
-        // those tables only ever grew for the life of a session.
-        //
-        // Read the opcode before deciding. Anything that does reply still
-        // needs somewhere to put the reply, so it is still refused.
-        if output.is_empty() {
-            let mut opcode = [0u8; 4];
-            if gather(mem, &input, 4, &mut opcode).is_err() {
-                return Some(0);
-            }
-            if !matches!(u32::from_le_bytes(opcode), FORGET | BATCH_FORGET) {
-                return Some(0);
-            }
-        }
+        let Request { input, output, .. } = request;
         let max_out: usize = output.iter().map(|(_, len)| *len as usize).sum();
         match self.handle_fuse_desc(mem, &input, &output, max_out) {
             Reply::Direct(n) => Some(n as u32),
@@ -2238,9 +2271,9 @@ impl Server {
         copied as u32
     }
 
-    /// Descriptor-aware dispatch, called from `serve_chain`. Every opcode other
-    /// than READ/WRITE, and any READ/WRITE that does not fit the direct path,
-    /// ends up here gathered into one request buffer, which is handed to
+    /// Descriptor-aware dispatch, called from `serve`. Every opcode other than
+    /// READ/WRITE, and any READ/WRITE that does not fit the direct path, ends
+    /// up here gathered into one request buffer, which is handed to
     /// `handle_fuse`. The tests of the handlers call `handle_fuse` directly
     /// with no `GuestRam` at all.
     ///
@@ -3258,6 +3291,10 @@ impl Server {
         read_link_at(dirfd, &name)
     }
 
+    /// Serves OPEN of `node`, or OPENDIR when `directory`.
+    ///
+    /// Only a regular file or a directory is opened. A node whose name is gone
+    /// is opened through a handle the guest still holds.
     fn open(&mut self, node: u64, input: &[u8], directory: bool) -> Result<Vec<u8>, i32> {
         let flags = get_u32(input, 0).ok_or(EINVAL)?;
         let open_flags = get_u32(input, 4).ok_or(EINVAL)?;
@@ -3311,7 +3348,7 @@ impl Server {
             // refers to cannot be swapped.
             //
             // `host_open_flags` also passes O_NONBLOCK, so a FIFO that does get
-            // here comes back at once rather than stopping the VM.
+            // here comes back at once rather than stalling the share.
             let (file, attrs) = match reused {
                 Some(reused) => {
                     // Parked descriptors are only ever taken from a successful
@@ -4118,6 +4155,10 @@ impl Server {
         Ok(Vec::new())
     }
 
+    /// Serves GETLK, SETLK and SETLKW, for POSIX locks and for flock.
+    ///
+    /// No host call blocks. A SETLKW on a held lock is parked; see
+    /// [`LockWaiter`].
     fn lock(&mut self, input: &[u8], opcode: u32, unique: u64) -> Result<Vec<u8>, i32> {
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let start = get_u64(input, 16).ok_or(EINVAL)?;
@@ -4169,7 +4210,7 @@ impl Server {
         match opcode {
             GETLK => {}
             // Both non-blocking, as the flock branch: SETLKW parks on a held
-            // lock instead of waiting under the device mutex.
+            // lock instead of waiting under the server's lock.
             SETLK | SETLKW => {
                 let call = LockCall::Posix(host_lock);
                 return self.settle_lock(fh, unique, call, opcode == SETLKW);
@@ -4202,7 +4243,7 @@ impl Server {
 
     /// Makes one non-blocking lock call for a SETLK or SETLKW. A lock another
     /// holder has fails a SETLK with EAGAIN and parks a SETLKW: the request is
-    /// left in `lock_to_park` for `serve_chain`, and the empty reply here is
+    /// left in `lock_to_park` for `serve_ready`, and the empty reply here is
     /// not sent.
     fn settle_lock(
         &mut self,
@@ -6059,9 +6100,9 @@ fn unlink_at(dirfd: BorrowedFd<'_>, name: &CStr, directory: bool) -> Result<(), 
 /// to be the case.
 ///
 /// `O_NONBLOCK` is not optional. Opening a FIFO blocks until the other end is
-/// opened, and this call happens with the device mutex held, so without it a
-/// guest could stop the VM by asking for the attributes of a pipe it never
-/// opens.
+/// opened, and this call runs with the share's server locked, often on a vCPU.
+/// Without it, a guest could stall its share and that vCPU by asking for the
+/// attributes of a pipe it never opens.
 #[cfg(target_os = "macos")]
 fn open_entry_nofollow(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd, i32> {
     note_host_op();
@@ -6649,10 +6690,10 @@ fn host_open_flags(flags: u32, create: bool) -> io::Result<i32> {
     // The final component must be the inode the guest looked up, never a host
     // symlink followed behind the guest VFS's back.
     host_flags |= libc::O_NOFOLLOW;
-    // Opening a FIFO waits for the other end, and this call can run on the
-    // vCPU thread with the device mutex held, so a wait here stops the VM
-    // rather than the caller (#32). Only a regular file is ever handed back
-    // to the guest, and on a regular file this flag changes nothing.
+    // Opening a FIFO waits for the other end, and this call can run on a vCPU
+    // with the share's server locked, so a wait here stalls that vCPU and the
+    // share. Only a regular file is ever handed back to the guest, and on a
+    // regular file this flag changes nothing.
     host_flags |= libc::O_NONBLOCK;
     // A descriptor opened on the guest's behalf must not survive into any
     // process this one spawns. OpenOptions did this for us.
@@ -7826,16 +7867,16 @@ mod tests {
     // is exactly where std's accessors belong.
     use std::os::unix::fs::MetadataExt as _;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::task::{Wake, Waker};
+
     use std::time::{Duration, Instant};
 
     use crate::devices::virtio::fs::device::{VirtioFs, INLINE_BUDGET};
+    use crate::devices::virtio::fs::worker::ServeContext;
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
-        Device as _, DeviceState, QUEUE_MAX_SIZE, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT,
-        VIRTQ_DESC_F_WRITE,
+        Device as _, QUEUE_MAX_SIZE, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
     };
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
@@ -9726,13 +9767,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Asking for a FIFO's attributes must not hang the device.
-    ///
-    /// Opening a FIFO blocks until the other end is opened, and this happens
-    /// with the device mutex held, so without O_NONBLOCK a guest could stop
-    /// the VM by asking about a pipe nobody opens. The `open` handler refuses
-    /// FIFOs for exactly this reason; the attribute path opens them, so it
-    /// carries the flag instead.
+    // Opening a FIFO blocks until the other end is opened. The attribute path
+    // opens it with the share's server locked, often on a vCPU, so it passes
+    // O_NONBLOCK, and a guest that asks about a pipe nobody opens cannot stall
+    // its share and that vCPU.
     #[test]
     fn a_fifos_attributes_do_not_block_the_device() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -12397,11 +12435,11 @@ mod tests {
     /// seconds for it. The drain this guards used to block for as long as
     /// the lock was held, which with a guest holder was forever, so a drain
     /// that does not come back is the defect and not a slow machine.
-    fn drain_or_hang(mut dev: VirtioFs, mem: &Arc<GuestRam>) -> (VirtioFs, bool) {
+    fn drain_or_hang(dev: VirtioFs, mem: &Arc<GuestRam>) -> (VirtioFs, bool) {
         let mem = Arc::clone(mem);
         let (send, recv) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let remaining = dev.drain_notified_bounded(&mem, u16::MAX);
+            let remaining = dev.drain_notified(&mem);
             let _ = send.send((dev, remaining));
         });
         recv.recv_timeout(std::time::Duration::from_secs(5))
@@ -12428,7 +12466,6 @@ mod tests {
         let mut req = fuse_in_header(88, SETLKW, 0x77, node);
         req.extend_from_slice(&whole_file_write_lock(waiter, flock));
         queue_chain(&mem, desc, avail, 0, base + 0x1000, out, &req);
-        dev.mark_notified(REQ_QUEUE);
 
         let (dev, remaining) = drain_or_hang(dev, &mem);
         assert!(
@@ -12440,11 +12477,8 @@ mod tests {
             0,
             "the waiter has no reply yet"
         );
-        assert!(dev.has_lock_waiters());
-        assert!(
-            !dev.state.is_raised(),
-            "nothing completed, so nothing to raise"
-        );
+        assert!(dev.lock().has_lock_waiters());
+        assert!(!dev.is_raised(), "nothing completed, so nothing to raise");
         (dev, mem, (desc, avail, used), out)
     }
 
@@ -12478,7 +12512,7 @@ mod tests {
         );
         assert_eq!(get_u32(&out, 4), Some(0), "the holder takes the flock");
 
-        let (mut dev, mem, (desc, avail, used), out) = park_a_setlkw(dev, waiter, node, true);
+        let (dev, mem, (desc, avail, used), out) = park_a_setlkw(dev, waiter, node, true);
 
         // The holder closes the file, which is how a flock is given up.
         let mut release = vec![0u8; 24];
@@ -12488,9 +12522,8 @@ mod tests {
         req.extend_from_slice(&release);
         let base = 0x4000_0000u64;
         queue_chain(&mem, desc, avail, 1, base + 0x1400, base + 0x8400, &req);
-        dev.mark_notified(REQ_QUEUE);
 
-        let remaining = dev.drain_notified_bounded(&mem, u16::MAX);
+        let remaining = dev.drain_notified(&mem);
         assert!(!remaining, "no waiter is left once the lock is taken");
         assert_eq!(
             mem.read_u16(used + 2).unwrap(),
@@ -12502,8 +12535,8 @@ mod tests {
             (0, 0x77),
             "the waiter got its lock, under its own unique"
         );
-        assert!(!dev.has_lock_waiters());
-        assert!(dev.state.is_raised());
+        assert!(!dev.lock().has_lock_waiters());
+        assert!(dev.is_raised());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -12524,24 +12557,24 @@ mod tests {
         );
         assert_eq!(get_u32(&out, 4), Some(0));
 
-        let (mut dev, mem, (_, _, used), out) = park_a_setlkw(dev, waiter, node, false);
+        let (dev, mem, (_, _, used), out) = park_a_setlkw(dev, waiter, node, false);
 
         // Still held: a tick changes nothing.
         dev.drain_notified(&mem);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
-        assert!(dev.has_lock_waiters());
+        assert!(dev.lock().has_lock_waiters());
 
         let mut unlock = whole_file_write_lock(holder, false);
         unlock[32..36].copy_from_slice(&LINUX_F_UNLCK.to_le_bytes());
-        let out_unlock = dev.handle_fuse(&request(SETLK, node, &unlock), 4096);
+        let out_unlock = dev.lock().handle_fuse(&request(SETLK, node, &unlock), 4096);
         assert_eq!(get_u32(&out_unlock, 4), Some(0));
 
         dev.drain_notified(&mem);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
         assert_eq!(reply_at(&mem, out), (0, 0x77));
-        assert!(!dev.has_lock_waiters());
+        assert!(!dev.lock().has_lock_waiters());
         assert!(
-            dev.handles[&waiter].locked,
+            dev.lock().handles[&waiter].locked,
             "a lock taken on retry marks the handle like one taken at once"
         );
         let _ = fs::remove_dir_all(dir);
@@ -12562,15 +12595,15 @@ mod tests {
             0
         );
 
-        let (mut dev, mem, (_, _, used), out) = park_a_setlkw(dev, waiter, node, true);
+        let (dev, mem, (_, _, used), out) = park_a_setlkw(dev, waiter, node, true);
 
         dev.drain_notified(&mem);
-        assert!(dev.has_lock_waiters(), "still held on the host");
+        assert!(dev.lock().has_lock_waiters(), "still held on the host");
         drop(host);
         dev.drain_notified(&mem);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
         assert_eq!(reply_at(&mem, out), (0, 0x77));
-        assert!(!dev.has_lock_waiters());
+        assert!(!dev.lock().has_lock_waiters());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -12614,9 +12647,8 @@ mod tests {
                 &req,
             );
         }
-        dev.mark_notified(REQ_QUEUE);
 
-        let (mut dev, _) = drain_or_hang(dev, &mem);
+        let (dev, _) = drain_or_hang(dev, &mem);
         assert_eq!(
             mem.read_u16(used + 2).unwrap(),
             1,
@@ -12627,12 +12659,14 @@ mod tests {
             (-ENOLCK, 0x72),
             "the third is refused, not parked"
         );
-        assert!(dev.has_lock_waiters());
+        assert!(dev.lock().has_lock_waiters());
 
         let mut release = vec![0u8; 24];
         release[0..8].copy_from_slice(&holder.to_le_bytes());
         release[12..16].copy_from_slice(&FUSE_RELEASE_FLOCK_UNLOCK.to_le_bytes());
-        let out = dev.handle_fuse(&request(RELEASE, node, &release), 4096);
+        let out = dev
+            .lock()
+            .handle_fuse(&request(RELEASE, node, &release), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
         dev.drain_notified(&mem);
         assert_eq!(
@@ -12642,7 +12676,7 @@ mod tests {
         );
         assert_eq!(reply_at(&mem, outs[0]), (0, 0x70));
         assert!(
-            dev.has_lock_waiters(),
+            dev.lock().has_lock_waiters(),
             "the second still waits on the first"
         );
         let _ = fs::remove_dir_all(dir);
@@ -12687,9 +12721,8 @@ mod tests {
                 &req,
             );
         }
-        dev.mark_notified(REQ_QUEUE);
 
-        let (mut dev, _) = drain_or_hang(dev, &mem);
+        let (dev, _) = drain_or_hang(dev, &mem);
         assert_eq!(
             mem.read_u16(used + 2).unwrap(),
             1,
@@ -12700,17 +12733,22 @@ mod tests {
             (0, 0x81),
             "the second asked once the first let go"
         );
-        assert!(dev.has_lock_waiters(), "the first waits for the second");
+        assert!(
+            dev.lock().has_lock_waiters(),
+            "the first waits for the second"
+        );
 
         let mut release = vec![0u8; 24];
         release[0..8].copy_from_slice(&b.to_le_bytes());
         release[12..16].copy_from_slice(&FUSE_RELEASE_FLOCK_UNLOCK.to_le_bytes());
-        let out = dev.handle_fuse(&request(RELEASE, node, &release), 4096);
+        let out = dev
+            .lock()
+            .handle_fuse(&request(RELEASE, node, &release), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
         dev.drain_notified(&mem);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
         assert_eq!(reply_at(&mem, outs[0]), (0, 0x80));
-        assert!(!dev.has_lock_waiters());
+        assert!(!dev.lock().has_lock_waiters());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -12725,7 +12763,9 @@ mod tests {
         let mem = GuestRam::from_ranges(&[(base, 0x20000)]);
         let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 256, base, base + 0x1000, base + 0x2000);
-        let out = dev.handle_fuse(&request(INIT, 0, &init_payload_offering_everything()), 4096);
+        let out = dev
+            .lock()
+            .handle_fuse(&request(INIT, 0, &init_payload_offering_everything()), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
         assert_eq!(
             get_u16(&out, OUT_HEADER_LEN + 28),
@@ -12747,9 +12787,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir2);
     }
 
-    /// A reset takes the queues down, and the parked chains with them. One
-    /// left behind would complete into a ring the rebooted guest laid out
-    /// anew.
+    // A reset takes the queues back, and the worker drops the parked chains
+    // with the session. One left behind would complete into a ring the rebooted
+    // guest laid out anew.
     #[test]
     fn a_reset_drops_the_parked_lock_waiters() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -12764,14 +12804,42 @@ mod tests {
         assert_eq!(get_u32(&out, 4), Some(0));
 
         let (mut dev, mem, (_, _, used), _) = park_a_setlkw(dev, waiter, node, true);
+        dev.take_wake();
         dev.reset();
-        assert!(!dev.has_lock_waiters());
+        assert!(dev.take_wake(), "the reset wakes the worker");
         dev.drain_notified(&mem);
+        assert!(!dev.lock().has_lock_waiters());
         assert_eq!(
             mem.read_u16(used + 2).unwrap(),
             0,
             "nothing completes after a reset"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The worker can find the device activated again before it has looked at
+    // the reset in between. It still ends the session first, so a request
+    // parked in the old one reaches no ring of the new one.
+    #[test]
+    fn activation_right_after_a_reset_begins_a_new_session() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let holder = open_rw(&mut dev, node);
+        let waiter = open_rw(&mut dev, node);
+        let out = dev.handle_fuse(
+            &request(SETLK, node, &whole_file_write_lock(holder, true)),
+            4096,
+        );
+        assert_eq!(get_u32(&out, 4), Some(0));
+
+        let (mut dev, mem, (desc, avail, used), _) = park_a_setlkw(dev, waiter, node, true);
+        dev.reset();
+        mem.write_u16(avail + 2, 0).unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+        assert!(!dev.lock().has_lock_waiters());
+        assert_eq!(dev.lock().open_handle_count(), 0);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -12791,16 +12859,18 @@ mod tests {
         );
         assert_eq!(get_u32(&out, 4), Some(0));
 
-        let (mut dev, mem, (_, _, used), out) = park_a_setlkw(dev, waiter, node, true);
+        let (dev, mem, (_, _, used), out) = park_a_setlkw(dev, waiter, node, true);
         let mut release = vec![0u8; 24];
         release[0..8].copy_from_slice(&waiter.to_le_bytes());
-        let out_release = dev.handle_fuse(&request(RELEASE, node, &release), 4096);
+        let out_release = dev
+            .lock()
+            .handle_fuse(&request(RELEASE, node, &release), 4096);
         assert_eq!(get_u32(&out_release, 4), Some(0));
 
         dev.drain_notified(&mem);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
         assert_eq!(reply_at(&mem, out), (-EBADF, 0x77));
-        assert!(!dev.has_lock_waiters());
+        assert!(!dev.lock().has_lock_waiters());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -12968,17 +13038,18 @@ mod tests {
     // The direct-path tests below drive a real virtqueue over a `GuestRam`
     // backed by a plain `Vec<u8>`, the same pattern `virtio::net` uses.
     // Everything above this point exercises `handle_fuse` with no guest memory,
-    // which is the buffered path. These tests go through
-    // `mark_notified`/`drain_notified`/`serve_chain` instead, so the READ/WRITE
-    // direct path in `handle_fuse_desc` is what runs.
+    // which is the buffered path. These tests go through the device's `notify`
+    // and the worker's serving instead, so the READ/WRITE direct path in
+    // `handle_fuse_desc` is what runs.
 
     const REQ_QUEUE: u16 = 0;
 
     /// Puts the request queue into `dev`, ready at the given rings and `size`
     /// entries deep.
     ///
-    /// The first call also makes `dev` active, with an interrupt the tests read
-    /// through `DeviceState::is_raised`.
+    /// Each call activates `dev` again, with an interrupt the tests read
+    /// through `VirtioFs::is_raised`, and serves the queues once, so the server
+    /// begins the session of that activation.
     fn set_ready_queue(
         dev: &mut VirtioFs,
         mem: &GuestRam,
@@ -12993,11 +13064,16 @@ mod tests {
             avail_ring: avail,
             used_ring: used,
         };
-        dev.queues[usize::from(REQ_QUEUE)] = Some(testing::ready_queue(QUEUE_MAX_SIZE, rings, mem));
-        if !dev.state.is_active() {
-            dev.state = DeviceState::Active(testing::enabled_interrupt().0);
-        }
-        dev.publish_ring_size();
+        let queue = testing::ready_queue(QUEUE_MAX_SIZE, rings, mem);
+        dev.activate(
+            mem,
+            0,
+            vec![Some(queue), None],
+            testing::enabled_interrupt().0,
+        )
+        .unwrap();
+        // The worker begins the session of the activation.
+        dev.drain_notified(mem);
     }
 
     fn write_desc(
@@ -13016,16 +13092,11 @@ mod tests {
         mem.write_u16(da + 14, next).unwrap();
     }
 
-    /// Publishes `head` as the one available buffer, marks the request queue
-    /// notified, then drains it.
-    ///
-    /// The drain stands in for the one that follows a notify in production, on
-    /// a vCPU or the worker. `marking_a_queue_records_the_index_and_does_no_io`
-    /// tests the first half on its own.
+    /// Publishes `head` as the one available buffer and serves the queue as the
+    /// worker does.
     fn notify_head(dev: &mut VirtioFs, mem: &GuestRam, avail: u64, head: u16) {
         mem.write_u16(avail + 2, 1).unwrap(); // avail.idx
         mem.write_u16(avail + 4, head).unwrap(); // avail.ring[0]
-        dev.mark_notified(REQ_QUEUE);
         dev.drain_notified(mem);
     }
 
@@ -13043,16 +13114,11 @@ mod tests {
         h
     }
 
-    /// FORGET, driven the way a guest actually sends it: one out-only
-    /// descriptor and nothing device-writable.
-    ///
-    /// The test above this one calls `handle_fuse` directly, so it never
-    /// reaches the guard on the queue that discarded the request. This one goes
-    /// through the queue, which is where the defect was: every FORGET was
-    /// dropped, `forget` never ran, and `nodes` and `inode_ids` only ever grew.
-    ///
-    /// The device serves every queue through `serve_chain`, so this is the same
-    /// path a FORGET takes on the hiprio queue Linux sends it on.
+    // The test above this one calls `handle_fuse` directly, so it never reaches
+    // the check in `Request::parse` that refuses a chain with nowhere to put a
+    // reply. This one goes through the queue. The device serves every queue
+    // through `serve`, so this is the same path a FORGET takes on the hiprio
+    // queue Linux sends it on.
     #[test]
     fn forget_arrives_without_a_writable_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -13077,7 +13143,7 @@ mod tests {
         notify_head(&mut dev, &mem, avail, 0);
 
         assert!(
-            !dev.nodes.contains_key(&issue),
+            !dev.lock().nodes.contains_key(&issue),
             "the node survived a FORGET that arrived with no writable descriptor"
         );
         // The descriptor still has to come back, with a zero-length reply.
@@ -13086,16 +13152,19 @@ mod tests {
 
         // A request that does expect a reply is still refused when the guest
         // gives it nowhere to put one, so this is not a blanket relaxation.
-        let before = dev.nodes.len();
+        let before = dev.lock().nodes.len();
         let mut req = fuse_in_header(IN_HEADER_LEN as u32 + 6, LOOKUP, 0xf1, etc);
         req.extend_from_slice(b"issue\0");
         mem.write(in_buf, &req).unwrap();
         write_desc(&mem, desc, 0, in_buf, req.len() as u32, 0, 0);
         mem.write_u16(avail + 2, 2).unwrap();
         mem.write_u16(avail + 6, 0).unwrap();
-        dev.mark_notified(REQ_QUEUE);
         dev.drain_notified(&mem);
-        assert_eq!(dev.nodes.len(), before, "the reply-less LOOKUP was refused");
+        assert_eq!(
+            dev.lock().nodes.len(),
+            before,
+            "the reply-less LOOKUP was refused"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -14786,7 +14855,7 @@ mod tests {
         // The buffered fallback would produce byte-identical output, so assert
         // the fast path was the one that ran.
         assert_eq!(
-            dev.zero_copy_counts().0,
+            dev.lock().zero_copy_counts().0,
             1,
             "READ did not take the zero-copy path"
         );
@@ -14846,7 +14915,7 @@ mod tests {
         assert_eq!(mem.read_u32(out).unwrap(), (OUT_HEADER_LEN + 10) as u32);
         assert_eq!(used_len(&mem, used), (OUT_HEADER_LEN + 10) as u32);
         assert_eq!(
-            dev.zero_copy_counts().0,
+            dev.lock().zero_copy_counts().0,
             1,
             "READ did not take the zero-copy path"
         );
@@ -14927,7 +14996,7 @@ mod tests {
         );
         assert_eq!(mem.read_u32(out).unwrap(), (OUT_HEADER_LEN + 8) as u32);
         assert_eq!(
-            dev.zero_copy_counts().1,
+            dev.lock().zero_copy_counts().1,
             1,
             "WRITE did not take the zero-copy path"
         );
@@ -14988,19 +15057,15 @@ mod tests {
         // The oversized claim must be refused before any `pwritev`, not merely
         // produce an error after one: no zero-copy write may have happened.
         assert_eq!(
-            dev.zero_copy_counts().1,
+            dev.lock().zero_copy_counts().1,
             0,
             "an over-declared WRITE reached the zero-copy path"
         );
         let _ = fs::remove_dir_all(dir);
     }
 
-    // Marking a queue runs no request. It records the queue index for a drain.
-    // `notify` drains up to a budget on the vCPU, and the worker thread
-    // (`run_fs_worker` in `worker.rs`) drains the rest.
-
     #[test]
-    fn marking_a_queue_records_the_index_and_does_no_io() {
+    fn published_chain_is_served_by_the_worker_and_raises_the_interrupt() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("f"), b"hello").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
@@ -15045,30 +15110,12 @@ mod tests {
         mem.write_u16(avail + 2, 1).unwrap(); // avail.idx
         mem.write_u16(avail + 4, 0).unwrap(); // avail.ring[0] = head 0
 
-        dev.mark_notified(REQ_QUEUE);
-
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            0,
-            "marking a queue must not touch the used ring"
-        );
-        assert!(
-            !dev.state.is_raised(),
-            "marking a queue must not raise an interrupt, since no request has run"
-        );
-
-        // The worker's side of the split: draining now must service exactly
-        // the request that was marked.
         dev.drain_notified(&mem);
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            1,
-            "drain_notified should service the marked request"
-        );
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
         let mut got = [0u8; 5];
         mem.read(out + OUT_HEADER_LEN as u64, &mut got).unwrap();
         assert_eq!(&got, b"hello");
-        assert!(dev.state.is_raised());
+        assert!(dev.is_raised());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -15126,56 +15173,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A vCPU services a shallow queue inline and hands a deep one to the
-    /// worker. The budget is what splits the two, so it must service exactly
-    /// that many chains, report that work is left, and re-flag the queue --
-    /// otherwise the remainder is stranded until the guest happens to notify
-    /// again, which for a blocking FUSE call it never will.
-    #[test]
-    fn a_bounded_drain_services_its_budget_and_strands_nothing() {
-        let (dir, mut dev) = fixture_with_access(true);
-        fs::write(dir.join("f"), b"hello").unwrap();
-        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
-        let fh = open_rw(&mut dev, node);
-
-        let base = 0x4000_0000u64;
-        let mem = GuestRam::from_ranges(&[(base, 0x20000)]);
-        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
-        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
-        set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
-
-        const CHAINS: u16 = 4;
-        publish_reads(&mem, (desc, avail), base, node, fh, CHAINS);
-        dev.mark_notified(REQ_QUEUE);
-
-        let remaining = dev.drain_notified_bounded(&mem, 2);
-        assert!(
-            remaining,
-            "a budget below the queue depth must report work left"
-        );
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            2,
-            "a bounded drain must service exactly its budget"
-        );
-
-        // Re-flagged, so the worker picks the rest up without a fresh notify.
-        let remaining = dev.drain_notified_bounded(&mem, u16::MAX);
-        assert!(!remaining, "the second pass should exhaust the queue");
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            CHAINS,
-            "every queued chain must be serviced, none stranded"
-        );
-        for i in 0..CHAINS {
-            let out = base + 0x8000 + u64::from(i) * 0x200;
-            let mut got = [0u8; 5];
-            mem.read(out + OUT_HEADER_LEN as u64, &mut got).unwrap();
-            assert_eq!(&got, b"hello", "chain {i} did not get its reply");
-        }
-        let _ = fs::remove_dir_all(dir);
-    }
-
     /// Publishes `count` independent READ chains of 5 bytes of `fh` on the ring
     /// at `desc` and `avail`.
     ///
@@ -15222,41 +15219,34 @@ mod tests {
         mem.write_u16(avail + 2, count).unwrap();
     }
 
-    /// A waker that counts its wakes.
-    #[derive(Default)]
-    struct CountingWake(AtomicU32);
-
-    impl Wake for CountingWake {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
+    // A vCPU serves a shallow queue in its own exit. The guest waits for the
+    // replies and sends no second notification, so a vCPU that leaves chains
+    // past its budget must wake the worker.
     #[test]
     fn notify_serves_the_budget_and_leaves_the_rest_to_the_worker() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("f"), b"hello").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
         let fh = open_rw(&mut dev, node);
-        let wake = Arc::new(CountingWake::default());
         let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
-        dev.set_waker(Waker::from(Arc::clone(&wake)));
 
         let base = 0x4000_0000u64;
         let mem = GuestRam::from_ranges(&[(base, 0x20000)]);
         // Two descriptors a chain, so the ring of 32 holds every chain below.
         let (desc, avail, used) = (base, base + 0x400, base + 0x600);
         set_ready_queue(&mut dev, &mem, 32, desc, avail, used);
+        // The activation signaled the wake, so the test clears it first.
+        dev.take_wake();
         let chains = INLINE_BUDGET + 2;
         publish_reads(&mem, (desc, avail), base, node, fh, chains);
 
         dev.notify(&mem, REQ_QUEUE);
         assert_eq!(mem.read_u16(used + 2).unwrap(), INLINE_BUDGET);
-        dev.take_pending_wake()
-            .expect("a queue deeper than the budget should leave a wake")
-            .wake();
-        assert_eq!(wake.0.load(Ordering::SeqCst), 1);
-        assert!(dev.take_pending_wake().is_none(), "the wake is taken once");
+        assert!(dev.is_raised());
+        assert!(
+            dev.take_wake(),
+            "a queue deeper than the budget should wake the worker"
+        );
 
         dev.drain_notified(&mem);
         assert_eq!(mem.read_u16(used + 2).unwrap(), chains);
@@ -15264,10 +15254,7 @@ mod tests {
         publish_reads(&mem, (desc, avail), base, node, fh, chains + 1);
         dev.notify(&mem, REQ_QUEUE);
         assert_eq!(mem.read_u16(used + 2).unwrap(), chains + 1);
-        assert!(
-            dev.take_pending_wake().is_none(),
-            "a shallow queue leaves no wake"
-        );
+        assert!(!dev.take_wake(), "a shallow queue wakes no worker");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -15323,8 +15310,9 @@ mod tests {
 
         let stop = Arc::new(AtomicBool::new(false));
 
-        // Stands in for the vCPU thread: publishes one request at a time and
-        // marks the queue notified after each.
+        // Stands in for the vCPU thread. It publishes one request at a time and
+        // notifies the queue after each, and the notify serves the request when
+        // the worker does not have the server.
         let producer = {
             let dev = Arc::clone(&dev);
             let mem = Arc::clone(&mem);
@@ -15332,27 +15320,32 @@ mod tests {
                 for i in 0..REQS {
                     mem.write_u16(avail + 4 + u64::from(i) * 2, i * 2).unwrap();
                     mem.write_u16(avail + 2, i + 1).unwrap(); // avail.idx
-                    dev.lock().unwrap().mark_notified(REQ_QUEUE);
+                    dev.lock().unwrap().notify(&mem, REQ_QUEUE);
                     std::thread::yield_now();
                 }
             })
         };
 
-        // Stands in for the worker thread's drain loop.
+        // Stands in for the worker thread, which serves without the device's
+        // lock.
         let drainer = {
-            let dev = Arc::clone(&dev);
+            let (server, shared) = dev.lock().unwrap().serving_parts();
             let mem = Arc::clone(&mem);
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
+                let serving = ServeContext {
+                    server: &server,
+                    shared: &shared,
+                    ram: &mem,
+                };
                 while !stop.load(Ordering::Relaxed) {
-                    dev.lock().unwrap().drain_notified(&mem);
+                    serving.serve();
                     std::thread::yield_now();
                 }
-                // Stands in for the worker's last pass after its stop. It sees
-                // every notify the producer made, since `producer.join()`
-                // happens before `stop.store` below. A worker without this pass
-                // would strand the requests notified after its last drain.
-                dev.lock().unwrap().drain_notified(&mem);
+                // Stands in for the pass that the wake of the last notify
+                // starts. It sees every notify the producer made, since
+                // `producer.join()` happens before `stop.store` below.
+                serving.serve();
             })
         };
 

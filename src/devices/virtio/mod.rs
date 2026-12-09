@@ -33,7 +33,6 @@ mod worker;
 
 use std::io;
 use std::sync::Arc;
-use std::task::Waker;
 
 #[cfg(target_os = "linux")]
 use vmm_sys_util::eventfd::EventFd;
@@ -128,47 +127,6 @@ pub(crate) trait Device: Send {
     /// [`notify`](Self::notify) no more until a reset. The default does
     /// nothing, which suits a device that serves a queue only from `notify`.
     fn driver_failed(&mut self) {}
-
-    /// Returns the waker of the thread the device left queue work to since the
-    /// last call, or `None` when it left none.
-    ///
-    /// [`notify`](Self::notify) runs with the device locked. A thread woken
-    /// there would start by waiting for that lock, so the device returns its
-    /// waker here instead.
-    fn take_pending_wake(&mut self) -> Option<Waker> {
-        None
-    }
-}
-
-/// The activation state of a device, with the interrupt it raises while active.
-#[cfg(any(test, target_os = "macos"))]
-pub(crate) enum DeviceState {
-    /// The state from build or reset until a successful activation.
-    Inactive,
-    /// The state after a successful activation, with the interrupt the device
-    /// raises.
-    Active(Arc<Interrupt>),
-}
-
-#[cfg(any(test, target_os = "macos"))]
-impl DeviceState {
-    /// Returns whether the device serves its queues.
-    pub(crate) fn is_active(&self) -> bool {
-        matches!(self, Self::Active(_))
-    }
-
-    /// Raises a used-buffer notification, when the device is active.
-    pub(crate) fn signal_used_buffer(&self) {
-        if let Self::Active(interrupt) = self {
-            interrupt.signal_used_buffer();
-        }
-    }
-
-    /// Returns whether the device has a notification pending.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn is_raised(&self) -> bool {
-        matches!(self, Self::Active(interrupt) if interrupt.is_raised())
-    }
 }
 
 /// Fills `data` from the bytes of `config` at `offset`, and with zeros past the
