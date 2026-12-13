@@ -20,7 +20,7 @@ not apply returns a named error rather than "unknown subcommand".
 | `dump-fdt` | aarch64 only | Build the arm64 devicetree and print the layout. No hypervisor needed. |
 | `smoke` | macOS, Apple silicon | The Hypervisor.framework smoke test. `--shm` runs it over shared guest RAM. |
 | `smoke-shm-verify <name> <hex>` | macOS, Apple silicon | The child half of `smoke --shm`. Not for direct use. |
-| `sandbox-selftest` | macOS | Install the Seatbelt profile and probe it. |
+| `sandbox-selftest` | macOS, Windows | Install the Seatbelt profile and probe it, or on Windows probe a fresh AppContainer and then enter the lockdown and probe it. |
 | `seccomp-selftest` | Linux x86-64 and aarch64 | Install the seccomp filters in child processes and probe them. |
 | `version`, `--version`, `-V` | everywhere | Print the version and the VMM core. |
 
@@ -53,11 +53,11 @@ including a typo, silently runs the plain test.
 | `--cmdline <string>` | `earlycon console=ttyAMA0 panic=-1` | Kernel command line. The default is arm64-flavoured on every backend. |
 | `--disk <path>` | none | A writable virtio-blk disk. Repeatable. Each disk takes one of the interrupt lines every virtio device shares. A failure to open, or a lock another hvi holds on the image, fails the boot. |
 | `--disk path=<path>[,readonly=on\|off][,serial=<id>][,poll-max-us=<n>]` | none | The same disk with options. `readonly=on` opens the image `O_RDONLY` and advertises `VIRTIO_BLK_F_RO`. `serial` is what the guest reads from `/sys/block/vdX/serial`, 1 to 20 printable ASCII bytes, `disk<N>` by default with `N` the disk's position. Two disks may not share one. `poll-max-us` is the longest, in microseconds, the disk's worker polls after a request: 32 by default, at most 1000, 0 for no poll. See [storage-and-sharing.md](storage-and-sharing.md#virtio-blk---disk-file-and---disk-pathfile). |
-| `--fs tag=<tag>,path=<dir>[,readonly=on\|off][,cache=auto\|always\|none][,uid=<n>][,gid=<n>]` | none | virtio-fs export of `<dir>`, which hvi serves itself. Writable unless `readonly=on`; `cache` defaults to `auto`; `uid` and `gid` are the guest owner of the host user's files, 0 by default. Repeatable. macOS only. |
+| `--fs tag=<tag>,path=<dir>[,readonly=on\|off][,cache=auto\|always\|none][,uid=<n>][,gid=<n>]` | none | virtio-fs export of `<dir>`, which hvi serves itself. Writable unless `readonly=on`; `cache` defaults to `auto`; `uid` and `gid` are the guest owner of the host user's files, 0 by default. Repeatable. macOS and Windows. |
 | `--fs tag=<tag>,socket=<socket>[,num_queues=<n>][,queue_size=<size>]` | none | virtio-fs export served by the vhost-user daemon listening on `<socket>`, which the caller runs. The defaults are one request queue, at most one per vCPU, and a queue size of 1024, a power of two up to 32768. hvi waits up to 60 s for the socket to accept. Repeatable. Each export takes one of the interrupt lines every virtio device shares: 17 on x86-64, 222 on arm64. Linux only. |
-| `--share-ro <dir> <tag> [cache=…]`, `--share-rw <dir> <tag> [cache=…]` | none | Deprecated: `--fs tag=<tag>,path=<dir>` with `readonly=on` or off. Each prints a note. macOS only. |
+| `--share-ro <dir> <tag> [cache=…]`, `--share-rw <dir> <tag> [cache=…]` | none | Deprecated: `--fs tag=<tag>,path=<dir>` with `readonly=on` or off. Each prints a note. macOS and Windows. |
 | `--fs-uid <N>`, `--fs-gid <N>` | 0 | Deprecated: `uid=` and `gid=` on every `--share-ro`/`--share-rw` export. An `--fs` export keeps its own. Each prints a note. No effect on Linux. |
-| `--max-open-files <N>` | 16384 | The most open files hvi holds for this VM, and the limit `hvi boot` sets for itself; see [Startup output](#startup-output). A host running several VMs keeps their sum under `kern.maxfiles`. No effect on Linux, where a value below 64 is still refused. |
+| `--max-open-files <N>` | 16384 | The most open files hvi holds for this VM, and the limit `hvi boot` sets for itself; see [Startup output](#startup-output). A host running several VMs keeps their sum under `kern.maxfiles`. No effect on Linux, where a value below 64 is still refused. On Windows it bounds the shares' handles alone, since there is no process limit to set. |
 | `--net-stub` | off | The built-in stub stack: answers ARP, ICMP, DNS and DHCP, forwards nothing in either direction. `--net` is a deprecated alias. |
 | `--net-gateway <socket>` | none | Relay to an external gvisor-tap process. |
 | `--net-tap <dev>` | none | Attach to an existing tap. Linux only. |
@@ -140,6 +140,24 @@ hvi: enabling the split irqchip: this host's KVM lacks KVM_CAP_SPLIT_IRQCHIP; --
 ```
 
 Unknown flags are the one class caught before anything prints.
+
+On Windows the Windows Hypervisor Platform backend is exploratory. On Windows
+Server 2025, in a KVM guest with nested virtualization, it boots Linux guests
+with 1, 2 and 4 vCPUs, serves a share, relays gateway frames and serves the
+agent socket. CI runs its unit tests, and no CI runner boots a Windows guest;
+the [Windows backend page](windows-whp.md#1-status) lists what ran.
+`BootConfig::check` refuses, before any guest starts,
+`--fs tag=<tag>,socket=<socket>`, `--net-tap` and `--irqchip kernel`. The
+message names the feature (for a socket export, the virtio-fs tag). `main`
+refuses `--dump-memory` before it boots. `--net-gateway`, `--agent-sock`,
+`--share-ro`, `--share-rw` and `--fs tag=<tag>,path=<dir>` are accepted; the
+shares are served in-process, and the agent socket is an AF_UNIX listener on
+Winsock whose socket file gets a DACL for the user and SYSTEM. Keep the socket
+paths in a directory only you can write, such as one under `%LOCALAPPDATA%`.
+The sandbox default on Windows is the process lockdown in an AppContainer made
+for the run, granted the paths the command line names. `--no-sandbox` leaves
+both off, and `HVI_APPCONTAINER=0` the container alone. `--net` gives the built-in stack, as `--net-stub` does.
+The [Windows backend page](windows-whp.md) says what each refusal is waiting on.
 
 ### Networking precedence
 

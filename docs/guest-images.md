@@ -44,6 +44,14 @@ ls /boot/vmlinuz-*
 Debian and Ubuntu ship a `bzImage` at `/boot/vmlinuz-*`. Pass it directly. The
 `vmlinux` from a kernel build tree also boots.
 
+hvi's own x86-64 kernel is a pinned OCI asset. It is a plain manifest, so no
+`--platform` is needed, and the bzImage lands in a file named `kernel`:
+
+```sh
+oras pull ghcr.io/brig-sh/kernel:amd64-6.12.95@sha256:2971e04828d9f68e123850889610778724a3906e25e22eb0699d3ca57886842e -o kernel-amd64
+ls kernel-amd64   # config  kernel  KVER
+```
+
 ### Building your own
 
 A guest kernel needs the drivers for the devices hvi presents. Build them in,

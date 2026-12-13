@@ -19,12 +19,14 @@ missed.
 
 `tools/gates.sh` runs the CI checks a developer machine can run, in one
 command: `tidy.sh --check` over the crate and `e2e/`, the aarch64 cross-lint,
-the two musl lints, `cargo test`, the e2e workspace's unit tests, `cargo deny
+the two musl lints, the Windows cross-lint, `cargo test`, the e2e workspace's
+unit tests, `cargo deny
 check` over both lockfiles, the workflow and script lint and the spell check.
 `tidy.sh` and the two test runs always run. The rest need something the pinned
 toolchain does not supply (the `aarch64-unknown-linux-gnu`,
-`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` targets,
-`cargo-deny`, `actionlint` plus `shellcheck`, `typos`), so each is skipped when
+`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` and
+`x86_64-pc-windows-msvc` targets, `cargo-deny`, `actionlint` plus `shellcheck`,
+`typos`), so each is skipped when
 it is missing and every skip it probes for is named in the closing line. One
 skip is not counted there: `tidy.sh` drops the comment-reflow pass when the
 pinned nightly is missing, says so on stderr, and `gates.sh` still prints `ok`.
@@ -51,6 +53,25 @@ target.
 The musl lints work the same way, with `x86_64-unknown-linux-musl` and
 `aarch64-unknown-linux-musl`. `tools/gates.sh` runs each cross-lint whose
 target is installed.
+
+The Windows cross-lint checks the WHP backend for `x86_64-pc-windows-msvc`:
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+tools/tidy.sh --check --lint-only --target x86_64-pc-windows-msvc
+```
+
+`tools/gates.sh` skips this lint when the target is absent and names the
+`rustup target add` line in its closing skip list. The Windows unit tests run
+in CI on `windows-latest`; to run them yourself you need a Windows machine:
+
+```sh
+cargo test --lib --bins --target x86_64-pc-windows-msvc
+```
+
+No CI runner boots a Windows guest. A change to the WHP backend or the host
+layer under `cfg(windows)` should also pass `tools/windows-smoke.ps1` on a
+host with WHP enabled; [docs/windows-whp.md](docs/windows-whp.md) says how.
 
 The toolchain is pinned in `rust-toolchain.toml`, so everyone lints against the
 same compiler. `rust-version` in `Cargo.toml` and in `e2e/Cargo.toml` names the
@@ -147,11 +168,14 @@ suites pass (see Releasing below).
   formatting for the whole tree because rustfmt does not evaluate `cfg` and so
   reaches modules that runner cannot build. Then clippy and rustdoc for the
   arm64/KVM backend cross-checked from the same runner, for both Linux
-  backends against musl, and for the hvf backend on `macos-15`, actionlint
+  backends against musl, for the exploratory WHP backend on Windows
+  (`tidy-windows-cross`), and for the hvf
+  backend on `macos-15`, actionlint
   with shellcheck over the workflows, shellcheck over the e2e scripts, and
   `cargo deny check` over the crate's lockfile and the e2e suite's.
-- **build-and-test**: the unit suite on x86 Linux, on `macos-15`, and against
-  musl on x86-64 and arm64 Linux, the e2e workspace's unit tests on x86 Linux,
+- **build-and-test**: the unit suite on x86 Linux, on `macos-15`, on
+  `windows-latest`, and against musl on x86-64 and arm64 Linux, the e2e
+  workspace's unit tests on x86 Linux,
   the two confinement selftests, and then the live boots on the self-hosted
   runners.
 - **test-e2e**: the e2e suite in `e2e/` on the self-hosted x86, arm64/KVM and

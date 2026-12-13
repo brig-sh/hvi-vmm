@@ -21,6 +21,53 @@ files follow it, each in the part named beside it:
   src/devices/virtio/queue.rs the checks on a queue the driver programs
   src/sandbox/seatbelt.rs     the confinement goal, by a different mechanism
 
+Parts of hvi follow OpenVMM (https://github.com/microsoft/openvmm), Copyright
+(c) Microsoft Corporation, licensed under the MIT License. These files follow
+it, each in the part named beside it:
+
+  src/unix_socket/windows.rs                the AF_UNIX stream and listener
+                                            over Winsock (support/unix_socket)
+  src/devices/virtio/fs/host/ntfs/rules.rs  the NTFS name escape table, the LX
+                                            and NT symlink reparse layouts, the
+                                            LX metadata EA buffer (lxutil
+                                            fs.rs, util.rs, xattr.rs) and the
+                                            64-bit file id rule (lxutil
+                                            readdir.rs)
+  src/devices/virtio/fs/host/ntfs/          the volume capability probe, the
+                                            symlink and hard-link creation
+                                            shape and the EA reopen (lxutil)
+  src/terminal/raw/windows.rs               the vectored exception handler
+                                            shape (support/trycopy)
+  src/arch/x86_64/whp/regs.rs               the long-mode entry register
+                                            values (vm/loader)
+  src/arch/x86_64/whp/partition.rs          vCPU creation with the partition,
+                                            partition time suspend across a
+                                            pause (virt_whp lib.rs)
+
+The MIT License reads:
+
+  MIT License
+
+  Copyright (c) Microsoft Corporation.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
 Confinement on Linux uses seccompiler, the rust-vmm crate extracted from
 Firecracker, under the Apache License, Version 2.0. The allowlists in
 src/sandbox/seccomp/allowlists.rs are ours: docs/seccomp-allowlists.md explains

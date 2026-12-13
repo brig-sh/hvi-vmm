@@ -146,7 +146,7 @@ cargo build --release --example watch_guest
 | `mem_bytes` | `u64` | Guest RAM. |
 | `cmdline` | `String` | The backend appends what its own devices need. |
 | `disks` | `Vec<DiskConfig>` | virtio-blk disks, in guest order. `DiskConfig::rw(path)`, `DiskConfig::ro(path)` or `DiskConfig::parse(spec)`. A disk without a `serial` answers `disk<N>` for its index `N`. |
-| `fs_shares` | `Vec<FsShare>` | virtio-fs exports served in-process. macOS only. |
+| `fs_shares` | `Vec<FsShare>` | virtio-fs exports served in-process. macOS and Windows. |
 | `fs` | `Vec<FsConfig>` | virtio-fs exports served by vhost-user daemons the caller runs. Linux only. |
 | `max_open_files` | `Option<usize>` | `--max-open-files`, except that hvi does not set the process's limit to it. `None` is 16384. macOS only; on Linux `boot` refuses a value below 64. |
 | `net` | `bool` | The built-in stub stack. |

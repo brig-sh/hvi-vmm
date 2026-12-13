@@ -1,6 +1,6 @@
 # Architecture
 
-hvi runs an unmodified Linux kernel under one of three host backends behind a
+hvi runs an unmodified Linux kernel under one of four host backends behind a
 single entry point, and it is itself the virtio backend, so a guest gets the
 same device model wherever it runs.
 
@@ -11,16 +11,22 @@ This page describes the design. For attaching a tool, read
 ## 1. Guests, hosts and backends
 
 hvi separates the **guest architecture**, which decides the boot protocol,
-from the **host backend**, which decides the hypervisor API. Three
-combinations are built, selected at compile time by target triple.
+from the **host backend**, which decides the hypervisor API. Four
+combinations are built, selected at compile time by target triple. The Windows
+one is exploratory: it has booted guests on Windows Server 2025 and Windows 11,
+and [windows-whp.md](windows-whp.md) says what has run where. The x86 code the
+two x86 backends share (the tables, the long-mode entry, the CPUID patch, the
+guest setup, the port bus and the IOAPIC) holds nothing named after one of
+them.
 
 | Guest | Host | Backend module | Hypervisor API |
 | --- | --- | --- | --- |
 | aarch64 | macOS, Apple silicon | `arch/aarch64/hvf/` | Hypervisor.framework (`applevisor`) |
 | aarch64 | Linux | `arch/aarch64/kvm/` | KVM (`kvm-ioctls` 0.25) |
 | x86-64 | Linux | `arch/x86_64/kvm/` | KVM (`kvm-ioctls` 0.25) |
+| x86-64 | Windows (exploratory) | `arch/x86_64/whp/` | WHP (`windows-sys`) |
 
-Two kinds of difference cut across those three, and conflating them is the
+Two kinds of difference cut across those four, and conflating them is the
 usual mistake:
 
 - **Host differences** live in the backend modules, and in `hypervisor/kvm.rs`
@@ -51,11 +57,12 @@ On any other target the build stops with a compile error.
 flowchart TB
     subgraph host["Host process (hvi)"]
         cli["main.rs — CLI<br/>parses flags → BootConfig"]
-        subgraph backend["backend boot(BootConfig) → Stop  (one of three, cfg-selected, called by hvi::boot)"]
+        subgraph backend["backend boot(BootConfig) → Stop  (one of four, cfg-selected, called by hvi::boot)"]
             direction LR
             m1["arch/aarch64/hvf/<br/>Hypervisor.framework"]
             m2["arch/aarch64/kvm/<br/>KVM / aarch64"]
             m3["arch/x86_64/kvm/<br/>KVM / x86-64"]
+            m4["arch/x86_64/whp/<br/>WHP / x86-64 (exploratory)"]
         end
         subgraph shared["Shared core"]
             direction LR
@@ -350,7 +357,7 @@ finds no virtio device, and finds COM1 at its legacy address.
 ## 4. Device model
 
 hvi speaks **virtio-mmio** on every backend, x86 included, which avoids a PCI
-host bridge and lets one set of device models serve all three.
+host bridge and lets one set of device models serve all four.
 
 ```mermaid
 sequenceDiagram
@@ -408,6 +415,15 @@ trigger sets the level to 1, which the GIC takes as one edge. The framework
 delivers it from whichever thread set the level, and wakes a vCPU that waits in
 WFI for it.
 
+**x86, WHP.** The Windows backend gets the interrupt controllers of the split
+irqchip below. WHP's xAPIC emulation runs the local APICs, and hvi serves the
+same IOAPIC register file (`devices/legacy/ioapic.rs`). A route is delivered
+with `WHvRequestInterrupt` on the partition, as an edge, with the vector and
+the destination the redirection entry names. The guest has no PIC, no PIT and
+no PM timer. CPUID leaf 0x15 gives it the TSC rate and the APIC timer's clock,
+so it calibrates nothing. The leaves are in
+[windows-whp.md](windows-whp.md#2-how-the-port-is-built).
+
 **Linux/arm64.** `vm.set_irq_line(spi_gsi(SPI), level)` for the console UART,
 the same call for vGICv2 and vGICv3. A virtio trigger is a write to an eventfd
 that KVM delivers as an irqfd on the SPI, and the vGIC latches the SPI as
@@ -417,8 +433,10 @@ before any vCPU runs. A vhost-user export's call eventfds are irqfds on its SPI
 too, so a daemon's completion reaches the guest with no hvi thread.
 
 **x86, split irqchip** (the default). hvi serves the IOAPIC, and KVM runs the
-local APICs. Each IOAPIC input, GSIs 0 to 23, has an irqfd, and its KVM route is
-the MSI its redirection entry describes. A virtio trigger and a rise of the
+local APICs. The register file is `devices/legacy/ioapic.rs`, shared with WHP
+behind `MsiRouting`; `kvm/ioapic.rs` holds KVM's routing. Each IOAPIC input,
+GSIs 0 to 23, has an irqfd, and its KVM route is the MSI its redirection entry
+describes. A virtio trigger and a rise of the
 console UART's line write the input's irqfd, and a fall does nothing. KVM
 delivers an irqfd on an MSI route in the thread that writes it. The guest has no
 PIC and no PIT (section 3.2).
@@ -723,13 +741,15 @@ how it works.
 | --- | --- |
 | Crate root and backend selection | `lib.rs`, `arch/<arch>/mod.rs` |
 | CLI and configuration | `main.rs`, `config.rs`, `limits.rs` |
-| Backends | `arch/aarch64/hvf/`, `arch/aarch64/kvm/`, `arch/x86_64/kvm/`, `arch/aarch64/smoke.rs` |
+| Backends | `arch/aarch64/hvf/`, `arch/aarch64/kvm/`, `arch/x86_64/kvm/`, `arch/x86_64/whp/` (exploratory, Windows), `arch/aarch64/smoke.rs`; the run loop HVF and WHP share is in `hypervisor/vcpus.rs`, and the port and MMIO dispatch in `hypervisor/guest.rs` |
 | arm64 guest support | `arch/aarch64/`: `loader.rs`, `layout.rs`, `fdt.rs`, `esr.rs`, `psci.rs` |
-| x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs` |
+| x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs`, `longmode.rs` (boot page tables and GDT), `regs.rs` (the long-mode entry), `cpuid.rs` (the bits every guest gets), `setup.rs` (guest RAM and the load), `ports.rs` (the port bus, with the absent PIC and the NMI status port); `devices/legacy/ioapic.rs` (the IOAPIC of the split irqchip and WHP) |
+| Windows vm-memory | the NOFireAI fork of rust-vmm, pinned by commit in `[patch.crates-io]` (upstream main with rust-vmm/rust-vmm#223 and #207) |
 | Guest memory | `memory/`: `guest.rs`, `shared.rs`, `region.rs`, `io.rs` |
 | Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/server.rs`, `fs/budget.rs`, `fs/worker.rs`, `fs/vhost_user.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
-| Host terminal | `terminal/`: `filter.rs`, `raw.rs`, `input.rs` |
-| Confinement | `sandbox/seatbelt.rs` (macOS), `sandbox/seccomp/` (Linux): `mod.rs`, `allowlists.rs`, `selftest.rs` |
+| Host terminal | `terminal/`: `filter.rs`, `raw.rs` with `raw/unix.rs` and `raw/windows.rs`, `input.rs` |
+| Confinement | `sandbox/seatbelt.rs` (macOS), `sandbox/seccomp/` (Linux): `mod.rs`, `allowlists.rs`, `selftest.rs`; `sandbox/windows/` (Windows): `lockdown.rs`, `appcontainer.rs`, `imp.rs` |
+| Windows host layer | `win32.rs` (the shared Win32 helpers), `unix_socket/windows.rs` (AF_UNIX on socket2), `memory/windows.rs`, `devices/virtio/vsock/worker/windows.rs`, and the `windows.rs` half of `poll/`, `signal/` and `teardown/` |
 | Extension and observation | `plugin/mod.rs`, `plugin/api.rs`, `hypervisor/guest.rs`, `plugin/builtin.rs`, `events.rs`, `examples/watch_guest.rs` |
 | Concurrency | `hypervisor/vcpus.rs`, `hypervisor/kvm.rs`, `run/supervisor.rs`, `run/stop.rs`, `run/spawn.rs`, `io_threads.rs`, `signal.rs`, `hypervisor/quiesce.rs`, `run/panic.rs`, `poll.rs`, `teardown.rs`, `devices/virtio/mmio.rs`, `devices/virtio/queue.rs` (`ordering_tests`) |
 

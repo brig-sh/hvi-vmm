@@ -193,6 +193,24 @@ them: boot it with `--irqchip kernel`, which gives it KVM's IOAPIC, PIC and PIT.
 guest, supply your own, or boot without one and let the kernel stop at the
 root-filesystem gate.
 
+### Windows, x86-64
+
+The Windows backend is exploratory. It boots the same x86-64 Linux guest as
+above, through the Windows Hypervisor Platform, and has run on Windows Server
+2025 in a nested KVM guest. Enable the feature, reboot, and boot from a shell
+in a directory only you can write:
+
+```powershell
+Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+hvi.exe boot --kernel kernel-amd64\kernel --initramfs initramfs-virt --cmdline "console=ttyS0"
+```
+
+[windows-whp.md](windows-whp.md#4-the-smoke-script) says where the kernel and
+the initramfs come from, and has a script that checks the boot, two vCPUs,
+the gateway, a share and the agent socket. The flags Windows refuses, and the
+effort each missing feature needs, are in
+[windows-whp.md](windows-whp.md#3-gaps).
+
 ### No hypervisor at all
 
 `hvi dump-fdt` runs the whole arm64 pre-boot pipeline, parsing the kernel

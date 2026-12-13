@@ -23,13 +23,24 @@ flag to select one.
 | aarch64 | macOS, Apple silicon | Hypervisor.framework (`applevisor`) | virtio-fs | `--net-stub`, `--net-gateway` |
 | aarch64 | Linux | KVM | virtio-fs, through a caller's daemon | `--net-stub`, `--net-gateway`, `--net-tap` |
 | x86-64 | Linux | KVM | virtio-fs, through a caller's daemon | `--net-stub`, `--net-gateway`, `--net-tap` |
+| x86-64 | Windows | WHP (exploratory) | virtio-fs, in-process | `--net-stub`, `--net-gateway` |
 
-All three carry virtio-blk, virtio-net and virtio-vsock. virtio-fs is served
-in-process on macOS and by a vhost-user daemon the caller runs on Linux. CI boots each backend on real hardware: the two arm64 lanes reach
-userspace, and the x86 lane reaches the userspace or root-filesystem gate.
-No boot job attaches a disk or a vsock agent, so those devices are covered by
-unit tests rather than by a live boot. On any other target the build stops with
-a compile error.
+The three supported backends all carry virtio-blk, virtio-net and virtio-vsock.
+virtio-fs is served in-process on macOS and Windows, and by a vhost-user daemon
+the caller runs on Linux. CI boots each supported backend on real hardware: the
+two arm64 lanes reach userspace, and the x86 lane reaches the userspace or
+root-filesystem gate. No boot job attaches a disk or a vsock agent, so those devices are covered
+by unit tests rather than by a live boot.
+
+The Windows backend is exploratory. It carries virtio-blk, the built-in network
+stack, the gateway, the in-process virtio-fs shares, and virtio-vsock with
+`--agent-sock`. Its unit tests run on a hosted Windows runner in CI. No CI
+runner boots a Windows guest: the smoke script in `tools/` does that on a WHP
+host, and it passes on Windows Server 2025 in a nested KVM guest. A share keeps
+the mode and owner in NTFS extended attributes only with `metadata=on`, which
+no guest has used yet. [docs/windows-whp.md](docs/windows-whp.md) says what
+ran where and what is missing. On any other target the build stops with a
+compile error.
 
 ## Releases
 
@@ -150,7 +161,7 @@ hvi boot --kernel <Image> --disk path=lo.img,readonly=on,serial=lower --disk up.
 hvi boot --kernel <Image> --fs tag=code,path=./src,readonly=on   # a read-only share (macOS)
 hvi boot --kernel <Image> --events ledger.ndjson          # record device I/O
 hvi dump-fdt --kernel <Image>                             # arm64 devicetree, no hypervisor
-hvi sandbox-selftest                                      # macOS: probe the Seatbelt profile
+hvi sandbox-selftest                                      # macOS, Windows: probe the profile or the lockdown
 hvi seccomp-selftest                                      # Linux: probe the seccomp filters
 hvi smoke [--shm]                                         # macOS: the Hypervisor.framework test
 hvi version                                               # also --version, -V
@@ -163,7 +174,7 @@ There is no `--help`. [docs/cli.md](docs/cli.md) is the flag reference.
 <img src="docs/img/guest-memory-arm64.svg" alt="arm64 guest physical address space: devices low, RAM at 1 GiB" width="720">
 
 Every backend speaks virtio-mmio, which avoids a PCI host bridge and lets one
-set of device models serve all three. The backend modules under `src/arch/`,
+set of device models serve all four. The backend modules under `src/arch/`,
 with the code the two KVM backends share in `src/hypervisor/kvm.rs`, hold the
 hypervisor differences. The boot protocol differs too, and by more: arm64 uses
 an `Image` header, a devicetree and PSCI, while x86-64 uses a `bzImage` or an
@@ -184,7 +195,7 @@ hvi is young. Read these before you build on it.
   replies with no addresses in it. Name resolution needs `--net-gateway`, or
   `--net-tap` on Linux.
 - **Disks and one NIC, attached at boot.** No hotplug, and no PCI at all.
-- **virtio-fs** is served in-process on macOS. On Linux it is served by a
+- **virtio-fs** is served in-process on macOS and Windows. On Linux it is served by a
   vhost-user daemon the caller runs, such as `virtiofsd`. One request queue per
   share on macOS, no DAX window, and no file-level events on the Linux path.
 - **8 vCPUs on a GICv2 arm64 host.** The guest interrupt controller follows

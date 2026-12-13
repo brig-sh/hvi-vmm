@@ -25,8 +25,9 @@ skipped so a run with a skip never reports a bare `ok`.
 Always runs: `tools/tidy.sh --check`, `cargo test` and the e2e workspace's unit
 tests.
 
-Skipped when its tool is missing, and named: the three cross-lints, for aarch64
-glibc and for x86-64 and aarch64 musl (each needs its rustup target),
+Skipped when its tool is missing, and named: the four cross-lints, for aarch64
+glibc, for x86-64 and aarch64 musl, and for x86-64 Windows (each needs its
+rustup target),
 `cargo deny check` over both lockfiles, the workflow and script lint (actionlint
 and shellcheck), and the spell check (typos).
 
@@ -68,6 +69,7 @@ Where it actually runs in CI:
 | arm64 Linux | The full suite in the release profile, on both self-hosted arm64/KVM runners, reusing the live boot's build. |
 | x86-64 Linux, musl (`ubuntu-latest`) | The full suite for `x86_64-unknown-linux-musl`, then the seccomp selftest on the static binary. |
 | arm64 Linux, musl (`ubuntu-24.04-arm`) | The full suite for `aarch64-unknown-linux-musl`, then the seccomp selftest on the static binary. |
+| x86-64 Windows (`windows-latest`) | The lib and bin tests for `x86_64-pc-windows-msvc`, the WHP backend's among them. They create no partition, so the runner needs no WHP. See [Windows](#windows). |
 
 The KVM backends' own tests are these:
 
@@ -75,11 +77,16 @@ The KVM backends' own tests are these:
 | --- | --- | --- | --- |
 | x86-64/KVM unit tests | `src/arch/x86_64/kvm/` | no | yes, on `ubuntu-latest` |
 | split irqchip tests | `src/arch/x86_64/kvm/ioapic.rs` | yes, on an x86-64 host | no, `#[ignore]`d |
+| table and load snapshots | `src/arch/x86_64/kvm/snapshots.rs` | no | yes, on `ubuntu-latest` |
+| vCPU state snapshot (`kvm_vcpu_snapshot`) | `src/arch/x86_64/kvm/snapshots.rs` | yes, on an x86-64 host | no, `#[ignore]`d |
 | vGIC irqfd list unit tests | `src/arch/aarch64/kvm/gic.rs` | no | yes, on the arm64 runners |
 | vGIC irqfd tests | `src/arch/aarch64/kvm/gic.rs` | yes, on an arm64 host | no, `#[ignore]`d |
 | KVM stop tests, queue notification test | `src/hypervisor/kvm.rs` | yes, on either KVM backend | no, `#[ignore]`d |
 
-So the x86-64/KVM backend is unit-tested. The arm64/KVM backend's gap is in
+So the x86-64/KVM backend is unit-tested. The snapshots pin the bytes of the
+ACPI and MP tables, the guest RAM after the load, and the vCPU registers and
+CPUID KVM is given, so a change to the code x86 backends share shows up as a
+changed hash. The arm64/KVM backend's gap is in
 [limitations.md](limitations.md#platforms-and-features). The used-ring litmus
 and the virtio-fs benchmarks are `#[ignore]`d too. The `kvm` profile below runs
 the `#[ignore]`d tests of the table.
@@ -252,6 +259,36 @@ No crate is published. Binaries come from two lanes that call the same
 
 [CONTRIBUTING.md](../CONTRIBUTING.md#releasing) covers cutting a release, and
 the README covers verifying one.
+
+## Windows
+
+Three lanes cover the WHP backend and the `cfg(windows)` arms elsewhere.
+
+- **The cross-lint.** `gates.sh` lints the tree for `x86_64-pc-windows-msvc`
+  through `tools/tidy.sh --check --lint-only --target`, the same way it lints
+  the musl and glibc targets. It runs `cargo clippy` and `cargo rustdoc` for
+  that target and needs `rustup target add x86_64-pc-windows-msvc`. Without
+  the target `gates.sh` skips the lane and names it in the closing line. CI
+  runs the same lint as `tidy-windows-cross`.
+- **The unit tests.** CI runs `cargo test --lib --bins` on `windows-latest`
+  (`test-windows` in `build-and-test.yml`). The suite holds the WHP backend's
+  tests, which need no partition, the host layer's (events, waits, teardown,
+  the console, guest RAM, the AF_UNIX socket and its DACL, the lockdown and
+  the AppContainer helpers), and the NTFS arm's. The NTFS tests that need a
+  real volume use `%TEMP%`, so they run on any NTFS runner. One stays
+  `#[ignore]`d: `a_volume_without_eas_refuses_metadata_on` needs a volume
+  without EAs, named by `HVI_TEST_NO_EA_VOLUME`.
+  `a_half_close_reads_as_a_close` pins how Winsock reports a half-close
+  ([windows-whp.md](windows-whp.md#3-gaps)).
+- **The end to end on a WHP host.** No CI runner boots a Windows guest, since
+  the hosted image does not enable WHP. On a host that does,
+  `tools/windows-smoke.ps1` runs its five stages: the boot, two vCPUs, the
+  gateway, a share and the agent socket.
+  [windows-whp.md](windows-whp.md#4-the-smoke-script) describes it, and
+  `hvi sandbox-selftest` probes the AppContainer and the lockdown there.
+
+What has run on a WHP host, and where, is in
+[windows-whp.md](windows-whp.md#1-status).
 
 ## See also
 

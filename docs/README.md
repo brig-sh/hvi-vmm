@@ -14,7 +14,7 @@ Four journeys. Start at the one that matches what you are doing.
 
 | Page | What it covers |
 | --- | --- |
-| [storage-and-sharing.md](storage-and-sharing.md) | virtio-blk disks, and virtio-fs directory shares on macOS: access modes, cache policy, ownership, and the limits that matter before you share real data. |
+| [storage-and-sharing.md](storage-and-sharing.md) | virtio-blk disks, and virtio-fs directory shares on macOS and Windows: access modes, cache policy, ownership, and the limits that matter before you share real data. |
 | [networking.md](networking.md) | The built-in stack, an external gateway, and a Linux tap. What each mode forwards, and what it cannot. |
 | [observability.md](observability.md) | The event ledger, memory dumps, I/O traces, and the tracing environment variables. What each artefact contains, and how to handle it. |
 
@@ -27,6 +27,7 @@ Four journeys. Start at the one that matches what you are doing.
 | [plugins.md](plugins.md) | The `Plugin` / `VmHandle` / `CpuHandle` / `IoSink` contract, hook ordering, and the rules that fail quietly. |
 | [security.md](security.md) | The threat model, what confinement does and does not do, and the residual risks. |
 | [limitations.md](limitations.md) | Every known limit in one place, with its consequence and whether it is a defect or a design choice. |
+| [windows-whp.md](windows-whp.md) | The exploratory Windows Hypervisor Platform backend: what has run where, how it is built, the open items with estimates (the TSC with several vCPUs, the agent socket's half-close), and the smoke script. |
 
 ## Change it
 

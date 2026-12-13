@@ -80,7 +80,7 @@ host.
 
 Every export is one `--fs`, in a comma-separated syntax.
 
-On **macOS** hvi answers the guest's FUSE requests itself, and
+On **macOS** and **Windows** hvi answers the guest's FUSE requests itself, and
 `--fs tag=<tag>,path=<dir>` names the directory. There is no macFUSE mount, no
 block image, no DAX window and no indirect descriptors. `--share-ro <dir> <tag>`
 and `--share-rw <dir> <tag>` are the old form, which still works and prints a
@@ -105,8 +105,10 @@ mount -t virtiofs code /mnt/code
 ```
 
 Each share becomes its own device, with its own access mode, cache policy and
-owner. Repeat the flag for more. On macOS an export takes `readonly=on|off`
-(off by default), `cache=auto|always|none` and `uid=`/`gid=`; on Linux those
+owner. Repeat the flag for more. On macOS and Windows an export takes `readonly=on|off`
+(off by default), `cache=auto|always|none` and `uid=`/`gid=`, and on Windows
+`metadata=on|off` (off by default), which keeps the guest's mode and owner in
+WSL's extended attributes and is refused on macOS, where they are always kept; on Linux those
 are the daemon's, and only `num_queues=` and `queue_size=` apply. A tag is 1 to 36 bytes, carries no NUL, and must be
 unique.
 
@@ -243,13 +245,20 @@ Two things about this backend are worth knowing:
   so the ledger records nothing for it. `--events` still carries the block and
   network boundaries.
 
-### Ownership: `uid=` and `gid=` (macOS)
+### Ownership: `uid=` and `gid=` (macOS and Windows)
 
 The host user's files appear in the guest as `uid`:`gid` of their export. Both
 default to 0, so a workload running as root sees the host's files as root. A
 guest running as an unprivileged user needs its own uid here, or the guest
 kernel refuses every write before the request reaches hvi. Files other host
 users own keep their own ids.
+
+On Windows the ids are the owner every file in the share reports, since
+ownership is not stored there, unless the export sets `metadata=on` (no guest
+has used it yet). That keeps the guest's mode and owner in WSL's `$LXMOD`,
+`$LXUID` and `$LXGID` EAs, which WSL reads on its own mounts of the volume, so
+set-user-id and set-group-id never reach `$LXMOD`: they are kept in hvi's own
+`HVI.MODE` EA, and the guest reads them back from there.
 
 The mapping applies to host files that carry no stored ownership. A file the
 guest creates or chowns keeps the identity the guest asked for, recorded in a
@@ -265,7 +274,20 @@ On Linux the daemon decides ownership; virtiofsd 1.13 and newer translate ids
 with `--translate-uid` and `--translate-gid`. hvi refuses `uid=` and `gid=` on a
 `socket=` export, since it cannot apply them.
 
-### Containment (macOS)
+### Containment (macOS and Windows)
+
+On Windows the same rule holds through `NtCreateFile` relative to
+a directory handle, with `FILE_OPEN_REPARSE_POINT`, in the one `nt_open` call
+of the NTFS arm. Every no-follow component open also sets `OBJ_DONT_REPARSE`,
+so the host never follows a reparse point there. The follow reopen of an
+in-place tag, such as a cloud placeholder, and the export root's open leave it
+clear so the in-place data can come through. A symlink in the share is read by
+the guest's rules, and an absolute NT symlink reads as `EPERM`, since a host
+path cannot be mapped into the share safely. A name reaches only the entry
+stored under exactly that name: NTFS would also match another case or an 8.3
+short name, so each open of an existing entry checks the name NTFS stores and
+answers `ENOENT` (or `EEXIST` for a create or a rename) when it differs. See
+[windows-whp.md](windows-whp.md#2-how-the-port-is-built).
 
 Resolution goes through the parent directory's descriptor with `O_NOFOLLOW` on
 each component, so containment follows from how the descriptor was obtained
@@ -308,7 +330,7 @@ components itself. Treat containment as strong and tested, not as proven.
   closes half of its own parked descriptors and half of the other exports', so
   the requests after it find room. When no export has anything parked, it closes
   half of its own cached directories instead.
-- **One request queue per share on macOS**, plus a hiprio queue. A Linux
+- **One request queue per share on macOS and Windows**, plus a hiprio queue. A Linux
   export takes `num_queues=`. No DAX window. The
   device reports no shared memory region, and a guest built with `FUSE_DAX`
   binds the device without DAX.

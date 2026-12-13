@@ -50,7 +50,74 @@ is in [cli.md](cli.md#console-output).
 ## Confinement
 
 On by default. `--no-sandbox` turns it off, for debugging a run the profile or
-the filters break. Once a run turns it on, it stays on for the life of the
+the filters break. On Windows the confinement is a lockdown of the process
+(`sandbox::lockdown`): a job object that allows one process and no
+user-interface objects (the process limit alone when hvi already runs in a
+job that refuses a nested one with UI limits), a token with every privilege
+but `SeChangeNotifyPrivilege` removed, protected DACLs on the process, its
+threads and the token's default DACL, and mitigation policies that disable
+the win32k system calls, child processes, dynamic code, extension point DLLs
+and images that are remote or not signed by Microsoft. The run logs
+`[hvi] lockdown: on`. `hvi sandbox-selftest` proves each refusal on Windows;
+see [windows-whp.md](windows-whp.md).
+
+The DACLs let another process of the user wait for hvi, read its image name
+and exit code, and end it, which is what hull needs, and nothing else: it
+cannot read or write hvi's memory, start a thread in it, take its handles or
+change a thread's registers. An OWNER RIGHTS ACE keeps the user from
+rewriting the DACL. Two hvi sandboxes of one user are therefore closed to each
+other.
+
+The lockdown alone leaves file, registry and socket access at what the user's
+token allows, and the process can open other processes of the user. So on
+Windows `hvi boot` also runs in an AppContainer made for the run
+(`sandbox::appcontainer`). The outer hvi creates the profile, grants the
+container's SID access to each path the command line names and to nothing
+else, starts the same command line in it with the `hypervisorPlatform`
+capability (which the hypervisor device's DACL admits), waits for it, and
+revokes the grants and deletes the profile when the copy exits. The run logs
+`[hvi] appcontainer: <profile>` and the lockdown line says the run is in an
+AppContainer. `HVI_APPCONTAINER=0` boots with the lockdown alone; so does a
+Windows whose hypervisor admits no container, and so does a run whose
+standard handles include a console, and the log says which. The copy gets a
+console of its own and never the user's: a process attached to a console can
+put keystrokes into its input buffer, which the user's shell would read. What
+the container changes:
+
+- A file or registry key is reachable only when its DACL names the container,
+  or every container (`ALL APPLICATION PACKAGES`, as most of `C:\Windows`
+  does). The grants are the kernel and initramfs (read), each disk (read, or
+  read and write), each export (the tree), the gateway's socket file, and the
+  ledger and trace files, which the outer hvi creates. None is on a directory
+  the run would add files to: the outer binds the agent socket, and the copy
+  inherits the listening socket.
+- Other processes of the user are closed to it, since their default DACLs do
+  not name the container: a compromised hvi cannot read their memory or start
+  a thread in them.
+- It holds no network capability. The gateway it joins is an AF_UNIX socket
+  file, which is a file grant.
+- An elevated run keeps the Administrators group and High integrity, which no
+  longer widen its access: an object has to name the container as well.
+
+A grant is an ACE in the path's DACL. An export's is propagated to every entry
+below it, at start and again at the revoke, which costs about 0.3 ms a file
+(6 s for 20,000 files). A run that is killed before it revokes leaves its
+grants and its profile; the record it wrote first, in
+`%LOCALAPPDATA%\hvi\appcontainer`, lets the next run revoke them. `hvi
+sandbox-selftest` proves, in a fresh container, that a file of the user's that
+was not granted cannot be read, a file cannot be created beside it, and the
+process that started it cannot be opened for `PROCESS_VM_READ`, while the
+granted file can be read; that the probe's job ends it with its last handle;
+and that the revoke leaves no ACE for the container on the granted file.
+
+On Windows a socket file that hvi binds (`--agent-sock`) gets a protected DACL
+for the user and SYSTEM before the listen, and hvi refuses to connect to a
+`--net-gateway` socket file that is not owned by the user, Administrators or
+SYSTEM. Neither holds against a user who can replace files in the socket's
+directory, so keep the sockets in a directory only you can write, such as one
+under `%LOCALAPPDATA%`.
+
+Once a run turns it on, it stays on for the life of the
 process, since a Seatbelt profile cannot be left and a seccomp filter cannot be
 removed from a thread. A process that embeds hvi and runs a sandboxed guest
 cannot run a later one with the sandbox off: `boot` refuses that run. On macOS
