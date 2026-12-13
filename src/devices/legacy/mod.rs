@@ -18,10 +18,16 @@
 //! the MC146818 CMOS RTC for the wall clock at boot, and powers off and resets
 //! through the ACPI registers or the i8042. An arm64 guest reads the PL031 RTC
 //! for the wall clock at boot.
+//!
+//! An x86-64 guest on a hypervisor that runs only the local APICs, such as
+//! KVM's split irqchip, also gets its IOAPIC from here, and no PIC, no PIT and
+//! no PM timer.
 
 pub mod acpi_pm;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod i8042;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) mod ioapic;
 pub mod pl011;
 pub mod rtc_cmos;
 pub mod rtc_pl031;

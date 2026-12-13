@@ -27,7 +27,7 @@ use kvm_bindings::kvm_pit_config;
 use kvm_ioctls::{Cap, Kvm};
 
 use super::cpuid::guest_cpuid;
-use super::ioapic::{IoApic, KernelIoApic};
+use super::ioapic::{create, KernelIoApic};
 use super::regs::setup_long_mode;
 use super::vcpu::{run_cpu, VcpuContext};
 use crate::arch::x86_64::layout::{virtio_slots, COM1_GSI};
@@ -79,7 +79,7 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
 
     let mode = cfg.irqchip.unwrap_or_default();
     let ioapic = match mode {
-        IrqChip::Split => Some(Arc::new(IoApic::create(&vm)?)),
+        IrqChip::Split => Some(Arc::new(create(&vm)?)),
         IrqChip::Kernel => {
             vm.create_irq_chip()?;
             vm.create_pit2(kvm_pit_config::default())?;
