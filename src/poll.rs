@@ -15,38 +15,31 @@
 //! The wait a thread makes on its descriptors.
 //!
 //! A thread builds a [`Poll`] before each wait, from the descriptors it can use
-//! at that moment, and reads what the wait found from the [`Ready`] it returns.
+//! at that moment, and reads what the wait found from the `Ready` it returns.
 //! A descriptor the thread has no use for yet is left out.
 //!
 //! The wait is level-triggered: a descriptor that stays ready is reported by
 //! every wait that asks for it.
 //!
-//! `poll(2)` is the primitive on every backend. Every Linux seccomp allowlist
-//! carries it (as `ppoll` on aarch64, which is what glibc's `poll` calls
-//! there).
+//! `poll(2)` is the primitive on every Unix backend. Every Linux seccomp
+//! allowlist carries it (as `ppoll` on aarch64, which is what glibc's `poll`
+//! calls there).
+//!
+//! The wait is per OS, and the Unix one is in `unix`.
 
-use std::io;
-use std::marker::PhantomData;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::time::Instant;
+#[cfg(unix)]
+mod unix;
 
-use crate::teardown::StopToken;
+#[cfg(unix)]
+pub(crate) use unix::{Interest, Poll, Source};
 
 /// The most descriptors a poll holds, the stop among them.
 const CAPACITY: usize = 8;
 
-/// What a thread waits for on a descriptor.
-///
-/// Interests combine with `|`, for a descriptor the thread waits on for more
-/// than one of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Interest(libc::c_short);
-
-impl Interest {
-    /// The descriptor has data or a hangup to read.
-    pub(crate) const READABLE: Self = Self(libc::POLLIN);
-    /// The descriptor takes a write.
-    pub(crate) const WRITABLE: Self = Self(libc::POLLOUT);
+/// A value a [`Poll`] can wait on.
+pub(crate) trait AsSource {
+    /// Returns what a poll waits on for `self`.
+    fn as_source(&self) -> Source<'_>;
 }
 
 impl std::ops::BitOr for Interest {
@@ -57,254 +50,7 @@ impl std::ops::BitOr for Interest {
     }
 }
 
-/// A descriptor in a [`Poll`], by which the wait's [`Ready`] is asked about it.
+/// A descriptor in a [`Poll`], by which the `Ready` of its wait is asked
+/// about it.
 #[derive(Clone, Copy)]
 pub(crate) struct Token(usize);
-
-/// The descriptors one wait covers.
-///
-/// A descriptor is added once, with every interest the thread has in it. On
-/// macOS, `poll(2)` does not report each of two entries for one descriptor when
-/// both wait on its read side.
-pub(crate) struct Poll<'a> {
-    /// The entries `poll(2)` takes, of which the first `len` are in use.
-    fds: [libc::pollfd; CAPACITY],
-    /// The number of entries in use.
-    len: usize,
-    /// The entry of the stop of the run, when the poll has one.
-    stop: Option<Token>,
-    /// The borrow of the descriptors, which keeps them open while the poll
-    /// names them.
-    _phantom: PhantomData<BorrowedFd<'a>>,
-}
-
-impl<'a> Poll<'a> {
-    /// Returns a poll with no descriptor.
-    pub(crate) fn new() -> Self {
-        let unused = libc::pollfd {
-            fd: -1,
-            events: 0,
-            revents: 0,
-        };
-        Self {
-            fds: [unused; CAPACITY],
-            len: 0,
-            stop: None,
-            _phantom: PhantomData,
-        }
-    }
-
-    /// Returns a poll whose wait also ends when `stop` is requested.
-    pub(crate) fn with_stop(stop: &'a StopToken) -> Self {
-        let mut poll = Self::new();
-        poll.stop = Some(poll.add(stop.as_fd(), Interest::READABLE));
-        poll
-    }
-
-    /// Adds `fd`, to wait for `interest` on it.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the poll is full or already holds `fd`.
-    pub(crate) fn add(&mut self, fd: BorrowedFd<'a>, interest: Interest) -> Token {
-        let fd = fd.as_raw_fd();
-        assert!(
-            self.len < CAPACITY,
-            "a poll should have room for another descriptor"
-        );
-        assert!(
-            self.fds[..self.len].iter().all(|entry| entry.fd != fd),
-            "a descriptor should be added to a poll once"
-        );
-        self.fds[self.len] = libc::pollfd {
-            fd,
-            events: interest.0,
-            revents: 0,
-        };
-        self.len += 1;
-        Token(self.len - 1)
-    }
-
-    /// Blocks until a descriptor is ready or the stop is requested.
-    ///
-    /// A signal that interrupts the wait does not end it.
-    ///
-    /// # Errors
-    ///
-    /// Errors if `poll(2)` fails for a reason other than a signal.
-    pub(crate) fn wait(self) -> io::Result<Ready> {
-        self.wait_deadline(None)
-    }
-
-    /// Blocks like [`wait`](Self::wait), until `deadline` at the latest, with
-    /// no limit when `deadline` is `None`.
-    ///
-    /// A signal that interrupts the wait does not extend it past `deadline`.
-    ///
-    /// # Errors
-    ///
-    /// Errors if `poll(2)` fails for a reason other than a signal.
-    pub(crate) fn wait_deadline(mut self, deadline: Option<Instant>) -> io::Result<Ready> {
-        let fds = &mut self.fds[..self.len];
-        loop {
-            // The time left is rounded up to whole milliseconds, so a wait
-            // shorter than one still sleeps.
-            let timeout_millis = deadline.map_or(-1, |deadline| {
-                let left = deadline.saturating_duration_since(Instant::now());
-                libc::c_int::try_from(left.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX)
-            });
-            // SAFETY: `fds` is a live slice of `pollfd` and the length matches.
-            let ret =
-                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_millis) };
-            // A timeout short of the deadline is waited out by the next call.
-            if ret > 0 || (ret == 0 && timeout_millis == 0) {
-                break;
-            }
-            if ret < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::Interrupted {
-                    return Err(err);
-                }
-            }
-        }
-        let mut revents = [0; CAPACITY];
-        for (found, fd) in revents.iter_mut().zip(fds.iter()) {
-            *found = fd.revents;
-        }
-        Ok(Ready {
-            revents,
-            stop: self.stop,
-        })
-    }
-}
-
-/// What a wait found on each descriptor of its [`Poll`].
-pub(crate) struct Ready {
-    /// What `poll(2)` reported for each entry.
-    revents: [libc::c_short; CAPACITY],
-    /// The entry of the stop of the run, when the poll had one.
-    stop: Option<Token>,
-}
-
-impl Ready {
-    /// Returns whether the stop of the run is requested.
-    pub(crate) fn is_stop_requested(&self) -> bool {
-        self.stop.is_some_and(|stop| self.revents[stop.0] != 0)
-    }
-
-    /// Returns whether the descriptor of `token` has data or a hangup to read.
-    ///
-    /// A hangup counts because a stream socket reports it with bytes still
-    /// queued, and the read that follows returns them, then zero.
-    pub(crate) fn is_readable(&self, token: Token) -> bool {
-        self.revents[token.0] & (libc::POLLIN | libc::POLLHUP) != 0
-    }
-
-    /// Returns whether the peer of the descriptor of `token` hung up.
-    pub(crate) fn is_hung_up(&self, token: Token) -> bool {
-        self.revents[token.0] & libc::POLLHUP != 0
-    }
-
-    /// Returns whether the descriptor of `token` reported an error or is not
-    /// open.
-    ///
-    /// A wait does not wait such a descriptor out: `poll(2)` reports it again
-    /// at once.
-    pub(crate) fn is_error(&self, token: Token) -> bool {
-        self.revents[token.0] & (libc::POLLERR | libc::POLLNVAL) != 0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
-    use super::*;
-    use crate::teardown::StopSource;
-
-    /// Returns a deadline a test's wait reaches only when it finds nothing.
-    fn soon() -> Instant {
-        Instant::now() + Duration::from_millis(20)
-    }
-
-    #[test]
-    fn stop_is_reported_beside_a_ready_descriptor() {
-        let source = StopSource::new().unwrap();
-        let stop = source.token();
-        let (mut peer, ours) = UnixStream::pair().unwrap();
-        peer.write_all(b"x").unwrap();
-
-        let mut poll = Poll::with_stop(&stop);
-        let incoming = poll.add(ours.as_fd(), Interest::READABLE);
-        let ready = poll.wait().unwrap();
-        assert!(!ready.is_stop_requested());
-        assert!(ready.is_readable(incoming));
-
-        source.request_stop();
-        let mut poll = Poll::with_stop(&stop);
-        let incoming = poll.add(ours.as_fd(), Interest::READABLE);
-        let ready = poll.wait().unwrap();
-        assert!(ready.is_stop_requested());
-        assert!(
-            ready.is_readable(incoming),
-            "the descriptor is reported too"
-        );
-    }
-
-    // The socket takes a write, which ends the wait well before its deadline,
-    // and the wait reports that it has nothing to read.
-    #[test]
-    fn wait_ends_for_either_of_combined_interests() {
-        let (mut peer, ours) = UnixStream::pair().unwrap();
-        let deadline = || Instant::now() + Duration::from_secs(10);
-        let mut poll = Poll::new();
-        let socket = poll.add(ours.as_fd(), Interest::READABLE | Interest::WRITABLE);
-        let start = Instant::now();
-        let ready = poll.wait_deadline(Some(deadline())).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(5), "room to write");
-        assert!(!ready.is_readable(socket), "nothing was sent yet");
-
-        peer.write_all(b"x").unwrap();
-        let mut poll = Poll::new();
-        let socket = poll.add(ours.as_fd(), Interest::READABLE | Interest::WRITABLE);
-        let ready = poll.wait_deadline(Some(deadline())).unwrap();
-        assert!(ready.is_readable(socket));
-    }
-
-    #[test]
-    #[should_panic(expected = "added to a poll once")]
-    fn descriptor_added_twice_is_refused() {
-        let (_peer, ours) = UnixStream::pair().unwrap();
-        let mut poll = Poll::new();
-        poll.add(ours.as_fd(), Interest::READABLE);
-        poll.add(ours.as_fd(), Interest::WRITABLE);
-    }
-
-    #[test]
-    fn deadline_ends_a_wait_that_finds_nothing() {
-        let source = StopSource::new().unwrap();
-        let stop = source.token();
-        let (_peer, ours) = UnixStream::pair().unwrap();
-        let mut poll = Poll::with_stop(&stop);
-        let incoming = poll.add(ours.as_fd(), Interest::READABLE);
-        let start = Instant::now();
-        let ready = poll.wait_deadline(Some(soon())).unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(20));
-        assert!(!ready.is_stop_requested());
-        assert!(!ready.is_readable(incoming));
-        assert!(!ready.is_error(incoming));
-    }
-
-    // A pipe whose reader has gone takes no write.
-    #[test]
-    fn descriptor_whose_peer_is_gone_is_an_error_or_hung_up() {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        let mut poll = Poll::new();
-        let room = poll.add(writer.as_fd(), Interest::WRITABLE);
-        let ready = poll.wait().unwrap();
-        assert!(ready.is_error(room) || ready.is_hung_up(room));
-    }
-}

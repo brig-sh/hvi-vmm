@@ -14,9 +14,9 @@
 
 //! The console reader, which feeds host stdin to the guest's serial console.
 
-use std::os::fd::AsFd;
 use std::sync::Arc;
 
+use super::raw::{read_byte, stdin_waitable, Input};
 use crate::plugin::Plugin;
 use crate::teardown::StopToken;
 use crate::LOG_PREFIX;
@@ -30,9 +30,11 @@ const REQUEST_KEY: u8 = 0x1d;
 /// for an observation and calls `kick` instead of reaching the guest. With no
 /// plugin the key reaches the guest like any other byte.
 ///
-/// It returns when `stop` is requested, at the end of stdin, or when a read
-/// fails. A kick signal ends a read in progress, and the loop then sees the
-/// stop.
+/// It waits for stdin beside `stop`, then reads one byte with no buffering,
+/// so a byte the guest has not asked for is never held back. It returns when
+/// `stop` is requested, at the end of stdin, or when a read fails. The kick
+/// of the I/O threads' stop ends a read in progress, and the loop then sees
+/// the stop.
 pub(crate) fn run(
     plugin: Option<Arc<dyn Plugin>>,
     stop: &StopToken,
@@ -40,9 +42,8 @@ pub(crate) fn run(
     mut deliver: impl FnMut(u8),
 ) {
     let stdin = std::io::stdin();
-    let mut byte = [0u8; 1];
     loop {
-        match stop.wait(stdin.as_fd()) {
+        match stop.wait(stdin_waitable(&stdin)) {
             Ok(true) => {}
             Ok(false) => break,
             Err(e) => {
@@ -50,22 +51,19 @@ pub(crate) fn run(
                 break;
             }
         }
-        // SAFETY: reading one byte from fd 0.
-        let n = unsafe { libc::read(0, byte.as_mut_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            // The kick signal: the stop is seen at the top of the loop.
-            continue;
-        }
-        if n <= 0 {
-            break;
-        }
-        if byte[0] == REQUEST_KEY {
+        let byte = match read_byte() {
+            Input::Byte(byte) => byte,
+            // The kick: the stop is seen at the top of the loop.
+            Input::Kicked => continue,
+            Input::End => break,
+        };
+        if byte == REQUEST_KEY {
             if let Some(obs) = &plugin {
                 obs.on_request();
                 kick();
                 continue;
             }
         }
-        deliver(byte[0]);
+        deliver(byte);
     }
 }

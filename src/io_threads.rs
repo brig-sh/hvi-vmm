@@ -32,7 +32,7 @@ use crate::hypervisor::vcpus::{Kick, Outcome, Vcpus};
 use crate::plugin::Plugin;
 use crate::run::LeftRunning;
 use crate::sandbox::{confine_io_thread, Thread};
-use crate::signal::kick_signal;
+use crate::signal::kick_thread;
 use crate::teardown::{FinishCount, FinishGuard, StopSource, StopToken, STOP_TIMEOUT};
 use crate::terminal;
 use crate::LOG_PREFIX;
@@ -307,7 +307,7 @@ impl<K: Kick> IoThreads<K> {
     /// Requests the stop and joins every thread.
     ///
     /// The stop actions run after the request, in the order they were added.
-    /// The console reader also gets the kick signal until it has finished,
+    /// The console reader also gets the kick until it has finished,
     /// since a read of stdin is where the stop token cannot reach it. The wait
     /// for the threads ends when the last one has finished, or [`STOP_TIMEOUT`]
     /// after the stop actions have run. A thread still running then is left
@@ -421,17 +421,16 @@ impl IoThread {
         Ok(Self { handle, finished })
     }
 
-    /// Sends the kick signal to the thread until its flag is set, or until
-    /// `deadline` passes.
+    /// Kicks the thread out of its blocking read until its flag is set, or
+    /// until `deadline` passes.
     ///
-    /// The signal ends a blocking read on the thread with `EINTR`. It is sent
-    /// again after each wait, since a signal sent before the read blocks is
-    /// lost. Between two kicks the loop waits on `count` for at most a
-    /// millisecond. A note from any thread, this one included, ends that wait
-    /// sooner. The loop stops at the deadline when the signal cannot end the
-    /// read.
+    /// The kick, [`kick_thread`], ends a blocking read on the thread: the kick
+    /// signal ends it with `EINTR`. It is sent again after each wait, since a
+    /// kick sent before the read blocks is lost. Between two kicks the
+    /// loop waits on `count` for at most a millisecond. A note from any thread,
+    /// this one included, ends that wait sooner. The loop stops at the deadline
+    /// when the kick cannot end the read.
     fn kick_until_finished(&self, count: &FinishCount, deadline: Instant) {
-        use std::os::unix::thread::JoinHandleExt;
         loop {
             // The count is read before the flag, so a note that lands after the
             // check ends the wait below at once.
@@ -439,12 +438,7 @@ impl IoThread {
             if self.finished.load(Ordering::SeqCst) || Instant::now() >= deadline {
                 return;
             }
-            // SAFETY: the handle has not been joined, so its thread id is live;
-            // the handler is a no-op. The cast is for musl, where std and libc
-            // spell `pthread_t` differently.
-            unsafe {
-                libc::pthread_kill(self.handle.as_pthread_t() as libc::pthread_t, kick_signal())
-            };
+            kick_thread(&self.handle);
             let _ = count.wait_for(
                 finished + 1,
                 (Instant::now() + Duration::from_millis(1)).min(deadline),
@@ -658,8 +652,8 @@ mod tests {
         release.send(()).unwrap();
     }
 
-    // The thread blocks in a read until a kick ends it with `EINTR`, so the
-    // loop ends early only if its kick reaches the read.
+    // The thread blocks in a read until a kick ends it, so the loop ends
+    // early only if its kick reaches the read.
     #[test]
     fn kick_loop_ends_once_a_kick_ends_the_read() {
         crate::signal::install_kick_handler();
