@@ -16,8 +16,9 @@
 //! hypervisor: the identity page tables and the boot GDT, and the control
 //! register values that turn them on.
 //!
-//! Each backend writes these into guest RAM and loads the matching segment and
-//! control registers in its own register format.
+//! The shared setup writes these into guest RAM, and each backend loads the
+//! matching segment and control registers, which `regs` describes, in its own
+//! register format.
 
 use crate::arch::x86_64::layout::{GDT_ADDR, PDPT_ADDR, PML4_ADDR};
 use crate::memory::GuestRam;
@@ -30,6 +31,15 @@ pub(crate) const CR4_PAE: u64 = 0x0000_0020;
 pub(crate) const EFER_LME_LMA: u64 = 0x0000_0500;
 /// The limit of the boot GDT: a null, a code and a data descriptor.
 pub(crate) const GDT_LIMIT: u16 = 3 * 8 - 1;
+/// The selector of the boot GDT's 64-bit code segment.
+pub(crate) const CODE_SELECTOR: u16 = 0x08;
+/// The selector of the boot GDT's data segment.
+pub(crate) const DATA_SELECTOR: u16 = 0x10;
+/// The boot GDT's 64-bit code descriptor: present, code, long mode, 4 KiB
+/// granularity.
+pub(crate) const CODE_DESCRIPTOR: u64 = 0x00af_9b00_0000_ffff;
+/// The boot GDT's data descriptor: present, data, 32-bit, 4 KiB granularity.
+pub(crate) const DATA_DESCRIPTOR: u64 = 0x00cf_9300_0000_ffff;
 
 // Page-table entry bits.
 const PDE64_PRESENT_RW_PS: u64 = 0x83; // present | writable | page-size (1 GiB)
@@ -58,10 +68,8 @@ pub(crate) fn write_boot_page_tables(
 pub(crate) fn write_boot_gdt(
     ram: &GuestRam,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let code: u64 = 0x00af_9b00_0000_ffff; // present, code, long-mode, g
-    let data: u64 = 0x00cf_9300_0000_ffff; // present, data, 32-bit, g
     ram.write_u64(GDT_ADDR, 0)?;
-    ram.write_u64(GDT_ADDR + 8, code)?;
-    ram.write_u64(GDT_ADDR + 16, data)?;
+    ram.write_u64(GDT_ADDR + u64::from(CODE_SELECTOR), CODE_DESCRIPTOR)?;
+    ram.write_u64(GDT_ADDR + u64::from(DATA_SELECTOR), DATA_DESCRIPTOR)?;
     Ok(())
 }

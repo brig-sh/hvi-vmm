@@ -16,23 +16,22 @@
 //! code that builds it shows as a changed hash.
 //!
 //! The hashes were taken from the KVM backend before its boot steps, long-mode
-//! registers and CPUID patch move into code a second x86-64 backend can share,
-//! and the shared code must give the same bytes. They cover the ACPI tables
-//! and the MP table for the arguments KVM's boot passes, and guest RAM after
-//! the boot's load steps. The long-mode registers and the CPUID of a real vCPU
-//! depend on the host's KVM, so [`kvm_vcpu_snapshot`] prints their hashes for a
-//! comparison on one host, and checks the fields hvi sets.
+//! registers and CPUID patch moved into shared code (`setup`, `regs` and
+//! `cpuid` in `arch::x86_64`), and the shared code gives the same bytes.
+//! They cover the ACPI tables and the MP table for the arguments KVM's boot
+//! passes, and guest RAM after the boot's load steps. The long-mode registers
+//! of a real vCPU depend on the host's KVM, so [`kvm_vcpu_snapshot`] prints
+//! their hashes for a comparison on one host, and checks the fields hvi sets
+//! and the CPUID patch on the host's CPUID.
 
 use kvm_ioctls::Kvm;
 
 use super::cpuid::guest_cpuid;
 use super::regs::setup_long_mode;
-use crate::arch::x86_64::layout::{
-    ACPI_ADDR, BOOT_STACK, GDT_ADDR, MPTABLE_ADDR, PML4_ADDR, VIRTIO_MMIO_BASE,
-};
+use crate::arch::x86_64::layout::{BOOT_STACK, GDT_ADDR, PML4_ADDR, VIRTIO_MMIO_BASE};
 use crate::arch::x86_64::loader::tests::synthetic_bzimage;
-use crate::arch::x86_64::loader::{splice_kernel_args, LoadedKernel};
-use crate::arch::x86_64::longmode::{write_boot_gdt, write_boot_page_tables};
+use crate::arch::x86_64::regs::LongModeEntry;
+use crate::arch::x86_64::setup::load_guest;
 use crate::arch::x86_64::{acpi, mptable};
 use crate::config::BootConfig;
 use crate::devices::manager::{DeviceKind, DeviceRecord};
@@ -71,33 +70,9 @@ fn records() -> Vec<DeviceRecord> {
 /// The guest RAM the load snapshot fills.
 const RAM_BYTES: usize = 64 << 20;
 
-/// Loads a guest as the KVM boot does, for `num_cpus` vCPUs with
-/// level-triggered virtio lines when `level`, and returns the loaded kernel.
-fn kvm_load(cfg: &BootConfig, ram: &GuestRam, level: bool) -> LoadedKernel {
-    let records = records();
-    let cmdline = splice_kernel_args(cfg.cmdline.trim(), "console=ttyS0");
-    let initrd_len = cfg.initramfs.as_ref().map_or(0, |v| v.len() as u64);
-    let kernel = LoadedKernel::load(ram.memory(), &cfg.kernel, &cmdline, initrd_len).unwrap();
-    if let (Some(addr), Some(initramfs)) = (kernel.initrd_addr, &cfg.initramfs) {
-        ram.write(addr, initramfs).unwrap();
-    }
-    let virtio = acpi::virtio_devices(&records, level);
-    let level_triggered: Vec<u32> = virtio
-        .iter()
-        .filter(|device| device.level_triggered)
-        .map(|device| device.gsi)
-        .collect();
-    ram.write(MPTABLE_ADDR, &mptable::build(cfg.vcpus, &level_triggered))
-        .unwrap();
-    ram.write(ACPI_ADDR, &acpi::build(cfg.vcpus, &virtio))
-        .unwrap();
-    write_boot_page_tables(ram).unwrap();
-    write_boot_gdt(ram).unwrap();
-    kernel
-}
-
 /// Returns the hash of guest RAM and of the loaded kernel's fields after
-/// [`kvm_load`].
+/// [`load_guest`] loads a guest as the KVM boot does, for `num_cpus` vCPUs
+/// with level-triggered virtio lines when `level`.
 fn load_snapshot(num_cpus: u32, level: bool) -> (u64, u64) {
     let cfg = BootConfig {
         kernel: synthetic_bzimage(),
@@ -106,7 +81,7 @@ fn load_snapshot(num_cpus: u32, level: bool) -> (u64, u64) {
         ..BootConfig::with_no_devices(num_cpus)
     };
     let ram = GuestRam::from_ranges(&[(0, RAM_BYTES)]);
-    let kernel = kvm_load(&cfg, &ram, level);
+    let kernel = load_guest(&cfg, &ram, &records(), level).unwrap();
     let mut image = vec![0u8; RAM_BYTES];
     ram.read(0, &mut image).unwrap();
     let fields = format!(
@@ -293,22 +268,31 @@ fn kvm_vcpu_snapshot() {
     let vm = kvm.create_vm().unwrap();
     let vcpu = vm.create_vcpu(0).unwrap();
     let (entry, zero_page) = (0x0100_0200, 0x7000);
-    setup_long_mode(&vcpu, entry, zero_page).unwrap();
+    setup_long_mode(&vcpu, &LongModeEntry::new(entry, zero_page)).unwrap();
     let sregs = vcpu.get_sregs().unwrap();
     let regs = vcpu.get_regs().unwrap();
-    let cpuid = guest_cpuid(
-        kvm.get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
-            .unwrap(),
-    );
-    let cpuid_hash = cpuid.as_slice().iter().fold(0u64, |hash, entry| {
-        hash ^ fnv(bytes_of(entry)).rotate_left(entry.function)
-    });
+    // KVM's supported CPUID differs between two reads, by the APIC ids of the
+    // host CPU that answers, so the patch is checked against the bits it set
+    // before it was shared: leaf 1 ECX gains TSC-deadline and the hypervisor
+    // bit, and nothing else changes.
+    let supported = kvm
+        .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+        .unwrap();
+    let mut expected = supported.clone();
+    for entry in expected.as_mut_slice() {
+        if entry.function == 1 {
+            entry.ecx |= 1 << 24 | 1 << 31;
+        }
+    }
+    let cpuid = guest_cpuid(supported);
+    let same = cpuid.as_slice() == expected.as_slice();
     eprintln!(
-        "snapshot kvm sregs={:#018x} regs={:#018x} cpuid={cpuid_hash:#018x} entries={}",
+        "snapshot kvm sregs={:#018x} regs={:#018x} cpuid_as_before={same} entries={}",
         fnv(bytes_of(&sregs)),
         fnv(bytes_of(&regs)),
         cpuid.as_slice().len()
     );
+    assert!(same, "the CPUID differs from the one KVM's guests had");
     eprintln!(
         "snapshot kvm cs={:?} ds={:?} gdt={:?}",
         sregs.cs, sregs.ds, sregs.gdt

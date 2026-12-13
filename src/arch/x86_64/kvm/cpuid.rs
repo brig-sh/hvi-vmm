@@ -16,11 +16,7 @@
 
 use kvm_bindings::CpuId;
 
-/// The CPUID leaf 1 ECX bit that says the local APIC timer has a TSC-deadline
-/// mode.
-const CPUID_1_ECX_TSC_DEADLINE_TIMER: u32 = 1 << 24;
-/// The CPUID leaf 1 ECX bit that says the CPU runs under a hypervisor.
-const CPUID_1_ECX_HYPERVISOR: u32 = 1 << 31;
+use crate::arch::x86_64::cpuid::{self, CPUID_1_ECX_TSC_DEADLINE};
 
 /// Returns `supported`, the CPUID KVM supports, with the bits added that the
 /// guest needs.
@@ -31,16 +27,21 @@ const CPUID_1_ECX_HYPERVISOR: u32 = 1 << 31;
 /// boot IDT has no #UD vector. Without RDSEED, the kernel oopses in
 /// `random_init_early` and hangs.
 ///
-/// The hypervisor bit tells the guest it runs under KVM, so it reads KVM's
-/// leaves from `0x4000_0000` and uses the paravirtual features they list. The
-/// TSC-deadline bit offers the local APIC timer mode that KVM's in-kernel local
-/// APIC emulates. Every KVM that hvi runs on reports
-/// `KVM_CAP_TSC_DEADLINE_TIMER`, so the bit is set without a check. Newer KVMs
-/// report the hypervisor and TSC-deadline bits themselves.
+/// Leaf 1 goes through the shared [`cpuid::patch`], and leaf 6 does not, so
+/// the guest's leaf 6 is KVM's. The hypervisor bit the patch sets tells the
+/// guest it runs under KVM, so it reads KVM's leaves from `0x4000_0000` and
+/// uses the paravirtual features they list. The TSC-deadline bit offers the
+/// local APIC timer mode that KVM's in-kernel local APIC emulates. Every KVM
+/// that hvi runs on reports `KVM_CAP_TSC_DEADLINE_TIMER`, so the bit is set
+/// without a check. Newer KVMs report the hypervisor and TSC-deadline bits
+/// themselves.
 pub(super) fn guest_cpuid(mut supported: CpuId) -> CpuId {
     for entry in supported.as_mut_slice() {
         if entry.function == 1 {
-            entry.ecx |= CPUID_1_ECX_TSC_DEADLINE_TIMER | CPUID_1_ECX_HYPERVISOR;
+            let mut regs = [entry.eax, entry.ebx, entry.ecx, entry.edx];
+            cpuid::patch(entry.function, &mut regs);
+            regs[2] |= CPUID_1_ECX_TSC_DEADLINE;
+            [entry.eax, entry.ebx, entry.ecx, entry.edx] = regs;
         }
     }
     supported
@@ -50,7 +51,8 @@ pub(super) fn guest_cpuid(mut supported: CpuId) -> CpuId {
 mod tests {
     use kvm_bindings::{kvm_cpuid_entry2, CpuId};
 
-    use super::{guest_cpuid, CPUID_1_ECX_HYPERVISOR, CPUID_1_ECX_TSC_DEADLINE_TIMER};
+    use super::guest_cpuid;
+    use crate::arch::x86_64::cpuid::{CPUID_1_ECX_HYPERVISOR, CPUID_1_ECX_TSC_DEADLINE};
 
     /// Leaf 1 ECX as an older KVM, such as Linux 6.8's, reports it, with SSE3
     /// and x2APIC set and neither the hypervisor bit nor the TSC-deadline bit.
@@ -91,7 +93,7 @@ mod tests {
         let entries = cpuid.as_slice();
         assert_eq!(
             entries[0].ecx,
-            LEAF_1_ECX | CPUID_1_ECX_TSC_DEADLINE_TIMER | CPUID_1_ECX_HYPERVISOR
+            LEAF_1_ECX | CPUID_1_ECX_TSC_DEADLINE | CPUID_1_ECX_HYPERVISOR
         );
         assert_eq!(entries[1..], untouched);
     }

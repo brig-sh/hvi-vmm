@@ -19,13 +19,21 @@
 //! address map. `mptable` describes the CPUs to a guest booted without ACPI.
 //! `acpi` builds the ACPI tables, which describe the CPUs to a guest with ACPI
 //! and give it its power-off and reset. `longmode` writes the page tables and
-//! the GDT the boot vCPU enters long mode on, and `ports` the bus of the
-//! legacy devices on port I/O. `kvm` runs the guest on Linux.
+//! the GDT the boot vCPU enters long mode on, `regs` holds the registers it
+//! enters with, `cpuid` the CPUID bits every guest gets, `setup` the boot steps
+//! every backend takes, and `ports` the bus of the legacy devices on port I/O.
+//! `kvm` runs the guest on Linux.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod cpuid;
 pub mod layout;
 pub mod loader;
 pub(crate) mod longmode;
 pub(crate) mod ports;
+#[cfg(target_os = "linux")]
+pub(crate) mod regs;
+#[cfg(target_os = "linux")]
+pub(crate) mod setup;
 
 /// The most vCPUs an x86-64 guest can have.
 ///

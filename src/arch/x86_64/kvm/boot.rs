@@ -30,14 +30,10 @@ use super::cpuid::guest_cpuid;
 use super::ioapic::{IoApic, KernelIoApic};
 use super::regs::setup_long_mode;
 use super::vcpu::{run_cpu, VcpuContext};
-use crate::arch::x86_64::acpi;
-use crate::arch::x86_64::layout::{
-    virtio_slots, ACPI_ADDR, COM1_GSI, HIGH_RAM_BASE, MMIO_GAP_START, MPTABLE_ADDR, RAM_BASE,
-};
-use crate::arch::x86_64::loader::{splice_kernel_args, LoadedKernel};
-use crate::arch::x86_64::longmode::{write_boot_gdt, write_boot_page_tables};
-use crate::arch::x86_64::mptable;
+use crate::arch::x86_64::layout::{virtio_slots, COM1_GSI};
 use crate::arch::x86_64::ports::port_bus;
+use crate::arch::x86_64::regs::LongModeEntry;
+use crate::arch::x86_64::setup::{guest_ram, load_guest};
 use crate::config::{BootConfig, IrqChip, Stop};
 use crate::devices::irq;
 use crate::devices::legacy::uart16550::Uart16550;
@@ -48,8 +44,7 @@ use crate::hypervisor::kvm::{
     kick_handle, register_ioeventfd, run_guest, start_io_threads, Kicker,
 };
 use crate::hypervisor::vcpus::{Kick, Vcpus};
-use crate::memory::{GuestRam, SharedRam};
-use crate::plugin::{GuestArch, RamRegion};
+use crate::plugin::GuestArch;
 use crate::sandbox::Thread;
 use crate::signal::install_kick_handler;
 use crate::LOG_PREFIX;
@@ -77,34 +72,9 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     vm.set_tss_address(0xfffb_d000)?;
     vm.set_identity_map_address(0xfffb_c000)?;
 
-    // Guest RAM, split around the sub-4 GiB MMIO hole (see MMIO_GAP_START): the
-    // backing object is one contiguous memfd, and the high half is the bytes
-    // after the low half, mapped at HIGH_RAM_BASE. The object is shareable so
-    // an out-of-process plugin can map the same pages; KVM only needs a valid
-    // host address, so the guest is unaffected.
-    let low_bytes = cfg.mem_bytes.min(MMIO_GAP_START);
-    let high_bytes = cfg.mem_bytes.saturating_sub(low_bytes);
-    let shared_ram = SharedRam::new(cfg.mem_bytes as usize)?;
-    let mut regions = vec![RamRegion {
-        gpa: RAM_BASE,
-        size: low_bytes,
-        file_offset: 0,
-    }];
-    if high_bytes > 0 {
-        regions.push(RamRegion {
-            gpa: HIGH_RAM_BASE,
-            size: high_bytes,
-            file_offset: low_bytes,
-        });
-        eprintln!(
-            "{LOG_PREFIX} RAM {} MiB: {} MiB at {:#x} + {} MiB at {HIGH_RAM_BASE:#x}",
-            cfg.mem_bytes >> 20,
-            low_bytes >> 20,
-            RAM_BASE,
-            high_bytes >> 20
-        );
-    }
-    let ram = Arc::new(GuestRam::new(&shared_ram, &regions)?);
+    // Guest RAM, as `setup::guest_ram` describes. KVM only needs a valid host
+    // address, so the guest is unaffected by the object being shareable.
+    let (shared_ram, ram) = guest_ram(&cfg)?;
     ram.register_kvm_slots(&vm)?;
 
     let mode = cfg.irqchip.unwrap_or_default();
@@ -136,30 +106,9 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     });
     devices.attach_virtio_devices(&cfg, shared_ram.as_raw_fd())?;
 
-    // Kernel command line: the caller's args and the ttyS0 console. The devices
-    // are in the DSDT.
-    let ours = "console=ttyS0";
-    let cmdline = splice_kernel_args(cfg.cmdline.trim(), ours);
-
-    // Load the kernel, write boot_params and the command line, then place the
-    // initrd, the MP table and the ACPI tables.
-    let initrd_len = cfg.initramfs.as_ref().map_or(0, |v| v.len() as u64);
-    let kernel = LoadedKernel::load(ram.memory(), &cfg.kernel, &cmdline, initrd_len)?;
-    if let (Some(addr), Some(initramfs)) = (kernel.initrd_addr, &cfg.initramfs) {
-        ram.write(addr, initramfs)?;
-    }
-    // The in-kernel IOAPIC's virtio triggers hold a level-triggered line, and
-    // both tables tell the guest so.
-    let virtio = acpi::virtio_devices(devices.records(), mode == IrqChip::Kernel);
-    let level_triggered: Vec<u32> = virtio
-        .iter()
-        .filter(|device| device.level_triggered)
-        .map(|device| device.gsi)
-        .collect();
-    ram.write(MPTABLE_ADDR, &mptable::build(num_cpus, &level_triggered))?;
-    ram.write(ACPI_ADDR, &acpi::build(num_cpus, &virtio))?;
-    write_boot_page_tables(&ram)?;
-    write_boot_gdt(&ram)?;
+    // The kernel, the initramfs and the tables. The in-kernel IOAPIC's virtio
+    // triggers hold a level-triggered line, and both tables tell the guest so.
+    let kernel = load_guest(&cfg, &ram, devices.records(), mode == IrqChip::Kernel)?;
     eprintln!(
         "{LOG_PREFIX} {num_cpus} vCPU(s)  irqchip {mode}  {} entry@{:#x}",
         kernel.format, kernel.entry
@@ -188,7 +137,10 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
         let vcpu = vm.create_vcpu(u64::from(id))?;
         vcpu.set_cpuid2(&cpuid)?;
         if id == 0 {
-            setup_long_mode(&vcpu, kernel.entry, kernel.zero_page_addr)?;
+            setup_long_mode(
+                &vcpu,
+                &LongModeEntry::new(kernel.entry, kernel.zero_page_addr),
+            )?;
         }
         kick_handles.push(kick_handle(&vm, &vcpu)?);
         vcpus.push(vcpu);

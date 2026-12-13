@@ -19,11 +19,9 @@
 //! PIC and no PIT, or KVM's in-kernel one with a PIC and a PIT beside it
 //! (`create_irq_chip`, `create_pit2`), as `BootConfig::irqchip` chooses. The
 //! guest brings up its APs with INIT-SIPI-SIPI, which the kernel handles. The
-//! VMM enters the BSP in long mode and runs every vCPU thread. It builds the
-//! initial long-mode state (identity page tables, flat 64-bit segments,
-//! CR0/CR3/CR4/EFER), loads the bzImage or vmlinux, writes `boot_params` (see
-//! `super::loader`), and enters at the 64-bit entry with RSI pointing at the
-//! zero page.
+//! VMM enters the BSP in long mode and runs every vCPU thread. The shared
+//! `super::setup` loads the guest and `super::regs` gives the long-mode entry,
+//! with RSI pointing at the zero page.
 //!
 //! Devices are the shared virtio-mmio blk/net/vsock, whose registers are served
 //! on `KVM_EXIT_MMIO`, plus a 16550 serial on port I/O (`KVM_EXIT_IO`). The
