@@ -35,4 +35,6 @@ mod windows;
 #[cfg(all(test, windows))]
 pub(crate) use windows::testing;
 #[cfg(windows)]
+pub use windows::InheritedListener;
+#[cfg(windows)]
 pub(crate) use windows::{wsa_poll, UnixListener, UnixStream, Watch};

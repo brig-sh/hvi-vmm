@@ -43,15 +43,16 @@ use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::Shutdown;
 use std::os::windows::io::{
-    AsHandle, AsRawHandle, AsRawSocket, BorrowedHandle, OwnedHandle, RawSocket,
+    AsHandle, AsRawHandle, AsRawSocket, BorrowedHandle, FromRawSocket, OwnedHandle, RawSocket,
 };
 use std::time::Duration;
 
 use socket2::{Domain, SockAddr, Socket, Type};
+use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
 use windows_sys::Win32::Networking::WinSock::{
-    WSAEnumNetworkEvents, WSAEventSelect, WSAGetLastError, WSAPoll, FD_ACCEPT, FD_CLOSE,
-    FD_CLOSE_BIT, FD_READ, FD_WRITE, POLLERR, POLLHUP, POLLNVAL, POLLWRNORM, SOCKET, SOCKET_ERROR,
-    WSANETWORKEVENTS, WSAPOLLFD,
+    WSAEnumNetworkEvents, WSAEventSelect, WSAGetLastError, WSAPoll, WSAStartup, FD_ACCEPT,
+    FD_CLOSE, FD_CLOSE_BIT, FD_READ, FD_WRITE, POLLERR, POLLHUP, POLLNVAL, POLLWRNORM, SOCKET,
+    SOCKET_ERROR, WSADATA, WSANETWORKEVENTS, WSAPOLLFD,
 };
 use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -87,6 +88,26 @@ pub(crate) fn wsa_poll(fds: &mut [WSAPOLLFD]) -> io::Result<()> {
         return Err(wsa_error());
     }
     Ok(())
+}
+
+/// Starts Winsock once for the process, for a socket this process did not
+/// create with socket2, which starts it itself.
+///
+/// # Errors
+///
+/// Errors with the `WSAStartup` result when it failed, on every call.
+fn winsock_init() -> io::Result<()> {
+    static RESULT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let code = *RESULT.get_or_init(|| {
+        // SAFETY: plain data, for which all zeroes is valid.
+        let mut data: WSADATA = unsafe { std::mem::zeroed() };
+        // SAFETY: `data` is a writable `WSADATA` and the version is 2.2.
+        unsafe { WSAStartup(0x0202, &mut data) }
+    });
+    match code {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    }
 }
 
 /// Selects the network events `events` of `socket` for `event`, or none with
@@ -283,6 +304,19 @@ impl UnixListener {
         Self::selected(bind_listening(path)?)
     }
 
+    /// Takes the listening socket `raw` an outer hvi bound and this process
+    /// inherited, see [`InheritedListener`].
+    ///
+    /// # Errors
+    ///
+    /// Errors if Winsock cannot start or the socket cannot be selected for
+    /// `FD_ACCEPT`.
+    pub(crate) fn from_inherited(raw: usize) -> io::Result<Self> {
+        winsock_init()?;
+        // SAFETY: an inherited socket that nothing else in this process owns.
+        Self::selected(unsafe { Socket::from_raw_socket(raw as RawSocket) })
+    }
+
     /// Returns `sock`, selected for `FD_ACCEPT` on an event of its own.
     fn selected(sock: Socket) -> io::Result<Self> {
         let event = Event::manual()?;
@@ -313,6 +347,47 @@ impl UnixListener {
 impl AsRawSocket for UnixListener {
     fn as_raw_socket(&self) -> RawSocket {
         self.sock.as_raw_socket()
+    }
+}
+
+/// A listening socket the outer hvi binds for the copy it starts in an
+/// AppContainer, which inherits it (`sandbox::appcontainer`).
+///
+/// The copy may not create files in the socket's directory, so the outer
+/// binds the socket, restricts its file and listens, with the user's own
+/// rights, and the copy only accepts on it.
+pub struct InheritedListener(Socket);
+
+impl InheritedListener {
+    /// Binds and listens on `path`, and marks the socket inheritable.
+    ///
+    /// # Errors
+    ///
+    /// Errors as [`UnixListener::bind`] does, naming the path, or if the
+    /// socket cannot be made inheritable.
+    pub fn bind(path: &str) -> io::Result<Self> {
+        let sock = bind_listening(path).map_err(|e| {
+            io::Error::new(e.kind(), format!("binding the agent socket {path}: {e}"))
+        })?;
+        // SAFETY: a live socket, whose value is a kernel handle for the base
+        // provider that serves AF_UNIX.
+        if unsafe {
+            SetHandleInformation(
+                sock.as_raw_socket() as _,
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(sock))
+    }
+
+    /// Returns the socket's value, which the copy inherits as is.
+    #[must_use]
+    pub fn raw(&self) -> usize {
+        self.0.as_raw_socket() as usize
     }
 }
 

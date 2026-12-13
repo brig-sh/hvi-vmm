@@ -56,7 +56,10 @@
 //!   hvi processes out of each other, since each closes itself, and do nothing
 //!   for a process that is not hvi.
 //!
-//! Both need an AppContainer, which a process cannot put on itself.
+//! Both need an AppContainer, which a process cannot put on itself, so `hvi
+//! boot` starts itself again in one made for the run, granted the paths its
+//! command line names: see `super::appcontainer`. In that copy the lockdown
+//! comes on as before, and the summary says the run is in an AppContainer.
 //!
 //! The default DACL also reaches a file the process creates in a directory
 //! that passes no inheritable ACE down, which an ordinary NTFS tree always
@@ -113,6 +116,9 @@ pub struct Entered {
     /// Whether the token is elevated, so the Administrators group and High
     /// integrity stay after the privileges are gone.
     pub elevated: bool,
+    /// Whether the process runs in an AppContainer (`super::appcontainer`),
+    /// which narrows its access to what the run was granted.
+    pub contained: bool,
 }
 
 impl Entered {
@@ -120,8 +126,10 @@ impl Entered {
     /// whose access the process keeps.
     ///
     /// An elevated token has no privileges left after the lockdown, and still
-    /// holds the Administrators group at High integrity, so the line says that
-    /// the run keeps an administrator's access.
+    /// holds the Administrators group at High integrity, so outside a
+    /// container the line says that the run keeps an administrator's access.
+    /// In one, an object must name the container as well, whatever the
+    /// groups, so the line says that instead.
     #[must_use]
     pub fn summary(&self) -> String {
         let job = if self.ui_limits {
@@ -129,7 +137,9 @@ impl Entered {
         } else {
             "one process; no UI limits, since the job hvi started in refused them"
         };
-        let access = if self.elevated {
+        let access = if self.contained {
+            "in an AppContainer: file, registry and process access is what this run was granted"
+        } else if self.elevated {
             "the token is elevated: the Administrators group and High integrity stay, so file, \
              registry and process access is an administrator's; hvi needs no elevation"
         } else {
@@ -236,6 +246,7 @@ pub fn enter() -> io::Result<Entered> {
     }
     let token = Token::this_process(TOKEN_QUERY)?;
     let elevated = token.is_elevated()?;
+    let contained = token.is_app_container()?;
     let ui_limits = limit_job()?;
     remove_privileges()?;
     close_to_others()?;
@@ -245,6 +256,7 @@ pub fn enter() -> io::Result<Entered> {
     let done = Entered {
         ui_limits,
         elevated,
+        contained,
     };
     *entered = Some(done);
     Ok(done)
@@ -752,23 +764,34 @@ pub fn selftest() -> io::Result<u32> {
 mod tests {
     use super::Entered;
 
-    fn line(ui_limits: bool, elevated: bool) -> String {
+    fn line(ui_limits: bool, elevated: bool, contained: bool) -> String {
         Entered {
             ui_limits,
             elevated,
+            contained,
         }
         .summary()
     }
 
     #[test]
     fn the_lockdown_line_of_an_elevated_run_names_the_administrators_group() {
-        let plain = line(true, false);
+        let plain = line(true, false, false);
         assert!(plain.contains("process access is the user's"), "{plain}");
         assert!(!plain.contains("Administrators"), "{plain}");
-        let elevated = line(true, true);
+        let elevated = line(true, true, false);
         assert!(elevated.contains("Administrators group"), "{elevated}");
         assert!(elevated.contains("High integrity"), "{elevated}");
-        assert!(line(false, false).contains("no UI limits"));
+        assert!(line(false, false, false).contains("no UI limits"));
+    }
+
+    #[test]
+    fn the_lockdown_line_of_a_contained_run_claims_no_administrator_access() {
+        for elevated in [false, true] {
+            let line = line(true, elevated, true);
+            assert!(line.contains("AppContainer"), "{line}");
+            assert!(line.contains("what this run was granted"), "{line}");
+            assert!(!line.contains("Administrators"), "{line}");
+        }
     }
 
     // A test process never enters the lockdown, which cannot be undone, so

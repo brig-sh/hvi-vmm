@@ -79,11 +79,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("sandbox selftest: every probe matched the profile");
                 Ok(())
             }
-            // On Windows the same subcommand proves the lockdown: it enters it
-            // in this process and checks each refusal against the same call
-            // made before.
+            // On Windows the same subcommand proves the AppContainer, in a
+            // probe process started in a fresh one, and then the lockdown: it
+            // enters it in this process and checks each refusal against the
+            // same call made before. The container goes first, since the
+            // lockdown refuses the probe's process.
             #[cfg(target_os = "windows")]
             {
+                let bad = hvi::sandbox::appcontainer::selftest()?;
+                if bad > 0 {
+                    return Err(format!(
+                        "{bad} AppContainer probe(s) did not behave as the container says they \
+                         should"
+                    )
+                    .into());
+                }
                 let bad = hvi::sandbox::lockdown::selftest()?;
                 if bad > 0 {
                     return Err(format!(
@@ -98,6 +108,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             {
                 Err("`sandbox-selftest` exercises Seatbelt and the Windows lockdown".into())
             }
+        }
+        // The half of `sandbox-selftest` that runs in the AppContainer. Not a
+        // command for people: it exits with a bit set for each probe that
+        // went the wrong way, which the selftest reads.
+        #[cfg(target_os = "windows")]
+        Some("__appcontainer-probe") => {
+            std::process::exit(hvi::sandbox::appcontainer::probe(&args[2..]));
         }
         // The Linux counterpart: installs the production seccomp allowlists in
         // child processes and reports which syscalls survived. Needs no
@@ -445,6 +462,27 @@ fn boot_guest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if dump_after.is_some() && dump_memory.is_none() {
         return Err("--dump-after needs --dump-memory <path>".into());
     }
+    // On Windows a sandboxed run boots in a copy of this process started in
+    // an AppContainer made for it, granted the paths below and nothing else
+    // of the user's. This process waits for the copy and ends with its exit
+    // code. Nothing above opened a file, so the copy opens every one itself.
+    #[cfg(windows)]
+    if sandbox {
+        let inputs = hvi::sandbox::appcontainer::Inputs {
+            kernel: kernel.as_deref().ok_or("boot needs --kernel <Image>")?,
+            initramfs: initramfs.as_deref(),
+            disks: &disks,
+            shares: &fs_shares,
+            net_gateway: net_gateway.as_deref(),
+            agent_sock: agent_sock.as_deref(),
+            events: events.as_deref(),
+            trace_io: trace_io.as_deref(),
+        };
+        if let Some(code) = hvi::sandbox::appcontainer::run_contained(&inputs)? {
+            #[allow(clippy::cast_possible_wrap)]
+            std::process::exit(code as i32);
+        }
+    }
     // One boot takes one plugin, so the requested tools are chained.
     let mut tools = Chain::new();
     #[cfg(unix)]
@@ -523,7 +561,7 @@ fn tag_taken(shares: &[config::FsShare], sockets: &[config::FsConfig], tag: &str
 /// Returns the path and the reason when it does not resolve or is not a
 /// directory.
 fn export_dir(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let resolved = std::fs::canonicalize(path)
+    let resolved = config::resolve_export(path)
         .map_err(|e| format!("virtio-fs export {}: {e}", path.display()))?;
     if !resolved.is_dir() {
         return Err(format!(

@@ -775,11 +775,13 @@ pub(crate) fn statfs_of(
 /// terminator.
 ///
 /// `\\?\C:\x` and `C:\x` become `\??\C:\x`, and `\\?\UNC\s\p` and `\\s\p`
-/// become `\??\UNC\s\p`. The root of a share is opened by this path once;
-/// everything below it is opened relative to a handle. A relative path, a
-/// drive-relative one (`C:x` names the current directory of a drive, which
-/// depends on the process), the device namespace (`\\.\`), an NT path and an
-/// embedded NUL are refused.
+/// become `\??\UNC\s\p`. `\\?\GLOBALROOT\Device\d\x`, the form
+/// `config::resolve_export` gives when an AppContainer is refused the drive
+/// letter, becomes `\Device\d\x`. The root of a share is opened by this path
+/// once; everything below it is opened relative to a handle. A relative path,
+/// a drive-relative one (`C:x` names the current directory of a drive, which
+/// depends on the process), the device namespace (`\\.\`), an NT path, any
+/// other form below `\\?\GLOBALROOT` and an embedded NUL are refused.
 ///
 /// # Errors
 ///
@@ -795,6 +797,8 @@ pub(crate) fn nt_path_of(canonical: &str) -> Result<Vec<u16>, i32> {
     };
     let path = if let Some(rest) = canonical.strip_prefix(r"\\?\UNC\") {
         unc_path(rest)?
+    } else if let Some(rest) = canonical.strip_prefix(r"\\?\GLOBALROOT") {
+        device_path(rest)?
     } else if let Some(rest) = canonical.strip_prefix(r"\\?\") {
         if !rooted_drive(rest) {
             return Err(EINVAL);
@@ -810,6 +814,16 @@ pub(crate) fn nt_path_of(canonical: &str) -> Result<Vec<u16>, i32> {
         return Err(EINVAL);
     };
     Ok(path.encode_utf16().collect())
+}
+
+/// The NT path `\Device\name\...` that follows `\\?\GLOBALROOT`. Only a
+/// device with a name and a path below it is taken.
+fn device_path(rest: &str) -> Result<String, i32> {
+    let below = rest.strip_prefix(r"\Device\").ok_or(EINVAL)?;
+    match below.split_once('\\') {
+        Some((device, _)) if !device.is_empty() => Ok(rest.to_string()),
+        _ => Err(EINVAL),
+    }
 }
 
 /// The NT path of the UNC path `server\share\...` that follows the `\\`.
@@ -2247,6 +2261,26 @@ mod tests {
             "C:\\x\0",
             r"\\",
             r"\\\p",
+        ] {
+            assert_eq!(nt_path_of(path), Err(EINVAL), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn nt_path_of_takes_a_device_path_below_globalroot() {
+        assert_eq!(
+            nt_path_of(r"\\?\GLOBALROOT\Device\HarddiskVolume6\gaps\share"),
+            Ok(wide(r"\Device\HarddiskVolume6\gaps\share"))
+        );
+        for path in [
+            r"\\?\GLOBALROOT",
+            r"\\?\GLOBALROOT\",
+            r"\\?\GLOBALROOT\Device",
+            r"\\?\GLOBALROOT\Device\",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume6",
+            r"\\?\GLOBALROOT\Device\\x",
+            r"\\?\GLOBALROOT\??\C:\x",
+            r"\\?\GLOBALROOTx\Device\d\x",
         ] {
             assert_eq!(nt_path_of(path), Err(EINVAL), "{path:?}");
         }

@@ -62,8 +62,6 @@ pub(crate) struct Export {
 ///
 /// Errors if a share's directory does not resolve, or its device cannot be
 /// made.
-// An export's root is resolved once, before any guest request; see clippy.toml.
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
     let shares = &cfg.fs_shares;
     if shares.is_empty() {
@@ -105,7 +103,7 @@ pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
     );
     let mut exports = Vec::with_capacity(shares.len());
     for (index, share) in shares.iter().enumerate() {
-        let root = std::fs::canonicalize(&share.path)?;
+        let root = crate::config::resolve_export(&share.path)?;
         let writable = share.mode.writable();
         eprintln!(
             "{LOG_PREFIX} virtio-fs[{index}]: {} as {:?} ({})",

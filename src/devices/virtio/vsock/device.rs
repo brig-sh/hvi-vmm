@@ -123,7 +123,8 @@ pub(super) fn bind(path: &str) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Binds the agent socket at `path`, in non-blocking mode.
+/// Binds the agent socket at `path`, in non-blocking mode, or takes the
+/// listener an outer hvi bound there for a copy in an AppContainer.
 ///
 /// `UnixListener::bind` replaces a stale socket file at `path` first.
 ///
@@ -133,6 +134,15 @@ pub(super) fn bind(path: &str) -> io::Result<UnixListener> {
 /// at `path`.
 #[cfg(windows)]
 pub(super) fn bind(path: &str) -> io::Result<UnixListener> {
+    // A copy in an AppContainer takes the listener its outer hvi bound at
+    // `path`, since it may not create the socket file itself.
+    if let Some(raw) = std::env::var(crate::sandbox::appcontainer::AGENT_LISTENER_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|_| crate::sandbox::appcontainer::in_appcontainer().unwrap_or(false))
+    {
+        return UnixListener::from_inherited(raw);
+    }
     UnixListener::bind(path)
         .map_err(|e| io::Error::new(e.kind(), format!("binding the agent socket {path}: {e}")))
 }

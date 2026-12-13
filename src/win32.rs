@@ -37,8 +37,8 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
     CopySid, CreateWellKnownSid, EqualSid, GetLengthSid, GetTokenInformation, TokenElevation,
-    TokenUser, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION,
-    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+    TokenIsAppContainer, TokenUser, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+    TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -46,8 +46,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
@@ -241,7 +241,7 @@ impl Event {
     ///
     /// Errors if `CreateEventW` fails.
     pub(crate) fn manual() -> io::Result<Self> {
-        Self::create(true)
+        Self::create(true, false)
     }
 
     /// Returns an auto-reset event that is not set.
@@ -250,15 +250,25 @@ impl Event {
     ///
     /// Errors if `CreateEventW` fails.
     pub(crate) fn auto() -> io::Result<Self> {
-        Self::create(false)
+        Self::create(false, false)
+    }
+
+    /// Returns a manual-reset event that is not set and whose handle a child
+    /// process can inherit.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `CreateEventW` fails.
+    pub(crate) fn inheritable() -> io::Result<Self> {
+        Self::create(true, true)
     }
 
     /// Creates the event.
-    fn create(manual: bool) -> io::Result<Self> {
+    fn create(manual: bool, inheritable: bool) -> io::Result<Self> {
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: null_mut(),
-            bInheritHandle: 0,
+            bInheritHandle: i32::from(inheritable),
         };
         // SAFETY: `attributes` is live for the call and the event has no name.
         let raw = unsafe { CreateEventW(&attributes, i32::from(manual), 0, null()) };
@@ -408,6 +418,31 @@ impl Job {
         std::mem::forget(self);
         Ok(())
     }
+
+    /// Returns the `LimitFlags` of the innermost job this process is in.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the process is in no job, or the query fails.
+    pub(crate) fn this_process_limits() -> io::Result<u32> {
+        // SAFETY: plain data, for which all zeroes is valid.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a null job is the innermost one of this process, and `info`
+        // is the structure the class names, by size.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                null_mut(),
+                JobObjectExtendedLimitInformation,
+                (&raw mut info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("QueryInformationJobObject"));
+        }
+        Ok(info.BasicLimitInformation.LimitFlags)
+    }
 }
 
 /// This process's access token.
@@ -469,6 +504,15 @@ impl Token {
     pub(crate) fn is_elevated(&self) -> io::Result<bool> {
         const _: () = assert!(size_of::<TOKEN_ELEVATION>() == size_of::<u32>());
         Ok(self.dword(TokenElevation)? != 0)
+    }
+
+    /// Returns whether the token is an AppContainer's.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the token cannot be read.
+    pub(crate) fn is_app_container(&self) -> io::Result<bool> {
+        Ok(self.dword(TokenIsAppContainer)? != 0)
     }
 
     /// Returns the SID of the token's user.
@@ -688,5 +732,28 @@ mod tests {
         assert_eq!(wait_any(&handles, None).unwrap(), Some(1));
         a.set();
         assert_eq!(wait_any(&handles, None).unwrap(), Some(0));
+    }
+
+    // A process in a kill-on-close job ends when the job's last handle
+    // closes, which is how an AppContainer copy ends with the hvi that
+    // started it.
+    #[test]
+    fn closing_a_kill_on_close_job_ends_its_process() {
+        use std::os::windows::io::AsHandle as _;
+        use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let job = Job::new().unwrap();
+        job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0).unwrap();
+        job.assign(child.as_handle()).unwrap();
+        let start = Instant::now();
+        drop(job);
+        child.wait().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the child outlived its job"
+        );
     }
 }

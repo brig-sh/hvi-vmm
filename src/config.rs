@@ -418,11 +418,9 @@ pub fn check_export_overlap(shares: &[FsShare]) -> Result<(), String> {
     // A path that does not resolve is not this check's to report: the backend
     // opens it a moment later and fails with the real reason. Compare what was
     // asked for instead.
-    // Export roots, resolved once before any guest runs; see clippy.toml.
-    #[allow(clippy::disallowed_methods)]
     let roots: Vec<PathBuf> = shares
         .iter()
-        .map(|share| std::fs::canonicalize(&share.path).unwrap_or_else(|_| share.path.clone()))
+        .map(|share| resolve_export(&share.path).unwrap_or_else(|_| share.path.clone()))
         .collect();
     let name = |m: ShareMode| if m.writable() { "rw" } else { "ro" };
     for (i, a) in shares.iter().enumerate() {
@@ -467,6 +465,73 @@ pub fn check_export_overlap(shares: &[FsShare]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Returns the canonical form of the export root `path`.
+///
+/// On Windows, a process in an AppContainer may be refused the drive letter
+/// of a volume, which `std::fs::canonicalize` asks the mount manager for.
+/// Windows Server 2025 refuses it. The root is then named by its NT path
+/// below `\\?\GLOBALROOT`, which opens the same directory.
+///
+/// # Errors
+///
+/// Returns the error of resolving `path`.
+// Export roots are resolved once, before any guest runs; see clippy.toml.
+#[allow(clippy::disallowed_methods)]
+pub fn resolve_export(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let error = match std::fs::canonicalize(path) {
+        Ok(resolved) => return Ok(resolved),
+        Err(e) => e,
+    };
+    #[cfg(windows)]
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        if let Some(resolved) = nt_path(path) {
+            return Ok(resolved);
+        }
+    }
+    Err(error)
+}
+
+/// Returns `path` resolved as `std::fs::canonicalize` does, but named by its
+/// NT path below `\\?\GLOBALROOT`, or `None` when it does not open.
+// Export roots are resolved once, before any guest runs; see clippy.toml.
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
+fn nt_path(path: &std::path::Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, VOLUME_NAME_NT,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: `file` is open and the buffer holds the length passed.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                u32::try_from(buffer.len()).ok()?,
+                VOLUME_NAME_NT,
+            )
+        } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buffer.len() {
+            let mut full: Vec<u16> = r"\\?\GLOBALROOT".encode_utf16().collect();
+            full.extend_from_slice(&buffer[..len]);
+            return Some(std::ffi::OsString::from_wide(&full).into());
+        }
+        // Too short: `len` is the size needed, with its terminating NUL.
+        buffer.resize(len, 0);
+    }
 }
 
 /// One host file or block device backing a virtio-blk disk.
@@ -1878,5 +1943,59 @@ mod tests {
             BootConfig::with_no_devices(255).check().unwrap_err(),
             "x86-64 supports at most 254 vCPUs (asked for 255)"
         );
+    }
+}
+
+// The tests make, read and remove their own directories by path; no guest
+// supplies a component.
+#[cfg(all(test, windows))]
+#[allow(clippy::disallowed_methods)]
+mod resolve_export_tests {
+    use super::{nt_path, resolve_export};
+
+    /// Returns a fresh directory below the temporary directory.
+    fn fresh_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hvi-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_directory_resolves_as_canonicalize_resolves_it() {
+        let dir = fresh_dir("resolve");
+        assert_eq!(
+            resolve_export(&dir).unwrap(),
+            std::fs::canonicalize(&dir).unwrap()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The fallback a contained run takes on Windows Server 2025, where the
+    // drive letter is refused: the GLOBALROOT name must open the same
+    // directory, not merely parse.
+    #[test]
+    fn the_nt_name_opens_the_same_directory() {
+        let dir = fresh_dir("ntname");
+        let nt = nt_path(&dir).expect("the directory opens");
+        assert!(
+            nt.to_string_lossy().starts_with(r"\\?\GLOBALROOT\Device\"),
+            "{}",
+            nt.display()
+        );
+        std::fs::write(nt.join("through-nt.txt"), b"same directory").unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("through-nt.txt")).unwrap(),
+            b"same directory"
+        );
+        assert!(std::fs::metadata(&nt).unwrap().is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_path_has_no_nt_name_and_does_not_resolve() {
+        let missing = std::env::temp_dir().join(format!("hvi-missing-{}", std::process::id()));
+        assert!(nt_path(&missing).is_none());
+        assert!(resolve_export(&missing).is_err());
     }
 }

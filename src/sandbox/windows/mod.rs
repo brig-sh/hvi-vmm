@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The Windows confinement: the `lockdown` the VMM process enters.
+//! The Windows confinement: the `lockdown` the VMM process enters, and the
+//! `appcontainer` a run boots in, whose Windows half is `imp`.
 //!
 //! The lockdown takes away what a VMM never needs (the win32k system calls,
 //! child processes, dynamic code, privileges), closes the process and its
 //! threads to other processes of the same user, and does not narrow which
 //! files or processes the process itself can open: see `lockdown` for what is
-//! left.
+//! left. `boot` runs in an AppContainer made for the run, which does narrow
+//! them to what the command line names: see `appcontainer`.
 //!
 //! Every DACL here is built one way, by `SetEntriesInAclW`, in `dacl`.
 
+pub mod appcontainer;
+mod imp;
 pub mod lockdown;
 
 /// The DACLs the lockdown and the agent socket put on their objects, and the
@@ -34,7 +38,8 @@ pub(crate) mod dacl {
     use windows_sys::Win32::Foundation::GENERIC_ALL;
     use windows_sys::Win32::Security::Authorization::{
         GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-        NO_MULTIPLE_TRUSTEE, SE_OBJECT_TYPE, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_OBJECT_TYPE, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+        TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
         WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinLocalSystemSid, ACL,
@@ -75,6 +80,16 @@ pub(crate) mod dacl {
             grfAccessPermissions: mask,
             grfAccessMode: GRANT_ACCESS,
             grfInheritance: inheritance,
+            Trustee: trustee(sid),
+        }
+    }
+
+    /// Returns the entry that removes every ACE of `sid`.
+    pub(crate) fn revoke(sid: PSID) -> EXPLICIT_ACCESS_W {
+        EXPLICIT_ACCESS_W {
+            grfAccessPermissions: 0,
+            grfAccessMode: REVOKE_ACCESS,
+            grfInheritance: 0,
             Trustee: trustee(sid),
         }
     }

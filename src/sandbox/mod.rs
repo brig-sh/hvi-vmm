@@ -17,10 +17,11 @@
 //! The virtio devices parse guest-controlled data in the same process as the
 //! vCPU threads, so hvi confines that process. `seccomp` installs seccomp-bpf
 //! allowlists on Linux, one per thread, `seatbelt` enters a Seatbelt profile
-//! on macOS, and on Windows `lockdown` (in `windows`) sets process mitigation
-//! policies, a job object and a token without privileges. Each has a selftest
-//! that checks the confinement holds, run as `hvi seccomp-selftest` on Linux
-//! and `hvi sandbox-selftest` on macOS and Windows.
+//! on macOS, and on Windows `lockdown` sets process mitigation policies, a job
+//! object and a token without privileges, and `appcontainer` boots the run in
+//! an AppContainer of its own (both in `windows`). Each has a selftest that
+//! checks the confinement holds, run as `hvi seccomp-selftest` on Linux and
+//! `hvi sandbox-selftest` on macOS and Windows.
 
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
@@ -30,7 +31,7 @@ pub mod seccomp;
 pub mod windows;
 
 #[cfg(target_os = "windows")]
-pub use windows::lockdown;
+pub use windows::{appcontainer, lockdown};
 
 /// Which seccomp filter a thread installs on itself on Linux.
 ///

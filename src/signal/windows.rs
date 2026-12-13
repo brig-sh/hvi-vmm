@@ -102,7 +102,35 @@ pub(crate) fn start_stop_signal_thread() -> io::Result<()> {
         return Err(crate::win32::last_error("SetConsoleCtrlHandler"));
     }
     state.installed = true;
+    watch_stop_event();
     Ok(())
+}
+
+/// In a copy that an outer hvi started in an AppContainer, waits on the event
+/// the outer sets to stop it and acts on it as on Ctrl+Break.
+///
+/// The copy has a console of its own, so the console events the outer gets,
+/// from a user or from `hull stop`, do not reach it. The outer passes the
+/// event's handle in `sandbox::appcontainer::STOP_EVENT_ENV`; another process
+/// sees nothing there and starts no thread.
+fn watch_stop_event() {
+    use std::os::windows::io::BorrowedHandle;
+
+    let Some(raw) = std::env::var(crate::sandbox::appcontainer::STOP_EVENT_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|_| crate::sandbox::appcontainer::in_appcontainer().unwrap_or(false))
+    else {
+        return;
+    };
+    // SAFETY: an inherited event handle, open for the life of the process.
+    let event = unsafe { BorrowedHandle::borrow_raw(raw as _) };
+    std::thread::spawn(move || {
+        if crate::win32::wait_any(&[event], None).is_ok() {
+            // SAFETY: the routine only reads shared state and requests a stop.
+            unsafe { control_routine(CTRL_BREAK_EVENT) };
+        }
+    });
 }
 
 /// How long the control routine holds a close, logoff or shutdown event back

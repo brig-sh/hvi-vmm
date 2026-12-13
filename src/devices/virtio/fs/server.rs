@@ -1542,9 +1542,8 @@ impl VirtioFs {
         // would make that comparison depend on how the caller spelled the
         // path.
         // The export root, resolved once when the share is built. Everything
-        // below it resolves relative to a descriptor instead; see clippy.toml.
-        #[allow(clippy::disallowed_methods)]
-        let root = std::fs::canonicalize(&root)?;
+        // below it resolves relative to a descriptor instead.
+        let root = crate::config::resolve_export(&root)?;
         // Opened once, and every walk starts from this descriptor. The root
         // node's key is taken from the same descriptor below, so a host-side
         // swap of the path cannot leave the key on one inode and the walks on
