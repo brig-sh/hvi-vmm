@@ -28,6 +28,8 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod budget;
 #[cfg(target_os = "macos")]
+pub(crate) mod fuse;
+#[cfg(target_os = "macos")]
 pub mod server;
 pub mod vhost_user;
 #[cfg(target_os = "macos")]
