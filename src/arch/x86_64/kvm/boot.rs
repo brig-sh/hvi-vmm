@@ -28,14 +28,16 @@ use kvm_ioctls::{Cap, Kvm};
 
 use super::cpuid::guest_cpuid;
 use super::ioapic::{IoApic, KernelIoApic};
-use super::regs::{setup_long_mode, write_boot_gdt, write_boot_page_tables};
-use super::vcpu::{port_bus, run_cpu, VcpuContext};
+use super::regs::setup_long_mode;
+use super::vcpu::{run_cpu, VcpuContext};
 use crate::arch::x86_64::acpi;
 use crate::arch::x86_64::layout::{
     virtio_slots, ACPI_ADDR, COM1_GSI, HIGH_RAM_BASE, MMIO_GAP_START, MPTABLE_ADDR, RAM_BASE,
 };
 use crate::arch::x86_64::loader::{splice_kernel_args, LoadedKernel};
+use crate::arch::x86_64::longmode::{write_boot_gdt, write_boot_page_tables};
 use crate::arch::x86_64::mptable;
+use crate::arch::x86_64::ports::port_bus;
 use crate::config::{BootConfig, IrqChip, Stop};
 use crate::devices::irq;
 use crate::devices::legacy::uart16550::Uart16550;

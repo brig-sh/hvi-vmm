@@ -12,22 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The long-mode state the boot vCPU of an x86-64 guest enters with: the
-//! identity page tables, the boot GDT, and the segment and control registers
-//! that point at them.
+//! The long-mode state the boot vCPU of an x86-64 guest enters with on KVM:
+//! the segment and control registers that point at the identity page tables
+//! and the boot GDT `longmode` writes.
 
 use kvm_bindings::{kvm_dtable, kvm_segment};
 use kvm_ioctls::VcpuFd;
 
-use crate::arch::x86_64::layout::{BOOT_STACK, GDT_ADDR, PDPT_ADDR, PML4_ADDR};
-use crate::memory::GuestRam;
-
-// Long-mode control-register values and page-table entry bits.
-const CR0_PE_PG: u64 = 0x8005_0033; // PE|MP|ET|NE|WP|AM|PG
-const CR4_PAE: u64 = 0x0000_0020; // PAE
-const EFER_LME_LMA: u64 = 0x0000_0500; // LME|LMA
-const PDE64_PRESENT_RW_PS: u64 = 0x83; // present | writable | page-size (1 GiB)
-const PDE64_PRESENT_RW: u64 = 0x03; // present | writable (table)
+use crate::arch::x86_64::layout::{BOOT_STACK, GDT_ADDR, PML4_ADDR};
+use crate::arch::x86_64::longmode::{CR0_PE_PG, CR4_PAE, EFER_LME_LMA, GDT_LIMIT};
 
 /// Returns a flat segment for `KVM_SET_SREGS`, with base 0 and a 4 GiB limit.
 fn seg(selector: u16, code: bool) -> kvm_segment {
@@ -65,7 +58,7 @@ pub(super) fn setup_long_mode(
     sregs.ss = ds;
     sregs.gdt = kvm_dtable {
         base: GDT_ADDR,
-        limit: 3 * 8 - 1,
+        limit: GDT_LIMIT,
         padding: [0; 3],
     };
     sregs.cr3 = PML4_ADDR;
@@ -81,32 +74,5 @@ pub(super) fn setup_long_mode(
     regs.rbp = BOOT_STACK;
     regs.rflags = 0x2; // reserved bit set
     vcpu.set_regs(&regs)?;
-    Ok(())
-}
-
-/// Identity-maps the first 4 GiB with 1 GiB pages.
-///
-/// `PML4[0]` points at the PDPT, and `PDPT[0..4]` are the pages. They cover
-/// RAM, the virtio MMIO hole and the APIC region.
-pub(super) fn write_boot_page_tables(
-    ram: &GuestRam,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    ram.write_u64(PML4_ADDR, PDPT_ADDR | PDE64_PRESENT_RW)?;
-    for i in 0..4u64 {
-        ram.write_u64(PDPT_ADDR + i * 8, (i << 30) | PDE64_PRESENT_RW_PS)?;
-    }
-    Ok(())
-}
-
-/// Writes the boot GDT, with a null entry and code and data entries that match
-/// [`seg`].
-pub(super) fn write_boot_gdt(
-    ram: &GuestRam,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let code: u64 = 0x00af_9b00_0000_ffff; // present, code, long-mode, g
-    let data: u64 = 0x00cf_9300_0000_ffff; // present, data, 32-bit, g
-    ram.write_u64(GDT_ADDR, 0)?;
-    ram.write_u64(GDT_ADDR + 8, code)?;
-    ram.write_u64(GDT_ADDR + 16, data)?;
     Ok(())
 }

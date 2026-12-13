@@ -44,7 +44,10 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, VmFd};
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::arch::x86_64::layout::{IOAPIC_ADDR, IOAPIC_INPUTS, NMI_STATUS_PORT, PIC_PORTS};
+use crate::arch::x86_64::layout::{IOAPIC_ADDR, IOAPIC_INPUTS};
+use crate::arch::x86_64::ports::attach_no_pic;
+#[cfg(doc)]
+use crate::arch::x86_64::ports::{NmiStatus, NoPic};
 use crate::config::Stop;
 use crate::devices::bus::{self, Bus};
 use crate::devices::irq;
@@ -420,11 +423,7 @@ impl IoApic {
             REGISTERS_LEN,
             Arc::clone(self) as Arc<dyn bus::Device>,
         )?;
-        for port in PIC_PORTS {
-            port_bus.insert(u64::from(port), 2, Arc::new(NoPic))?;
-        }
-        port_bus.insert(u64::from(NMI_STATUS_PORT), 1, Arc::new(NmiStatus))?;
-        Ok(())
+        attach_no_pic(port_bus)
     }
 
     /// Returns input `gsi`, or `None` if the IOAPIC has no such input.
@@ -624,48 +623,6 @@ impl irq::Line for Input {
         } else {
             Ok(())
         }
-    }
-}
-
-/// The ports of the absent 8259 pair beside an [`IoApic`], which read 0 and
-/// ignore writes.
-///
-/// Linux probes for the master PIC by writing its mask register and reading it
-/// back, and finds none when the value differs.
-pub(super) struct NoPic;
-
-impl bus::Device for NoPic {
-    fn read(&self, _offset: u64, data: &mut [u8]) {
-        data.fill(0);
-    }
-
-    fn write(&self, _offset: u64, _data: &[u8]) -> Option<Stop> {
-        None
-    }
-}
-
-/// The NMI status and control port beside an [`IoApic`], which reads
-/// [`NmiStatus::TIMER_OUT`] and ignores writes.
-///
-/// Linux reads the port for the reason of an NMI no handler claims. The two
-/// top bits say a system error or an I/O check raised it, and hvi raises
-/// neither. KVM serves the port only beside its PIT, which a guest of the
-/// split irqchip does not have.
-pub(super) struct NmiStatus;
-
-impl NmiStatus {
-    /// The output of PIT channel 2, which reads set, so a guest that waits for
-    /// it to rise after a countdown does not wait for good.
-    const TIMER_OUT: u8 = 0x20;
-}
-
-impl bus::Device for NmiStatus {
-    fn read(&self, _offset: u64, data: &mut [u8]) {
-        data.fill(Self::TIMER_OUT);
-    }
-
-    fn write(&self, _offset: u64, _data: &[u8]) -> Option<Stop> {
-        None
     }
 }
 

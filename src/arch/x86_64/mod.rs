@@ -18,10 +18,14 @@
 //! page, the e820 map and the command line. `layout` holds the guest-physical
 //! address map. `mptable` describes the CPUs to a guest booted without ACPI.
 //! `acpi` builds the ACPI tables, which describe the CPUs to a guest with ACPI
-//! and give it its power-off and reset. `kvm` runs the guest on Linux.
+//! and give it its power-off and reset. `longmode` writes the page tables and
+//! the GDT the boot vCPU enters long mode on, and `ports` the bus of the
+//! legacy devices on port I/O. `kvm` runs the guest on Linux.
 
 pub mod layout;
 pub mod loader;
+pub(crate) mod longmode;
+pub(crate) mod ports;
 
 /// The most vCPUs an x86-64 guest can have.
 ///
