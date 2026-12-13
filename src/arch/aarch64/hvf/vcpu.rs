@@ -28,7 +28,7 @@ use crate::arch::aarch64::layout::{mpidr_affinity, vcpu_index};
 use crate::arch::aarch64::psci;
 use crate::config::Stop;
 use crate::hypervisor::guest::{Guest, SafepointVcpu};
-use crate::hypervisor::vcpus::{panic_detail, report_on_panic, Outcome};
+use crate::hypervisor::vcpus::{report_on_panic, run_loop, Outcome};
 use crate::plugin::{Plugin, RegsView};
 use crate::LOG_PREFIX;
 
@@ -110,42 +110,24 @@ pub(super) fn run_cpu(cpu_id: u32, context: VcpuContext) {
     }
     context.guest.vcpus.mark_started(cpu_id);
 
-    // The plugin runs on vcpu0, between guest entries, because only this thread
-    // can read this vCPU's registers.
-    let plugin = context.plugin.as_deref().filter(|_| cpu_id == 0);
-    // The loop runs inside `catch_unwind` only for the panic report. The thread
-    // then reports its exit like any other.
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        while context.guest.vcpus.is_running() {
-            // Safe point for every vCPU: park here while vcpu0 lets a plugin
-            // look at the guest.
-            context.guest.pass_safepoint(&*vcpu, plugin);
-
-            let flow = match vcpu.run() {
-                Ok(()) => {
-                    ran.set(true);
-                    handle_exit(&vcpu, &context, cpu_id)
-                }
-                Err(e) => ControlFlow::Break(Outcome::Failed(format!(
-                    "vcpu{cpu_id}: vcpu run failed: {e:?}"
-                ))),
-            };
-            if let ControlFlow::Break(outcome) = flow {
-                context.guest.vcpus.report(outcome);
-                break;
+    // The loop lends each run a reference, since the panic report shares the
+    // vCPU.
+    let mut shared: &Vcpu = &vcpu;
+    run_loop(
+        &context.guest,
+        cpu_id,
+        &mut shared,
+        context.plugin.as_deref(),
+        |vcpu| match vcpu.run() {
+            Ok(()) => {
+                ran.set(true);
+                handle_exit(vcpu, &context, cpu_id)
             }
-        }
-    }));
-
-    if let Err(payload) = unwound {
-        let detail = panic_detail()
-            .map(|detail| format!("; {detail}"))
-            .unwrap_or_default();
-        context.guest.vcpus.report(Outcome::Failed(format!(
-            "vcpu{cpu_id}: panicked ({}){detail}",
-            crate::panic_message(payload.as_ref()),
-        )));
-    }
+            Err(e) => ControlFlow::Break(Outcome::Failed(format!(
+                "vcpu{cpu_id}: vcpu run failed: {e:?}"
+            ))),
+        },
+    );
 }
 
 /// Services one exit of vCPU `cpu_id`.

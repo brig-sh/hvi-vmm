@@ -165,6 +165,7 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
             shared_ram,
             ledger,
             mmio_bus,
+            port_bus,
             mmio_report_limiter: mmio_report_limiter(),
             disks,
             net,
@@ -175,7 +176,6 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
             )),
             plugin_threads: PluginThreads::new(),
         }),
-        port_bus: Arc::new(port_bus),
         plugin: cfg.plugin.clone(),
     };
 

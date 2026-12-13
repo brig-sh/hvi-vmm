@@ -52,6 +52,9 @@ pub(crate) struct Guest<K> {
     pub(crate) ledger: Arc<Ledger>,
     /// The devices a vCPU reaches through MMIO.
     pub(crate) mmio_bus: Bus,
+    /// The devices a vCPU reaches through port I/O.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) port_bus: Bus,
     /// The limit on reports of an MMIO access to an address no device claims,
     /// or `None` when they are off, as [`mmio_report_limiter`] decides.
     pub(crate) mmio_report_limiter: Option<ReportLimiter>,
@@ -177,6 +180,22 @@ impl<K> Guest<K> {
             self.report_unclaimed_mmio(cpu, "write", address, data.len(), pc);
             None
         })
+    }
+
+    /// Fills `data` from the device on `port`. A port no device claims reads
+    /// all ones, as an absent port does on a PC.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn pio_read(&self, port: u16, data: &mut [u8]) {
+        if self.port_bus.read(u64::from(port), data).is_err() {
+            data.fill(0xff);
+        }
+    }
+
+    /// Writes `data` to the device on `port`, and returns the stop the write
+    /// asks for. A write to a port no device claims is dropped.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn pio_write(&self, port: u16, data: &[u8]) -> Option<Stop> {
+        self.port_bus.write(u64::from(port), data).unwrap_or(None)
     }
 
     /// Prints a line about an MMIO access to no device, unless the reports are
@@ -345,6 +364,16 @@ pub(crate) trait SafepointVcpu {
     fn notify_guest_paused(&self, _paused_for: Duration) {}
 }
 
+impl<V: SafepointVcpu + ?Sized> SafepointVcpu for &V {
+    fn regs(&self) -> RegsView {
+        (**self).regs()
+    }
+
+    fn notify_guest_paused(&self, paused_for: Duration) {
+        (**self).notify_guest_paused(paused_for);
+    }
+}
+
 /// The [`CpuHandle`] over the boot vCPU at a safe point.
 ///
 /// It borrows rather than clones, since it lives only for the duration of one
@@ -446,6 +475,8 @@ pub(crate) mod tests {
             shared_ram,
             ledger: Arc::new(Ledger::new(None, "test").unwrap()),
             mmio_bus: Bus::new(),
+            #[cfg(target_arch = "x86_64")]
+            port_bus: Bus::new(),
             mmio_report_limiter: Some(ReportLimiter::new()),
             disks: Vec::new(),
             net: None,
