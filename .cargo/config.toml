@@ -1,0 +1,5 @@
+# The Windows binary links the C runtime statically. With the default dynamic
+# runtime it needs vcruntime140.dll, which a Windows Server Core install does
+# not have: the first build run there ended at start with 0xC0000135.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

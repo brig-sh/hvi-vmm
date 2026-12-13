@@ -93,6 +93,67 @@ seccompiler = "0.5"
 # The ACPI tables an x86-64 guest powers off and resets through.
 acpi_tables = "0.2.1"
 
+[target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
+# The Windows Hypervisor Platform entry points (WinHvPlatform.dll and the
+# instruction emulator in WinHvEmulation.dll), and the Win32 calls the host
+# layer makes in place of the Unix ones: events for the stop and wake paths,
+# console modes and control events for the terminal, and the file flags of the
+# guest RAM file. `Win32_Security` is there because `CreateEventW` and
+# `CreateFileW` take security attributes. Winsock waits on the AF_UNIX sockets
+# socket2 makes. The NT file API (`NtCreateFile` and its
+# `OBJECT_ATTRIBUTES`, from the two `Wdk_` features) opens a virtio-fs entry
+# relative to its parent's handle, and the FSCTLs of `Win32_System_Ioctl`
+# read a symlink's target. `Win32_System_SystemInformation` is `GetTickCount64`,
+# the clock the listing's ages are read on. The two `SystemServices` features
+# carry FILE_SUPPORTS_POSIX_UNLINK_RENAME and FILE_FS_DEVICE_INFORMATION with
+# FILE_REMOTE_DEVICE, the volume probe of the share's delete and rename.
+# `Win32_System_Diagnostics_Debug` is the vectored exception handler that
+# restores the console mode after a fault.
+# `Win32_System_Kernel` carries the exception record and context types that
+# handler takes, which windows-sys gates on this feature.
+# `Win32_Security_Authorization` is `SetSecurityInfo` and `GetSecurityInfo`,
+# which put the lockdown's DACLs on the process, its threads and the agent
+# socket file, and read the owner of the gateway's socket file.
+# `Win32_System_Diagnostics_ToolHelp` lists the process's threads, so the
+# lockdown reaches the ones that exist before it.
+# `Win32_Security_Isolation` creates and deletes the AppContainer profile a run
+# boots in, and `Win32_System_Environment` is `GetCommandLineW`, the command
+# line the copy in the container is started with.
+# `Win32_System_WindowsProgramming` carries FILE_CREATED, which tells an
+# `NtCreateFile` that made an entry from one that opened it.
+# `Win32_System_JobObjects` is the lockdown's job and the AppContainer copy's
+# kill-on-close job. `Win32_System_Memory` and `Win32_System_LibraryLoader` are
+# two probes of the sandbox selftest: a writable and executable mapping, and a
+# load of `user32.dll`.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Hypervisor",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
+    "Win32_Networking_WinSock",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Wdk_System_SystemServices",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_Security_Authorization",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Security_Isolation",
+    "Win32_System_Environment",
+    "Win32_System_WindowsProgramming",
+] }
+# See the Linux x86_64 section above.
+acpi_tables = "0.2.1"
+
 # virtio-fs on Linux is served out of process by virtiofsd, so what the VMM
 # needs is the frontend half of vhost-user: the handshake, the memory table and
 # the vring messages. The rust-vmm crate owns that protocol, which is the same
@@ -102,6 +163,17 @@ acpi_tables = "0.2.1"
 vhost = { version = "0.18.0", features = ["vhost-user-frontend"] }
 # EventFd, the type `vhost` takes for the kick and call descriptors.
 vmm-sys-util = "0.15"
+
+# vm-memory 0.18.0 stops a Windows build with a compile error when its default
+# `rawfd` feature is on, and hvi, linux-loader and virtio-queue all ask for it,
+# so no manifest of ours can turn it off. It also maps a file region at a
+# non-zero offset past the end of its mapping, and frees a file view with the
+# wrong call. The NOFireAI fork's vm-memory-windows-all branch is upstream main
+# with rust-vmm/rust-vmm#223 (rawfd on Windows through file handles) and #207
+# (Windows mapping extents and UnmapViewOfFile), pinned by commit. Drop this
+# patch once a vm-memory release carries both.
+[patch.crates-io]
+vm-memory = { git = "https://github.com/NOFireAI/rust-vmm", rev = "7548590d0beaa35f94ada58295c93c4331f41b9c" }
 
 # The VMM as a library, so it can be linked as well as run.
 [lib]

@@ -49,7 +49,8 @@ disallowed-methods = [
     { path = "std::fs::read_to_string", reason = "open relative to a directory descriptor instead; see clippy.toml" },
     { path = "std::fs::write", reason = "open relative to a directory descriptor instead; see clippy.toml" },
     { path = "std::fs::copy", reason = "open relative to a directory descriptor instead; see clippy.toml" },
-    { path = "std::os::unix::fs::symlink", reason = "symlink relative to a directory descriptor instead; see clippy.toml" },
+    # Windows has no `std::os::unix`, so the path resolves on Unix targets only.
+    { path = "std::os::unix::fs::symlink", reason = "symlink relative to a directory descriptor instead; see clippy.toml", allow-invalid = true },
     # std::path::Path, the methods that mirror them.
     { path = "std::path::Path::canonicalize", reason = "resolve relative to a directory descriptor instead; see clippy.toml" },
     { path = "std::path::Path::metadata", reason = "stat relative to a directory descriptor instead; see clippy.toml" },
