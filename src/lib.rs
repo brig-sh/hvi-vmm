@@ -106,6 +106,8 @@ pub mod sandbox;
 pub mod signal;
 pub mod teardown;
 pub mod terminal;
+// The AF_UNIX stream socket the gateway speaks on every host.
+pub(crate) mod unix_socket;
 // The Win32 helpers the Windows host layer shares.
 #[cfg(windows)]
 pub(crate) mod win32;

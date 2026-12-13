@@ -16,7 +16,6 @@
 
 use std::io;
 use std::ops::Range;
-use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,7 +31,7 @@ use crate::events::Ledger;
 use crate::io_threads::HostWork;
 use crate::memory::GuestRam;
 use crate::plugin::IoSink;
-use crate::poll::{Interest, Poll};
+use crate::poll::{AsSource, Interest, Poll};
 use crate::sandbox::Thread;
 use crate::teardown::StopToken;
 use crate::LOG_PREFIX;
@@ -330,8 +329,8 @@ impl Worker {
     fn wait(&mut self, stop: &StopToken, more: bool) -> bool {
         let mut poll = Poll::with_stop(stop);
         let wakes = [RX_QUEUE, TX_QUEUE]
-            .map(|queue| poll.add(self.shared.wake(queue).as_fd(), Interest::READABLE));
-        let backend = match (self.backend.as_fd(), self.interest()) {
+            .map(|queue| poll.add(self.shared.wake(queue).as_source(), Interest::READABLE));
+        let backend = match (self.backend.as_source(), self.interest()) {
             (Some(fd), Some(interest)) => Some(poll.add(fd, interest)),
             _ => None,
         };
@@ -745,7 +744,8 @@ impl Worker {
     }
 }
 
-#[cfg(test)]
+// The tests build gateways and taps from Unix socket pairs.
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::{Read, Write};
     use std::net::Ipv4Addr;

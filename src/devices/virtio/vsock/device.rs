@@ -15,20 +15,23 @@
 //! The vsock device, whose queues and connections a worker thread serves.
 
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::UnixListener;
-use std::sync::{Arc, Mutex, Once};
+#[cfg(unix)]
+use std::sync::Once;
+use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "linux")]
 use vmm_sys_util::eventfd::EventFd;
 
 use super::packet::{AGENT_PORT, GUEST_CID};
-use super::worker::{
-    Active, Shared, Worker, BRIDGE_DESCRIPTORS, EVENT_QUEUE, MAX_HOST_CONNECTIONS, QUEUES, RX_QUEUE,
-};
+use super::worker::{Active, Shared, Worker, EVENT_QUEUE, QUEUES, RX_QUEUE};
+#[cfg(unix)]
+use super::worker::{BRIDGE_DESCRIPTORS, MAX_HOST_CONNECTIONS};
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, Queue, QUEUE_MAX_SIZE};
 use crate::memory::GuestRam;
+use crate::unix_socket::UnixListener;
 use crate::LOG_PREFIX;
 
 /// A virtio-vsock device whose guest end is the agent, and whose host end is
@@ -55,8 +58,9 @@ pub(crate) struct Agent {
 /// Returns the device and its worker, bound to the agent socket at `path`, or
 /// `None` when `path` is `None`.
 ///
-/// It raises the soft open-file limit by the descriptors the worker and its
-/// connections hold at the bound, once for the process.
+/// On Unix it raises the soft open-file limit by the descriptors the worker and
+/// its connections hold at the bound, once for the process. Windows has no
+/// such limit.
 ///
 /// # Errors
 ///
@@ -74,11 +78,13 @@ pub(crate) fn open(path: Option<&str>, ram: &Arc<GuestRam>) -> io::Result<Option
         activations: 0,
         ram: Arc::clone(ram),
     }));
+    #[cfg(unix)]
     static RAISED: Once = Once::new();
     // The soft limit a process starts with can be lower than what the worker
     // and its connections hold at the bound. The host would then refuse the
     // worker a descriptor before it reached the bound, and refuse the rest of
     // the VMM too.
+    #[cfg(unix)]
     RAISED.call_once(|| {
         let needed = BRIDGE_DESCRIPTORS;
         if let Err(e) = crate::limits::reserve_open_files(needed) {
@@ -105,6 +111,7 @@ pub(crate) fn open(path: Option<&str>, ram: &Arc<GuestRam>) -> io::Result<Option
 /// at `path`, or refuses non-blocking mode.
 // The host-path ban in clippy.toml is aimed at the virtio-fs device, where
 // every component of a path comes from the guest. This path is the operator's.
+#[cfg(unix)]
 #[allow(clippy::disallowed_methods)]
 pub(super) fn bind(path: &str) -> io::Result<UnixListener> {
     if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) {
@@ -114,6 +121,20 @@ pub(super) fn bind(path: &str) -> io::Result<UnixListener> {
         .map_err(|e| io::Error::new(e.kind(), format!("binding the agent socket {path}: {e}")))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+/// Binds the agent socket at `path`, in non-blocking mode.
+///
+/// `UnixListener::bind` replaces a stale socket file at `path` first.
+///
+/// # Errors
+///
+/// Errors if the socket cannot be bound, as when a file that is not a socket is
+/// at `path`.
+#[cfg(windows)]
+pub(super) fn bind(path: &str) -> io::Result<UnixListener> {
+    UnixListener::bind(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("binding the agent socket {path}: {e}")))
 }
 
 impl virtio::Device for VirtioVsock {
@@ -187,8 +208,6 @@ impl virtio::Device for VirtioVsock {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixStream;
-
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, Rings};
 
@@ -213,7 +232,7 @@ mod tests {
         let agent = open(Some(path), &ram)
             .unwrap()
             .expect("a socket path should open an agent");
-        let connected = UnixStream::connect(path);
+        let connected = crate::unix_socket::UnixStream::connect(path);
         let _ = std::fs::remove_file(path);
         connected.expect("the bound socket should accept");
         drop(agent);
@@ -237,12 +256,13 @@ mod tests {
         assert_eq!(kept, b"keep");
     }
 
+    // Compiled under the Windows cross-lint, where it has never run.
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn bind_replaces_a_stale_socket() {
         let path = std::env::temp_dir().join(format!("hvi-agent-stale-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        drop(UnixListener::bind(&path).unwrap());
+        drop(UnixListener::bind(path.to_str().unwrap()).unwrap());
         let bound = bind_at(&path);
         let _ = std::fs::remove_file(&path);
         bound.expect("the stale socket should be replaced");

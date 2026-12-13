@@ -15,12 +15,14 @@
 //! The vsock device's worker thread, and the state it shares with the device.
 
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, RawFd};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use mio::unix::SourceFd;
+#[cfg(unix)]
 use mio::{Events, Interest, Token};
 
 use super::muxer::{end_stream, host_has_ended, Muxer, ReadMode, RX_BUFFER_PAYLOAD};
@@ -30,8 +32,14 @@ use crate::devices::virtio::{worker, DescriptorChain, Queue};
 use crate::io_threads::HostWork;
 use crate::memory::GuestRam;
 use crate::sandbox::Thread;
+#[cfg(unix)]
 use crate::teardown::StopToken;
+use crate::unix_socket::{UnixListener, UnixStream};
 use crate::LOG_PREFIX;
+
+// The worker's wait on Windows, over Winsock's network events.
+#[cfg(windows)]
+mod windows;
 
 /// The index of the receive queue, which carries packets to the guest.
 pub(super) const RX_QUEUE: u16 = 0;
@@ -55,9 +63,11 @@ pub(crate) const MAX_HOST_CONNECTIONS: usize = 1023;
 /// The descriptors the worker holds beside its connections: the agent socket,
 /// its poll, and for each queue the two ends of the pipe that wakes it on
 /// macOS.
+#[cfg(unix)]
 const WORKER_DESCRIPTORS: usize = 2 + 2 * QUEUES;
 
 /// The descriptors the worker and its connections hold at the bound.
+#[cfg(unix)]
 pub(crate) const BRIDGE_DESCRIPTORS: usize = MAX_HOST_CONNECTIONS + WORKER_DESCRIPTORS;
 
 /// How long the worker waits before it accepts again after the host refused it
@@ -91,13 +101,16 @@ const ACCEPT_BURST: usize = 16;
 const FINISH_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The poll's token for the I/O threads' stop.
+#[cfg(unix)]
 const STOP: Token = Token(0);
 /// The poll's token for the listener.
+#[cfg(unix)]
 const LISTENER: Token = Token(1);
 /// The poll's token for the wake of queue 0, which the other queues' tokens
 /// follow.
 ///
 /// A connection's token is its host port, which is above every wake token.
+#[cfg(unix)]
 const FIRST_WAKE: usize = 2;
 
 /// The state the vsock device and its worker share.
@@ -385,7 +398,12 @@ pub(crate) struct Worker {
     /// The state the worker shares with the device.
     shared: Arc<Shared>,
     /// What the worker waits on.
+    #[cfg(unix)]
     poll: mio::Poll,
+    /// What the worker waits on for the listener and the connections on
+    /// Windows, beside the stop and the wakes.
+    #[cfg(windows)]
+    watch: crate::unix_socket::Watch,
     /// The most connections relayed at once.
     pub(super) bound: usize,
     /// The activation the connections belong to, or `None` with no device
@@ -455,7 +473,10 @@ impl Worker {
             muxer: Muxer::new(),
             ram: Arc::clone(ram),
             shared: Arc::clone(shared),
+            #[cfg(unix)]
             poll: mio::Poll::new()?,
+            #[cfg(windows)]
+            watch: crate::unix_socket::Watch::new()?,
             bound: MAX_HOST_CONNECTIONS,
             activation: None,
             accepting: false,
@@ -493,6 +514,7 @@ impl Worker {
     ///
     /// Panics if the poll refuses the stop or a wake, or the wait fails, since
     /// the device would no longer be served.
+    #[cfg(unix)]
     fn run(&mut self, stop: &StopToken) {
         self.watch(stop)
             .unwrap_or_else(|e| panic!("watching the stop and the wakes of the vsock worker: {e}"));
@@ -534,6 +556,7 @@ impl Worker {
     /// # Errors
     ///
     /// Errors if the poll refuses one of them.
+    #[cfg(unix)]
     pub(super) fn watch(&self, stop: &StopToken) -> io::Result<()> {
         self.register(stop.as_fd().as_raw_fd(), STOP, Interest::READABLE)?;
         for queue in [RX_QUEUE, TX_QUEUE, EVENT_QUEUE] {
@@ -555,6 +578,7 @@ impl Worker {
     /// # Panics
     ///
     /// Panics if the wait fails, since the device would no longer be served.
+    #[cfg(unix)]
     pub(super) fn wait(&mut self, events: &mut Events, more: bool) -> bool {
         loop {
             match self.poll.poll(events, self.timeout(more)) {
@@ -606,6 +630,7 @@ impl Worker {
     }
 
     /// Adds `fd` to the poll under `token`.
+    #[cfg(unix)]
     fn register(&self, fd: RawFd, token: Token, interest: Interest) -> io::Result<()> {
         self.poll
             .registry()
@@ -686,15 +711,25 @@ impl Worker {
         self.writable_ports.clear();
         self.finished_ports.clear();
         self.closed_ports.clear();
+        #[cfg(windows)]
+        self.watch.clear();
+        #[cfg(unix)]
         let fd = self.listener.as_raw_fd();
+        #[cfg(unix)]
         if self.activation.is_some() {
             // The listener may not be registered after a failed registration.
             let _ = self.poll.registry().deregister(&mut SourceFd(&fd));
         }
+        #[cfg(windows)]
+        self.watch.unlisten(&self.listener);
         self.accepting = false;
         self.accept_retry = None;
         if current.is_some() {
-            match self.register(fd, LISTENER, Interest::READABLE) {
+            #[cfg(unix)]
+            let watched = self.register(fd, LISTENER, Interest::READABLE);
+            #[cfg(windows)]
+            let watched = self.watch.listen(&self.listener);
+            match watched {
                 Ok(()) => self.accepting = true,
                 Err(e) => stderrln!(
                     "{LOG_PREFIX} virtio-vsock: watching the agent socket: {e}; no \
@@ -865,6 +900,7 @@ impl Worker {
     ///
     /// Errors if the stream refuses non-blocking mode or the poll refuses it.
     /// The connection is closed then.
+    #[cfg(unix)]
     fn relay(&mut self, stream: UnixStream) -> io::Result<()> {
         let port = self.muxer.add_connection(stream)?;
         let fd = self
@@ -1064,7 +1100,8 @@ impl Worker {
     }
 }
 
-#[cfg(test)]
+// The tests build clients from Unix sockets and drive the mio poll.
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::{Read, Write};
     use std::net::Shutdown;

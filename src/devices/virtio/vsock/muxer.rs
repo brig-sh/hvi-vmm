@@ -15,10 +15,13 @@
 //! The connections between host clients and the guest's agent.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(windows)]
+use std::io::Read;
 use std::io::{self, Write};
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::time::Instant;
 
 use super::packet::{
@@ -26,7 +29,9 @@ use super::packet::{
     OP_RESPONSE, OP_RST, OP_RW, OP_SHUTDOWN, SHUTDOWN_BOTH, SHUTDOWN_RCV, SHUTDOWN_SEND,
     TYPE_STREAM,
 };
+#[cfg(unix)]
 use crate::poll::{Interest, Poll};
+use crate::unix_socket::UnixStream;
 
 /// The credit we advertise to the guest, which is how many guest bytes may wait
 /// for the host socket on one connection.
@@ -80,7 +85,7 @@ pub(super) const MAX_PENDING_REPLIES: usize = 256;
 ///
 /// A connection queues its request, at most one credit update, and the packets
 /// that tell the guest how it ended.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) const MAX_PACKETS_PER_CONNECTION: usize = 5;
 
 /// A control packet that waits for a receive buffer.
@@ -389,6 +394,14 @@ impl Muxer {
         .to_bytes()
     }
 
+    /// Returns the host port and the host stream of each connection.
+    #[cfg(windows)]
+    pub(super) fn streams(&self) -> impl Iterator<Item = (u32, &UnixStream)> {
+        self.connections
+            .iter()
+            .map(|(&port, connection)| (port, &connection.stream))
+    }
+
     /// Returns the host stream of `host_port`.
     pub(super) fn stream(&self, host_port: u32) -> Option<&UnixStream> {
         self.connections
@@ -411,7 +424,7 @@ impl Muxer {
     }
 
     /// Returns the number of control packets that wait for the guest.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -463,7 +476,7 @@ impl Muxer {
     }
 
     /// Returns the number of connections.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn len(&self) -> usize {
         self.connections.len()
     }
@@ -893,6 +906,7 @@ impl Muxer {
 /// closes with bytes in its receive queue. The read does not wait, and it stops
 /// at [`MAX_DISCARD_LEN`], so a client that wrote much does not hold the
 /// worker.
+#[cfg(unix)]
 pub(super) fn end_stream(stream: &UnixStream) {
     if stream.shutdown(Shutdown::Both).is_err() {
         let _ = stream.shutdown(Shutdown::Write);
@@ -931,6 +945,7 @@ pub(super) fn end_stream(stream: &UnixStream) {
 /// the same. The poll does not wait.
 ///
 /// A failed poll reads as a half-close.
+#[cfg(unix)]
 pub(super) fn peer_hung_up(stream: &UnixStream) -> bool {
     let mut poll = Poll::new();
     let token = poll.add(stream.as_fd(), Interest::WRITABLE);
@@ -943,6 +958,7 @@ pub(super) fn peer_hung_up(stream: &UnixStream) -> bool {
 ///
 /// A socket that cannot be looked at counts as ended, as a read that fails
 /// does.
+#[cfg(unix)]
 pub(super) fn host_has_ended(stream: &UnixStream) -> bool {
     let mut byte = 0u8;
     // SAFETY: `recv` writes at most 1 byte, into `byte`, which is live.
@@ -964,7 +980,58 @@ pub(super) fn host_has_ended(stream: &UnixStream) -> bool {
     }
 }
 
-#[cfg(test)]
+/// Ends `stream`, which is about to close, as the Unix `end_stream` does.
+///
+/// A Windows stream is nonblocking from its accept, so a plain read takes the
+/// bytes nobody read without waiting.
+#[cfg(windows)]
+pub(super) fn end_stream(stream: &UnixStream) {
+    if stream.shutdown(Shutdown::Both).is_err() {
+        let _ = stream.shutdown(Shutdown::Write);
+        let _ = stream.shutdown(Shutdown::Read);
+    }
+    let mut buffer = [0u8; 16 * 1024];
+    let mut taken = 0;
+    while taken < MAX_DISCARD_LEN {
+        match (&*stream).read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => taken += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Returns whether `stream` can neither read nor write, which after a read of
+/// EOF means that its peer closed both halves of its end.
+///
+/// `WSAPoll`, asked whether the socket takes a write, reports a hangup then,
+/// as a Unix poll does. The poll does not wait, and a failed poll reads as a
+/// half-close.
+#[cfg(windows)]
+pub(super) fn peer_hung_up(stream: &UnixStream) -> bool {
+    stream.hung_up()
+}
+
+/// Returns whether the host of `stream` has sent its last byte and the socket
+/// holds none of them, without taking a byte off the socket.
+///
+/// A socket that cannot be looked at counts as ended, as a read that fails
+/// does.
+#[cfg(windows)]
+pub(super) fn host_has_ended(stream: &UnixStream) -> bool {
+    match stream.peek(&mut [0u8]) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ),
+    }
+}
+
+// The tests build connections from Unix socket pairs.
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::Read;
     use std::net::Shutdown;

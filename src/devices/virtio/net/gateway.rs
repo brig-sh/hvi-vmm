@@ -16,9 +16,9 @@
 
 use std::io::{self, Read};
 use std::ops::Range;
-use std::os::unix::net::UnixStream;
 
 use super::device::MAX_FRAME_LEN;
+use crate::unix_socket::UnixStream;
 
 /// The size of the length prefix on each frame of the gateway stream, a
 /// big-endian `u32`.
@@ -137,7 +137,8 @@ impl Frames {
 }
 
 /// The gateway's framing, for the tests in the module's other files.
-#[cfg(test)]
+// Those tests are Unix-only.
+#[cfg(all(test, unix))]
 pub(super) mod testing {
     /// Returns `frames` as the gateway's stream carries them.
     pub(in crate::devices::virtio::net) fn framed(frames: &[&[u8]]) -> Vec<u8> {
@@ -150,7 +151,8 @@ pub(super) mod testing {
     }
 }
 
-#[cfg(test)]
+// The tests build the stream from a Unix socket pair.
+#[cfg(all(test, unix))]
 mod tests {
     use super::testing::framed;
     use std::io::Write;

@@ -21,8 +21,6 @@ use std::fs::File;
 use std::io::Read;
 use std::io::{self, Write};
 use std::ops::Range;
-use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::net::UnixStream;
 
 #[cfg(target_os = "linux")]
 use super::device::MAX_FRAME_LEN;
@@ -30,6 +28,8 @@ use super::device::NET_HDR_LEN;
 use super::gateway::{self, FRAME_LEN_PREFIX};
 use super::stub;
 use crate::events::CapturedEvent;
+use crate::poll::{AsSource, Source};
+use crate::unix_socket::UnixStream;
 #[cfg(target_os = "linux")]
 use crate::LOG_PREFIX;
 
@@ -128,11 +128,11 @@ impl Backend {
 
     /// Returns the descriptor a wait for the backend polls, or `None` when the
     /// backend has none.
-    pub(super) fn as_fd(&self) -> Option<BorrowedFd<'_>> {
+    pub(super) fn as_source(&self) -> Option<Source<'_>> {
         match self {
-            Self::Gateway { stream, .. } => Some(stream.as_fd()),
+            Self::Gateway { stream, .. } => Some(stream.as_source()),
             #[cfg(target_os = "linux")]
-            Self::Tap { file, .. } => Some(file.as_fd()),
+            Self::Tap { file, .. } => Some(file.as_source()),
             Self::Stub { .. } | Self::Lost => None,
         }
     }

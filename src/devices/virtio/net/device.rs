@@ -18,7 +18,6 @@
 use std::fs::File;
 use std::io;
 use std::mem::offset_of;
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +36,7 @@ use crate::devices::virtio::{self, read_config_bytes, Queue, QUEUE_MAX_SIZE};
 use crate::events::Ledger;
 use crate::memory::GuestRam;
 use crate::plugin::IoSink;
+use crate::unix_socket::UnixStream;
 use crate::LOG_PREFIX;
 
 /// `VIRTIO_NET_F_MAC`: the configuration space carries the guest's MAC.
@@ -116,6 +116,7 @@ pub(crate) fn open(cfg: &BootConfig) -> Result<Option<Arc<Mutex<VirtioNet>>>, St
 /// Sets up the network `cfg` asks for, or returns `None` when it asks for none.
 ///
 /// A tap takes precedence over a gateway, and a gateway over the stub stack.
+/// Windows has the gateway but no tap, which `BootConfig::check` refuses there.
 ///
 /// # Errors
 ///
@@ -193,6 +194,11 @@ impl VirtioNet {
     ///
     /// Errors if the socket refuses non-blocking mode, or a wake of the
     /// device's worker cannot be made.
+    ///
+    /// Unix only: the stream is the standard library's `UnixStream`, and on
+    /// Windows the stream is this crate's own Winsock socket, which is not
+    /// public.
+    #[cfg(unix)]
     pub fn with_gateway(stream: UnixStream) -> io::Result<Self> {
         let socket = stream
             .peer_addr()
@@ -426,15 +432,14 @@ mod tests {
 
     #[test]
     fn notification_signals_the_wake_of_its_queue() {
-        use crate::poll::{Interest, Poll};
-        use std::os::fd::AsFd;
+        use crate::poll::{AsSource, Interest, Poll};
         use std::time::Instant;
 
         let mut net = VirtioNet::new().unwrap();
         let mem = GuestRam::from_ranges(&[(0x4000_0000, 0x1000)]);
         let signaled = |net: &VirtioNet, queue| {
             let mut poll = Poll::new();
-            let wake = poll.add(net.shared.wake(queue).as_fd(), Interest::READABLE);
+            let wake = poll.add(net.shared.wake(queue).as_source(), Interest::READABLE);
             poll.wait_deadline(Some(Instant::now()))
                 .unwrap()
                 .is_readable(wake)
@@ -457,6 +462,7 @@ mod tests {
 
     /// Returns a socket path under the temporary directory that nothing has
     /// bound, unique to this process and `name`.
+    #[cfg(unix)]
     fn socket_path(name: &str) -> String {
         let path = std::env::temp_dir().join(format!("hvi-net-{name}-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -469,6 +475,7 @@ mod tests {
     }
 
     // `--net-stub` beside the gateway does not change the error.
+    #[cfg(unix)]
     #[test]
     fn unreachable_gateway_is_an_error_that_names_the_socket() {
         let socket = socket_path("unreachable");
@@ -504,6 +511,7 @@ mod tests {
 
     // A gateway wins over the stub stack, and its socket is the one the device
     // names in its log lines.
+    #[cfg(unix)]
     #[test]
     fn reachable_gateway_is_the_device_s_link() {
         let socket = socket_path("reachable");

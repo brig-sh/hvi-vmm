@@ -13,15 +13,20 @@
 // limitations under the License.
 
 //! The wait on Windows: `WaitForMultipleObjects` over handles that stay
-//! signaled.
+//! signaled, and `WSAPoll` for the sockets among them.
 
 use std::io;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::time::Instant;
 
+use windows_sys::Win32::Networking::WinSock::{
+    POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, POLLWRNORM, SOCKET, WSAPOLLFD,
+};
+
 use super::{AsSource, Token, CAPACITY};
 use crate::teardown::StopToken;
-use crate::win32::{until, wait_any};
+use crate::unix_socket::wsa_poll;
+use crate::win32::{until, wait_any, Event};
 
 /// The bit of an entry that is signaled, or has data or a hangup to read.
 const READ: u8 = 1 << 0;
@@ -53,6 +58,14 @@ pub(crate) enum Source<'a> {
     /// event. An auto-reset event does not do: the wait that finds it signaled
     /// resets it, and the poll would not report it.
     Handle(BorrowedHandle<'a>),
+    /// A Winsock socket, by the event its network events are selected for.
+    /// The socket is open for as long as the event's borrow lasts.
+    Socket {
+        /// The socket.
+        socket: SOCKET,
+        /// The event its network events set.
+        event: &'a Event,
+    },
 }
 
 /// The stop's event is set by the request and stays set.
@@ -68,6 +81,9 @@ impl AsSource for StopToken {
 pub(crate) struct Poll<'a> {
     /// The handles the wait takes, of which the first `len` are in use.
     handles: [Option<BorrowedHandle<'a>>; CAPACITY],
+    /// For each entry that is a socket, the socket, the `WSAPoll` events its
+    /// interest asks for, and the event its network events set.
+    sockets: [Option<(SOCKET, i16, &'a Event)>; CAPACITY],
     /// The number of entries in use.
     len: usize,
     /// The entry of the stop of the run, when the poll has one.
@@ -79,6 +95,7 @@ impl<'a> Poll<'a> {
     pub(crate) fn new() -> Self {
         Self {
             handles: [None; CAPACITY],
+            sockets: [None; CAPACITY],
             len: 0,
             stop: None,
         }
@@ -96,8 +113,20 @@ impl<'a> Poll<'a> {
     /// # Panics
     ///
     /// Panics if the poll is full or already holds `source`.
-    pub(crate) fn add(&mut self, source: Source<'a>, _interest: Interest) -> Token {
-        let Source::Handle(handle) = source;
+    pub(crate) fn add(&mut self, source: Source<'a>, interest: Interest) -> Token {
+        let (handle, socket) = match source {
+            Source::Handle(handle) => (handle, None),
+            Source::Socket { socket, event } => {
+                let mut events = 0;
+                if interest.0 & READ != 0 {
+                    events |= POLLRDNORM;
+                }
+                if interest.0 & WRITE != 0 {
+                    events |= POLLWRNORM;
+                }
+                (event.as_handle(), Some((socket, events, event)))
+            }
+        };
         assert!(
             self.len < CAPACITY,
             "a poll should have room for another descriptor"
@@ -110,6 +139,7 @@ impl<'a> Poll<'a> {
             "a descriptor should be added to a poll once"
         );
         self.handles[self.len] = Some(handle);
+        self.sockets[self.len] = socket;
         self.len += 1;
         Token(self.len - 1)
     }
@@ -119,12 +149,17 @@ impl<'a> Poll<'a> {
     ///
     /// # Errors
     ///
-    /// Errors if the wait fails.
+    /// Errors if the wait or `WSAPoll` fails.
     pub(crate) fn wait_deadline(self, deadline: Option<Instant>) -> io::Result<Ready> {
         let handles: Vec<BorrowedHandle<'_>> =
             self.handles[..self.len].iter().flatten().copied().collect();
         loop {
-            let ready = self.probe();
+            // Each socket's event is reset before the look, so a network
+            // event recorded from now on sets it again and ends the wait.
+            for (_, _, event) in self.sockets[..self.len].iter().flatten() {
+                event.reset();
+            }
+            let ready = self.probe()?;
             let left = until(deadline);
             if ready.revents.iter().any(|&found| found != 0) || left.is_some_and(|l| l.is_zero()) {
                 return Ok(ready);
@@ -142,9 +177,35 @@ impl<'a> Poll<'a> {
     /// Returns what each entry reports now, without waiting.
     ///
     /// A handle whose state cannot be read is reported as an error.
-    fn probe(&self) -> Ready {
+    ///
+    /// # Errors
+    ///
+    /// Errors if `WSAPoll` fails.
+    fn probe(&self) -> io::Result<Ready> {
         let mut revents = [0; CAPACITY];
-        for (index, handle) in self.handles[..self.len].iter().flatten().enumerate() {
+        let mut fds = [WSAPOLLFD {
+            fd: 0,
+            events: 0,
+            revents: 0,
+        }; CAPACITY];
+        let mut entries = [0; CAPACITY];
+        let mut count = 0;
+        for (index, (handle, socket)) in self.handles[..self.len]
+            .iter()
+            .flatten()
+            .zip(&self.sockets[..self.len])
+            .enumerate()
+        {
+            if let Some((socket, events, _)) = *socket {
+                fds[count] = WSAPOLLFD {
+                    fd: socket,
+                    events,
+                    revents: 0,
+                };
+                entries[count] = index;
+                count += 1;
+                continue;
+            }
             // A wait of no time does not reset a handle that stays signaled.
             revents[index] = match wait_any(&[*handle], Some(std::time::Duration::ZERO)) {
                 Ok(Some(_)) => READ,
@@ -152,10 +213,27 @@ impl<'a> Poll<'a> {
                 Err(_) => ERROR,
             };
         }
-        Ready {
+        wsa_poll(&mut fds[..count])?;
+        for (fd, &index) in fds[..count].iter().zip(&entries[..count]) {
+            let mut found = 0;
+            if fd.revents & POLLRDNORM != 0 {
+                found |= READ;
+            }
+            if fd.revents & POLLWRNORM != 0 {
+                found |= WRITE;
+            }
+            if fd.revents & POLLHUP != 0 {
+                found |= HANGUP;
+            }
+            if fd.revents & (POLLERR | POLLNVAL) != 0 {
+                found |= ERROR;
+            }
+            revents[index] = found;
+        }
+        Ok(Ready {
             revents,
             stop: self.stop,
-        }
+        })
     }
 }
 
@@ -174,7 +252,8 @@ impl Ready {
         self.stop.is_some_and(|stop| self.revents[stop.0] != 0)
     }
 
-    /// Returns whether the handle of `token` is signaled.
+    /// Returns whether the handle of `token` is signaled, or the socket of
+    /// `token` has data or a hangup to read.
     pub(crate) fn is_readable(&self, token: Token) -> bool {
         self.revents[token.0] & (READ | HANGUP) != 0
     }
@@ -187,12 +266,14 @@ impl Ready {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::time::Duration;
 
     use super::*;
     use crate::teardown::StopSource;
+    use crate::unix_socket::testing::connected_pair;
 
-    // The twins of the Unix tests, over events.
+    // The twins of the Unix tests, over events and AF_UNIX sockets.
 
     #[test]
     fn stop_is_reported_beside_a_signaled_handle() {
@@ -252,5 +333,41 @@ mod tests {
             .unwrap();
         assert!(start.elapsed() >= Duration::from_millis(5));
         assert!(!ready.is_stop_requested());
+    }
+
+    // Winsock records a socket's bytes as one network event, and the wait is
+    // still level-triggered: every wait reports a socket that holds bytes,
+    // and one that arrives later ends a wait in progress.
+    #[test]
+    fn a_socket_that_holds_bytes_is_reported_by_every_wait() {
+        let (mut host, guest) = connected_pair("level");
+        let source = StopSource::new().unwrap();
+        let stop = source.token();
+        let soon = || Some(Instant::now() + Duration::from_millis(20));
+
+        let mut poll = Poll::with_stop(&stop);
+        let socket = poll.add(guest.as_source(), Interest::READABLE);
+        assert!(!poll.wait_deadline(soon()).unwrap().is_readable(socket));
+
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            host.write_all(b"x").unwrap();
+            host
+        });
+        let mut poll = Poll::with_stop(&stop);
+        let socket = poll.add(guest.as_source(), Interest::READABLE);
+        assert!(poll.wait_deadline(None).unwrap().is_readable(socket));
+        let host = writer.join().unwrap();
+        for _ in 0..2 {
+            let mut poll = Poll::with_stop(&stop);
+            let socket = poll.add(guest.as_source(), Interest::READABLE);
+            assert!(poll.wait_deadline(soon()).unwrap().is_readable(socket));
+        }
+
+        // A peer that is gone reads as a hangup, which counts as readable.
+        drop(host);
+        let mut poll = Poll::with_stop(&stop);
+        let socket = poll.add(guest.as_source(), Interest::READABLE);
+        assert!(poll.wait_deadline(soon()).unwrap().is_readable(socket));
     }
 }

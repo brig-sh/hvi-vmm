@@ -13,19 +13,28 @@
 // limitations under the License.
 
 //! The Win32 pieces the Windows host layer shares, one copy each: an error
-//! with what failed in front of it, waits on handles and events.
+//! with what failed in front of it, NUL-terminated UTF-16 strings, waits on
+//! handles and events.
 //!
 //! Each is the smallest owner of a handle that its callers need. The standard
 //! library's `OwnedHandle` closes what they hold.
 
+use std::ffi::OsStr;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
@@ -51,6 +60,43 @@ pub(crate) fn check_hresult(hr: HRESULT, what: &str) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Returns `s` as a NUL-terminated UTF-16 string, as the `W` calls take it.
+pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+/// Opens the existing file or directory at `path` for `access`, with
+/// `FILE_FLAG_BACKUP_SEMANTICS` and `flags`, sharing it with every other open.
+///
+/// # Errors
+///
+/// Errors as `CreateFileW` does.
+pub(crate) fn open_existing(
+    path: impl AsRef<OsStr>,
+    access: u32,
+    flags: u32,
+) -> io::Result<OwnedHandle> {
+    let path = wide(path);
+    // SAFETY: `path` is NUL-terminated; the security attributes and the
+    // template are null.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | flags,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh handle that nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 /// Returns `timeout` in the whole milliseconds a wait takes, rounded up so a

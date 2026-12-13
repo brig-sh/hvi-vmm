@@ -31,6 +31,13 @@
 //! ready while it is signaled, whatever the interest, so a wait does not reset
 //! it.
 //!
+//! A Winsock socket is in a Windows poll by the event its network events are
+//! selected for. Before each look, the poll resets the event, and then asks
+//! `WSAPoll` what the socket is ready for. A socket is so ready for as long as
+//! its state says, as a descriptor is under `poll(2)`, and a network event
+//! recorded after the look sets the event and ends the wait. The reset leaves
+//! the socket's record of network events alone.
+//!
 //! The wait is per OS, in `unix` and `windows`.
 
 #[cfg(unix)]

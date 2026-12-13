@@ -154,6 +154,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Environment",
     "Win32_System_WindowsProgramming",
 ] }
+# The AF_UNIX stream socket of the gateway and the agent socket (`Domain::UNIX`),
+# as OpenVMM's `support/unix_socket` builds it. hvi adds the event its network
+# events are selected for, the owner check and the socket file's DACL.
+socket2 = "0.6"
 # See the Linux x86_64 section above.
 acpi_tables = "0.2.1"
 

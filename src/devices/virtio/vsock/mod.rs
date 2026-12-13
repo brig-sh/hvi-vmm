@@ -20,7 +20,8 @@
 //! VMM relays to that port. This device implements enough virtio-vsock (STREAM)
 //! for that: a host `UnixListener` accepts connections, each becomes a vsock
 //! stream the device opens to the guest (host CID 2 -> guest CID 3, port 1024),
-//! and bytes relay both ways.
+//! and bytes relay both ways. On Windows the listener and the connections are
+//! AF_UNIX Winsock sockets, see `unix_socket`.
 //!
 //! One worker thread serves the queues, the listener and every connection. It
 //! waits on all of them in one poll, and no read or send waits on a host
