@@ -13,14 +13,18 @@
 // the License.
 
 //! The stop request a caller makes on a run, over a pipe that wakes the loop
-//! that owns the stop.
+//! that owns the stop, or an auto-reset event on Windows.
 
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(unix)]
 use crate::poll::{Interest, Poll};
 
 /// A handle that asks a run to stop.
@@ -141,13 +145,13 @@ impl StopHandle {
     }
 
     /// Returns how many handles and registrations share this handle's stop.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn holders(&self) -> usize {
         Arc::strong_count(&self.0)
     }
 
     /// Waits up to `timeout` for a stop request, and returns whether one came.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn wait_for_request(&self, timeout: std::time::Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while !self.is_stop_requested() && Instant::now() < deadline {
@@ -172,6 +176,7 @@ impl StopHandle {
 ///
 /// Its write end is nonblocking, so a wake never blocks the thread that writes
 /// it.
+#[cfg(unix)]
 struct Waker {
     /// The end the loop polls and drains.
     read: io::PipeReader,
@@ -179,6 +184,7 @@ struct Waker {
     write: io::PipeWriter,
 }
 
+#[cfg(unix)]
 impl Waker {
     /// Creates the pipe, with no wake pending.
     ///
@@ -232,6 +238,40 @@ impl Waker {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
             Err(e) => Err(e),
         }
+    }
+}
+
+/// The auto-reset event that wakes the loop that owns the run's stop.
+///
+/// A wake before the wait stays pending, and wakes that arrive before the
+/// loop waits count as one, as on the pipe.
+#[cfg(windows)]
+struct Waker(crate::win32::Event);
+
+#[cfg(windows)]
+impl Waker {
+    /// Creates the event, with no wake pending.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the event cannot be created.
+    fn new() -> io::Result<Self> {
+        crate::win32::Event::auto().map(Self)
+    }
+
+    /// Wakes the loop.
+    fn wake(&self) {
+        self.0.set();
+    }
+
+    /// Blocks until a wake is pending or `deadline` passes, with no limit when
+    /// `deadline` is `None`. The wait that returns for a wake resets it.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the wait fails.
+    fn wait(&self, deadline: Option<Instant>) -> io::Result<()> {
+        self.0.wait(crate::win32::until(deadline)).map(drop)
     }
 }
 
@@ -316,7 +356,13 @@ mod tests {
     fn wake_before_the_wait_is_kept() {
         let waker = Waker::new().unwrap();
         waker.wake();
+        waker.wake();
         waker.wait(None).unwrap();
+        // The wait took both wakes as one, so the next one runs to its
+        // deadline.
+        let start = Instant::now();
+        waker.wait(Some(start + Duration::from_millis(20))).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(20));
     }
 
     #[test]
@@ -329,6 +375,7 @@ mod tests {
 
     // A thread that wakes the loop must not wait on it, so a write to a full
     // pipe returns.
+    #[cfg(unix)]
     #[test]
     fn wake_on_a_full_pipe_returns() {
         let waker = Waker::new().unwrap();

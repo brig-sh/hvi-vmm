@@ -61,9 +61,12 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::fs::{File, OpenOptions, TryLockError};
+#[cfg(unix)]
+use std::fs::TryLockError;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::net::Ipv4Addr;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -940,11 +943,11 @@ impl Shared {
                 return Err(io::Error::other("the test failed the write"));
             }
             if let Some(written) = fail_after {
-                file.write_all_at(&bytes[..written.min(bytes.len())], offset)?;
+                write_all_at(file, &bytes[..written.min(bytes.len())], offset)?;
                 return Err(io::Error::other("the test failed the write"));
             }
         }
-        file.write_all_at(bytes, offset)
+        write_all_at(file, bytes, offset)
     }
 
     /// Returns the state once the writer has lines to take or
@@ -1056,6 +1059,35 @@ fn closed_error() -> io::Error {
     io::Error::other("the ledger is closed")
 }
 
+/// Writes all of `bytes` to `file` at `offset`.
+#[cfg(unix)]
+fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    file.write_all_at(bytes, offset)
+}
+
+/// Writes all of `bytes` to `file` at `offset`, with `seek_write` in a loop,
+/// since Windows has no positioned write that takes the whole buffer.
+///
+/// # Errors
+///
+/// Errors with what `seek_write` returned, and with `WriteZero` when it
+/// writes nothing.
+#[cfg(windows)]
+fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+
+    let mut done = 0;
+    while done < bytes.len() {
+        match file.seek_write(&bytes[done..], offset + done as u64) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Returns the ledger file at `path`, opened for writing and locked, with its
 /// length.
 ///
@@ -1063,6 +1095,7 @@ fn closed_error() -> io::Error {
 /// refuses a symbolic link as the last component of `path`. `O_NONBLOCK` keeps
 /// the open of a FIFO from waiting for a reader, so the open of one with no
 /// reader fails. `O_NOCTTY` keeps a terminal from becoming the controlling one.
+#[cfg(unix)]
 fn open(path: &str) -> io::Result<(File, u64)> {
     let file = OpenOptions::new()
         .write(true)
@@ -1091,9 +1124,56 @@ fn open(path: &str) -> io::Result<(File, u64)> {
         Err(TryLockError::Error(e)) if !is_lock_unsupported(&e) => return Err(e),
         Err(TryLockError::Error(_)) => {}
     }
-    // The length is read once the lock is held, since another ledger's writer
-    // can grow the file until then. It is read here, before any confinement,
-    // since the macOS sandbox refuses `fstat` on a held descriptor.
+    checked_len(file)
+}
+
+/// Returns the ledger file at `path`, opened for writing and locked, with its
+/// length, on Windows.
+///
+/// The open passes `FILE_FLAG_OPEN_REPARSE_POINT`, so a symbolic link as the
+/// last component of `path` is opened as itself rather than followed, and the
+/// path is refused as "a symbolic link". Windows has no FIFOs or controlling
+/// terminals to guard against, so nothing stands in for `O_NONBLOCK` and
+/// `O_NOCTTY`.
+///
+/// The open shares the file for reading only, so a second writer fails with a
+/// sharing violation, reported as `WouldBlock` as the Unix lock is, while a
+/// reader can still tail the ledger. `LockFileEx` is no stand-in: its lock is
+/// mandatory on Windows, and refuses every other handle's reads.
+#[cfg(windows)]
+fn open(path: &str) -> io::Result<(File, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+                io::Error::new(io::ErrorKind::WouldBlock, "the file is open elsewhere")
+            } else {
+                e
+            }
+        })?;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a symbolic link",
+        ));
+    }
+    checked_len(file)
+}
+
+/// Returns `file`, once it is checked to be a regular file, with its length.
+///
+/// The length is read once the lock is held, since another ledger's writer can
+/// grow the file until then. It is read before any confinement, since the
+/// macOS sandbox refuses `fstat` on a held descriptor.
+fn checked_len(file: File) -> io::Result<(File, u64)> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
@@ -1116,6 +1196,7 @@ fn empty_once(file: &File, to_empty: &mut bool) -> io::Result<()> {
 }
 
 /// Returns whether `error` says the file system cannot lock files.
+#[cfg(unix)]
 fn is_lock_unsupported(error: &io::Error) -> bool {
     error.raw_os_error().is_some_and(|code| {
         code == libc::ENOLCK || code == libc::ENOTSUP || code == libc::EOPNOTSUPP
@@ -1915,6 +1996,7 @@ mod tests {
         assert_eq!(take_lines(&path).len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ledger_refuses_a_symbolic_link() {
         let target = temp_path("link-target");
@@ -1931,6 +2013,7 @@ mod tests {
         assert_eq!(take_lines(&target), ["keep"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn loop_of_links_above_the_ledger_keeps_its_own_error() {
         let first = temp_path("loop-a");
@@ -1948,6 +2031,7 @@ mod tests {
         let _ = std::fs::remove_file(&second);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ledger_refuses_a_fifo() {
         let path = temp_path("fifo");

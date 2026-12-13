@@ -523,6 +523,7 @@ impl<F: BackingStore> Worker<F> {
 #[cfg(test)]
 impl<F: BackingStore> Worker<F> {
     /// Takes the records that are not in the ledger yet.
+    #[cfg(unix)]
     fn take_pending(&self) -> Vec<CapturedEvent> {
         std::mem::take(&mut self.shared.lock().events)
     }
@@ -969,7 +970,8 @@ mod queue_tests {
     }
 }
 
-#[cfg(test)]
+// These tests set Unix permissions and identify files by inode.
+#[cfg(all(test, unix))]
 mod capacity_tests {
     use super::super::device::{disk_id, open_disks, store_id};
     use super::*;
@@ -1794,7 +1796,7 @@ mod worker_tests {
                     .write(1)
                     .unwrap();
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             self.driver.notify(0);
         }
 
@@ -2487,7 +2489,8 @@ mod worker_tests {
     }
 }
 
-#[cfg(test)]
+// These tests read and write images with Unix positioned I/O.
+#[cfg(all(test, unix))]
 mod data_path_tests {
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicUsize, Ordering};

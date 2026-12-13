@@ -1175,6 +1175,7 @@ mod tests {
     /// An embedder reaches `boot` without going through the argument parser,
     /// so the two exports need not be spelled the same way. Canonicalizing
     /// first is what makes a symlink and its target one directory here.
+    #[cfg(unix)]
     #[test]
     fn two_spellings_of_one_directory_are_refused() {
         let dir = std::env::temp_dir().join(format!("hvi-overlap-{}", std::process::id()));

@@ -550,6 +550,7 @@ mod tests {
         bodies: Vec<Body>,
         failure: Option<&str>,
     ) -> Result<Stop, String> {
+        #[cfg(unix)]
         crate::signal::install_kick_handler();
         let (threads, spawned) = guest.vcpus.spawn(bodies, |_, body| body());
         spawned.unwrap();

@@ -425,8 +425,9 @@ impl IoThread {
     /// until `deadline` passes.
     ///
     /// The kick, [`kick_thread`], ends a blocking read on the thread: the kick
-    /// signal ends it with `EINTR`. It is sent again after each wait, since a
-    /// kick sent before the read blocks is lost. Between two kicks the
+    /// signal ends it with `EINTR` on Unix, and `CancelSynchronousIo` with
+    /// `ERROR_OPERATION_ABORTED` on Windows. It is sent again after each wait,
+    /// since a kick sent before the read blocks is lost. Between two kicks the
     /// loop waits on `count` for at most a millisecond. A note from any thread,
     /// this one included, ends that wait sooner. The loop stops at the deadline
     /// when the kick cannot end the read.

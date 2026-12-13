@@ -684,8 +684,10 @@ pub(crate) fn run_loop<K: Kick, V: SafepointVcpu>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::thread::JoinHandleExt;
 
+    #[cfg(unix)]
     use crate::signal::{install_kick_handler, kick_signal};
 
     /// A kicker that counts its calls and reaches no thread.
@@ -1103,6 +1105,7 @@ mod tests {
 
     // A signal that interrupts the wait does not extend it, so a wait that
     // signals keep interrupting still ends at its deadline.
+    #[cfg(unix)]
     #[test]
     fn interrupted_wait_for_exits_ends_at_its_deadline() {
         install_kick_handler();

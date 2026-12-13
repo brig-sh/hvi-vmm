@@ -17,10 +17,13 @@
 use std::io;
 #[cfg(target_os = "macos")]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "windows")]
+use std::os::windows::io::{AsHandle, BorrowedHandle};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::Arc;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::task::Wake;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
@@ -29,8 +32,12 @@ use std::time::Instant;
 #[cfg(target_os = "linux")]
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::poll::{Interest, Poll};
+#[cfg(target_os = "windows")]
+use crate::poll::Source;
+use crate::poll::{AsSource, Interest, Poll};
 use crate::teardown::StopToken;
+#[cfg(target_os = "windows")]
+use crate::win32::Event;
 
 /// What wakes a device's worker thread.
 ///
@@ -55,6 +62,17 @@ pub(crate) struct WorkerWake {
     /// The end a signal writes one byte to.
     write: io::PipeWriter,
 }
+
+/// What wakes a device's worker thread.
+///
+/// Signals that arrive before the worker waits count as one.
+///
+/// On Windows it is a manual-reset event. A signal sets it and it stays set
+/// until the worker clears it, as an eventfd keeps its count until the read, so
+/// a poll reports it on every wait until then. The worker waits on it beside
+/// the I/O threads' stop token.
+#[cfg(target_os = "windows")]
+pub(crate) struct WorkerWake(Event);
 
 #[cfg(target_os = "linux")]
 impl WorkerWake {
@@ -182,7 +200,7 @@ impl WorkerWake {
     /// It returns `false` once `stop` is requested.
     fn wait_deadline(&self, stop: &StopToken, deadline: Option<Instant>) -> bool {
         let mut poll = Poll::with_stop(stop);
-        let signal = poll.add(self.as_fd(), Interest::READABLE);
+        let signal = poll.add(self.as_source(), Interest::READABLE);
         let ready = poll
             .wait_deadline(deadline)
             .unwrap_or_else(|e| panic!("waiting for a worker's wake: {e}"));
@@ -201,10 +219,49 @@ impl WorkerWake {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Wake for WorkerWake {
     fn wake(self: Arc<Self>) {
         self.signal();
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WorkerWake {
+    /// Returns a wake with no signal pending.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the event cannot be created.
+    pub(crate) fn new() -> io::Result<Self> {
+        Event::manual().map(Self)
+    }
+
+    /// Wakes the worker.
+    ///
+    /// It can be called whether or not the worker waits. A worker that is not
+    /// waiting returns from its next wait at once.
+    pub(crate) fn signal(&self) {
+        self.0.set();
+    }
+
+    /// Takes the signals that arrived, so they wake the worker once.
+    pub(crate) fn clear(&self) {
+        self.0.reset();
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl AsHandle for WorkerWake {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl AsSource for WorkerWake {
+    fn as_source(&self) -> Source<'_> {
+        Source::Handle(self.0.as_handle())
     }
 }
 
@@ -223,7 +280,7 @@ mod tests {
         assert!(wake.wait(&stop));
 
         let mut poll = Poll::with_stop(&stop);
-        let signal = poll.add(wake.as_fd(), Interest::READABLE);
+        let signal = poll.add(wake.as_source(), Interest::READABLE);
         let soon = Instant::now() + std::time::Duration::from_millis(20);
         let ready = poll.wait_deadline(Some(soon)).unwrap();
         assert!(!ready.is_readable(signal), "the wait took both signals");
@@ -241,13 +298,13 @@ mod tests {
         }
         wake.clear();
         let mut poll = Poll::new();
-        let signal = poll.add(wake.as_fd(), Interest::READABLE);
+        let signal = poll.add(wake.as_source(), Interest::READABLE);
         let ready = poll.wait_deadline(Some(Instant::now())).unwrap();
         assert!(!ready.is_readable(signal), "the clear left signals");
 
         wake.signal();
         let mut poll = Poll::new();
-        let signal = poll.add(wake.as_fd(), Interest::READABLE);
+        let signal = poll.add(wake.as_source(), Interest::READABLE);
         let ready = poll.wait_deadline(Some(Instant::now())).unwrap();
         assert!(
             ready.is_readable(signal),

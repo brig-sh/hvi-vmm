@@ -22,24 +22,30 @@ use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
 
+#[cfg(unix)]
+use vm_memory::MmapRegion;
 use vm_memory::{
     Address, ByteValued, FileOffset, GuestAddress, GuestMemoryMmap, GuestMemoryRegion,
-    GuestRegionMmap, MemoryRegionAddress, MmapRegion, VolatileMemory, VolatileMemoryError,
-    VolatileSlice, WriteVolatile,
+    GuestRegionMmap, MemoryRegionAddress, VolatileMemory, VolatileMemoryError, VolatileSlice,
+    WriteVolatile,
 };
 
 use crate::memory::{RamRegion, SharedRam};
 
 impl RamRegion {
-    /// Maps this region of `file` with `prot` as its own `MAP_SHARED` mapping,
-    /// after checking that it is aligned and lies inside the file.
+    /// Maps this region of `file` as its own `MAP_SHARED` mapping, read-only
+    /// or `writable`, after checking that it is aligned and lies inside the
+    /// file.
     ///
     /// The file's length is read from the descriptor, so a region past the end
     /// of the object is refused here; mapped, it would fault on first access.
     /// On Linux the mapping is marked `MADV_DONTDUMP` and left out of core
     /// files, since guest RAM holds the guest's data and is most of the
     /// process's memory.
-    fn map(self, file: &Arc<File>, prot: i32) -> io::Result<Arc<GuestRegionMmap>> {
+    ///
+    /// On Windows the region maps read-write whatever `writable` says, see
+    /// `super::windows::map_file`.
+    fn map(self, file: &Arc<File>, writable: bool) -> io::Result<Arc<GuestRegionMmap>> {
         if self.size == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -76,13 +82,23 @@ impl RamRegion {
             ));
         }
         let file = FileOffset::from_arc(Arc::clone(file), self.file_offset);
+        #[cfg(unix)]
         let mapping = MmapRegion::build(
             Some(file),
             size,
-            prot,
+            if writable {
+                libc::PROT_READ | libc::PROT_WRITE
+            } else {
+                libc::PROT_READ
+            },
             libc::MAP_NORESERVE | libc::MAP_SHARED,
         )
         .map_err(io::Error::other)?;
+        #[cfg(windows)]
+        let mapping = {
+            let _ = writable;
+            super::windows::map_file(file, size)?
+        };
         #[cfg(target_os = "linux")]
         {
             // SAFETY: the range is the mapping just made, and `MADV_DONTDUMP`
@@ -119,6 +135,9 @@ struct MappedRegion {
 ///
 /// The type has no write accessor, and [`GuestRamView::map`] maps its pages
 /// `PROT_READ`, so nothing a tool does through the view can write the guest.
+/// On Windows the pages are mapped read-write, since vm-memory's Windows
+/// mapping takes no protection, so there the view is read-only by its API
+/// alone.
 /// The VMM's own [`GuestRam`] dereferences to this type, so code written
 /// against the view runs unchanged on either.
 ///
@@ -152,7 +171,7 @@ impl GuestRamView {
     pub fn map(regions: &[(Arc<File>, RamRegion)]) -> io::Result<Self> {
         let mappings = regions
             .iter()
-            .map(|(file, region)| region.map(file, libc::PROT_READ))
+            .map(|(file, region)| region.map(file, false))
             .collect::<io::Result<Vec<_>>>()?;
         Self::from_arc_regions(mappings)
     }
@@ -340,7 +359,7 @@ impl GuestRam {
     pub fn new(shared: &SharedRam, regions: &[RamRegion]) -> io::Result<Self> {
         let mappings = regions
             .iter()
-            .map(|region| region.map(shared.file(), libc::PROT_READ | libc::PROT_WRITE))
+            .map(|region| region.map(shared.file(), true))
             .collect::<io::Result<Vec<_>>>()?;
         GuestRamView::from_arc_regions(mappings).map(|view| GuestRam { view })
     }
@@ -352,7 +371,7 @@ impl GuestRam {
         let mappings = regions
             .iter()
             .map(|&(gpa, len)| {
-                let mapping = MmapRegion::new(len).expect("anonymous mapping");
+                let mapping = vm_memory::MmapRegion::new(len).expect("anonymous mapping");
                 Arc::new(GuestRegionMmap::new(mapping, GuestAddress(gpa)).expect("region fits"))
             })
             .collect();
@@ -471,7 +490,7 @@ fn out_of_ram<E: Into<Box<dyn std::error::Error + Send + Sync>>>(e: E) -> io::Er
     io::Error::new(io::ErrorKind::UnexpectedEof, e)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

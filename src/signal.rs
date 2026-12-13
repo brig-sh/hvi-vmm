@@ -30,7 +30,14 @@
 //! A kick ends a blocking call on the thread it is sent to: `KVM_RUN` on a KVM
 //! vCPU thread, and the console reader's read of stdin on every Unix backend.
 //!
-//! Each OS has its half in a submodule, and the Unix one is in `unix`.
+//! Windows has no signals to deliver to a process or a thread. There the stop
+//! signals are console control events, which a handler routine receives on a
+//! thread the system starts for each event: Ctrl+C stands for `SIGINT`, and
+//! Ctrl+Break and the close, logoff and shutdown events for `SIGTERM`. A
+//! Windows run has no kick signal: a vCPU is cancelled through WHP, and the
+//! console reader's read through `CancelSynchronousIo`.
+//!
+//! Each OS has its half in a submodule, `unix` and `windows`.
 
 use std::io;
 
@@ -39,6 +46,8 @@ use crate::run::{StopHandle, StopRegistration};
 
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 pub(crate) use unix::{
@@ -47,6 +56,12 @@ pub(crate) use unix::{
 };
 #[cfg(unix)]
 pub use unix::{exit_by_signal, stop_on_signals, STOP_SIGNALS};
+#[cfg(all(windows, test))]
+pub(crate) use windows::install_kick_handler;
+#[cfg(windows)]
+pub use windows::{exit_by_signal, stop_on_signals, STOP_SIGNALS};
+#[cfg(windows)]
+pub(crate) use windows::{kick_thread, start_stop_signal_thread};
 
 /// A binary's stop on the stop signals, from before `boot` to the end of the
 /// process.

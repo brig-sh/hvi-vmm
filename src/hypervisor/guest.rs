@@ -22,6 +22,7 @@
 //! gets at a safe point, where only the registers depend on the backend.
 
 use std::cell::Cell;
+#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +48,10 @@ pub(crate) struct Guest<K> {
     pub(crate) ram: Arc<GuestRam>,
     /// The object backing guest RAM, for a plugin that hands the same pages to
     /// another process.
+    ///
+    /// Nothing reads it on Windows yet, since `VmHandle::ram_fd` is Unix-only,
+    /// and it still keeps the file behind the mappings open.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) shared_ram: SharedRam,
     /// The `RawEvent` ledger.
     pub(crate) ledger: Arc<Ledger>,
@@ -331,6 +336,7 @@ impl<K: Kick> VmHandle for Guest<K> {
         &self.ram
     }
 
+    #[cfg(unix)]
     fn ram_fd(&self) -> BorrowedFd<'_> {
         self.shared_ram.as_fd()
     }

@@ -21,10 +21,20 @@
 //! [`restore_on_fatal_signals`] installs a handler that calls it before a fatal
 //! signal takes its default action.
 //!
-//! Each OS has its half in a submodule, and the Unix one is in `unix`.
+//! Windows has no termios. There raw mode is the console's input mode with
+//! line input, echo and Ctrl+C processing turned off and virtual-terminal
+//! input on, so the guest receives the keys and the escape sequences a Unix
+//! terminal would send. The saved mode is published in an atomic, and
+//! [`restore_on_fatal_signals`] installs C runtime signal handlers for the
+//! signals the C runtime raises, and a vectored exception handler for the
+//! hardware faults it does not.
+//!
+//! Each OS has its half in a submodule, `unix` and `windows`.
 
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 /// What one read of stdin found.
 pub(crate) enum Input {
@@ -40,3 +50,7 @@ pub(crate) enum Input {
 pub use unix::{fatal_signals, restore_on_fatal_signals};
 #[cfg(unix)]
 pub(crate) use unix::{read_byte, stdin_waitable, RawTerm};
+#[cfg(windows)]
+pub use windows::{fatal_signals, restore_on_fatal_signals};
+#[cfg(windows)]
+pub(crate) use windows::{read_byte, stdin_waitable, RawTerm};

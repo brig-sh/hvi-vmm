@@ -31,6 +31,8 @@
 //! from writable mappings of it. The kernel refuses `F_SEAL_WRITE` while one
 //! exists. On macOS a POSIX shared-memory object refuses a second `ftruncate`,
 //! so it needs no seal.
+//!
+//! On Windows the object is a delete-on-close file, see `super::windows`.
 // The host-path ban in clippy.toml is aimed at the virtio-fs device, where
 // every component of a path comes from the guest. The paths here are this
 // VMM's own.
@@ -38,6 +40,7 @@
 
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::sync::Arc;
 
@@ -56,6 +59,10 @@ use crate::memory::RamRegion;
 /// socket with `SCM_RIGHTS`. macOS has no `memfd`, so the object is a POSIX
 /// shared-memory object, and the backend maps it into the guest by calling
 /// `hv_vm_map` on its host pointer rather than letting `applevisor` allocate.
+/// On Windows the object is a delete-on-close temporary file, as the module
+/// documentation says. It has a name while it lives, and its share mode of 0
+/// refuses every open by that name, so it too is reached only through its
+/// handle. A crash of the host leaves the file behind.
 pub struct SharedRam {
     /// The unlinked object, shared with every mapping of it.
     file: Arc<File>,
@@ -163,6 +170,10 @@ impl SharedRam {
             }
             Ok(file)
         }
+        #[cfg(target_os = "windows")]
+        {
+            super::windows::create_ram_file(len)
+        }
     }
 
     /// Returns the region that maps the whole object at `gpa`.
@@ -197,19 +208,21 @@ impl SharedRam {
     }
 }
 
+#[cfg(unix)]
 impl AsFd for SharedRam {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.file.as_fd()
     }
 }
 
+#[cfg(unix)]
 impl AsRawFd for SharedRam {
     fn as_raw_fd(&self) -> RawFd {
         self.file.as_raw_fd()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::memory::GuestRam;

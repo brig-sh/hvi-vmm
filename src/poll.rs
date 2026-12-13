@@ -25,13 +25,23 @@
 //! allowlist carries it (as `ppoll` on aarch64, which is what glibc's `poll`
 //! calls there).
 //!
-//! The wait is per OS, and the Unix one is in `unix`.
+//! Windows has no `poll(2)` over arbitrary handles. There a poll holds handles
+//! that stay signaled until they are reset, such as the stop's event and a
+//! worker's wake, and the wait is `WaitForMultipleObjects` on them. A handle is
+//! ready while it is signaled, whatever the interest, so a wait does not reset
+//! it.
+//!
+//! The wait is per OS, in `unix` and `windows`.
 
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 pub(crate) use unix::{Interest, Poll, Source};
+#[cfg(windows)]
+pub(crate) use windows::{Interest, Poll, Source};
 
 /// The most descriptors a poll holds, the stop among them.
 const CAPACITY: usize = 8;

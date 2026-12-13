@@ -16,9 +16,10 @@
 //!
 //! Two ship with the VMM, and between them they use every part of the seam:
 //!
-//! - [`MemoryDump`] writes guest RAM to a file, with the vCPUs parked so no
-//!   guest code runs during the write. Post-mortem debugging, and the thing you
-//!   want when a guest wedges and the console has stopped answering.
+//! - `MemoryDump` writes guest RAM to a file, with the vCPUs parked so no guest
+//!   code runs during the write. Post-mortem debugging, and the thing you want
+//!   when a guest wedges and the console has stopped answering. It maps the
+//!   object behind guest RAM through its descriptor, so it is Unix-only.
 //! - [`IoTrace`] logs every virtio-blk request, and every virtio-net frame the
 //!   guest sends or takes, as it crosses the device. The ledger already
 //!   aggregates flows; this is the unaggregated version, for when the aggregate
@@ -41,8 +42,12 @@ use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 use crate::memory::GuestRamView;
-use crate::plugin::{CpuHandle, IoSink, Plugin, RamRegion, VmHandle};
+#[cfg(unix)]
+use crate::plugin::RamRegion;
+use crate::plugin::{CpuHandle, IoSink, Plugin, VmHandle};
+#[cfg(unix)]
 use crate::LOG_PREFIX;
 
 /// Runs several plugins as one, in order.
@@ -101,6 +106,7 @@ impl Plugin for Chain {
 /// [`MemoryDump::after`]. The dump is raw guest-physical memory, one region
 /// after another in ascending address order; [`MemoryDump::regions`] reports
 /// what went where, since a guest with an MMIO hole is not one contiguous span.
+#[cfg(unix)]
 pub struct MemoryDump {
     path: String,
     /// Set by a trigger, consumed at the next safe point. One relaxed swap is
@@ -112,6 +118,7 @@ pub struct MemoryDump {
     view: Mutex<Option<GuestRamView>>,
 }
 
+#[cfg(unix)]
 impl MemoryDump {
     /// Dumps to `path` when asked (console key).
     #[must_use]
@@ -171,6 +178,7 @@ impl MemoryDump {
     }
 }
 
+#[cfg(unix)]
 impl Plugin for MemoryDump {
     /// Maps its own read-only view of guest RAM and, if asked, starts the
     /// timer.
@@ -335,7 +343,8 @@ impl IoSink for TraceSink {
     }
 }
 
-#[cfg(test)]
+// The tests map guest RAM through its descriptor, as `MemoryDump` does.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::memory::{GuestRam, SharedRam};

@@ -16,6 +16,7 @@
 //! [`crate::plugin`].
 
 use std::io;
+#[cfg(unix)]
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
@@ -93,6 +94,10 @@ pub trait VmHandle: Send + Sync {
     /// handle does; a plugin that needs it past the borrow, on a thread of its
     /// own or across a `SCM_RIGHTS` send, keeps a duplicate from
     /// `try_clone_to_owned`.
+    ///
+    /// Unix-only: on Windows guest RAM is a file reached by handle, and the
+    /// handle API is not ported yet.
+    #[cfg(unix)]
     fn ram_fd(&self) -> BorrowedFd<'_>;
 
     /// Where the guest's RAM sits, in guest-physical terms and in the backing

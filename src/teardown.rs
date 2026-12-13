@@ -32,11 +32,15 @@
 //! thread notes on a `FinishCount` as it ends, so `IoThreads::stop` waits until
 //! the last one has or the deadline passes.
 //!
-//! The stop is per OS, and the Unix one is in `unix`. On Unix the request
-//! shuts down the write half of a socket pair, which leaves the read half
-//! readable for every token from then on. Dropping the `StopSource` closes the
-//! write half with the same effect, so a token also reports the stop when
-//! `boot` unwinds past it. The pair is created before any filter installs.
+//! The stop is per OS, in `unix` and `windows`. On Unix the request shuts
+//! down the write half of a socket pair, which leaves the read half readable
+//! for every token from then on. Dropping the `StopSource` closes the write
+//! half with the same effect, so a token also reports the stop when `boot`
+//! unwinds past it. The pair is created before any filter installs. Windows
+//! has no `poll` over arbitrary handles, so there the stop is a manual-reset
+//! event: the request sets it, and it stays set. A helper waits on its own
+//! handle and the event together, and dropping the `StopSource` sets the
+//! event too.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -44,11 +48,17 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 pub(crate) use unix::sleep_step;
 #[cfg(unix)]
 pub use unix::{StopSource, StopToken, Waitable};
+#[cfg(windows)]
+pub(crate) use windows::sleep_step;
+#[cfg(windows)]
+pub use windows::{StopSource, StopToken, Waitable};
 
 /// How long the stop waits for the vCPU threads, then for the helper threads,
 /// and then for the ledger, after it is requested.

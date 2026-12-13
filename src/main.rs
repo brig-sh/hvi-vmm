@@ -34,7 +34,9 @@ use std::sync::Arc;
 
 use hvi::config;
 use hvi::devices::virtio::tap;
-use hvi::plugin::builtin::{Chain, IoTrace, MemoryDump};
+#[cfg(unix)]
+use hvi::plugin::builtin::MemoryDump;
+use hvi::plugin::builtin::{Chain, IoTrace};
 use hvi::signal::StopOnSignals;
 
 #[cfg(target_arch = "aarch64")]
@@ -263,7 +265,7 @@ fn boot_guest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut irqchip = None;
     let mut agent_sock = None;
     let mut dump_memory = None;
-    let mut dump_after = None;
+    let mut dump_after: Option<u64> = None;
     let mut trace_io = None;
     let mut sandbox = true;
 
@@ -429,12 +431,17 @@ fn boot_guest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     // One boot takes one plugin, so the requested tools are chained.
     let mut tools = Chain::new();
+    #[cfg(unix)]
     if let Some(path) = &dump_memory {
         let mut d = MemoryDump::new(path);
         if let Some(secs) = dump_after {
             d = d.after(secs);
         }
         tools = tools.with(Arc::new(d));
+    }
+    #[cfg(windows)]
+    if dump_memory.is_some() {
+        return Err("`--dump-memory` maps the guest's RAM object; not supported on Windows".into());
     }
     if let Some(path) = &trace_io {
         tools = tools.with(Arc::new(IoTrace::new(path)?));

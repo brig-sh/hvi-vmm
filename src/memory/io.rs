@@ -20,6 +20,8 @@
 //! to them is made. Such a reference would claim immutable or exclusive access
 //! that does not hold.
 //!
+//! Windows has no `preadv` or `pwritev`; its half is in `super::windows`.
+//!
 //! [`GuestRam::slice`]: super::GuestRam::slice
 
 use std::fs::File;
@@ -35,7 +37,6 @@ pub(crate) const IOV_MAX: usize = libc::UIO_MAXIOV as usize;
 /// The most buffers one `preadv` or `pwritev` takes.
 #[cfg(target_os = "macos")]
 pub(crate) const IOV_MAX: usize = libc::IOV_MAX as usize;
-
 /// Reads from `file` at `offset` into `bufs` in order with one `preadv`.
 ///
 /// It returns the number of bytes read. It reads into the first [`IOV_MAX`]

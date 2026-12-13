@@ -17,6 +17,10 @@
 //! The limit belongs to the whole process. The virtio-fs exports and the agent
 //! bridge raise it for the descriptors they hold, and `hvi boot` sets it to the
 //! VM's open-file limit. Every change to the limit goes through this module.
+//!
+//! Windows has no such limit: a process's handles are bounded by its memory.
+//! The VM's open-file limit still bounds what its exports hold there, as
+//! `budget` derives it.
 
 use std::io;
 #[cfg(target_os = "macos")]
@@ -40,6 +44,7 @@ const MACOS_SOFT_LIMIT: u64 = 256;
 /// A guest that took the process's last descriptor would break parts of the VMM
 /// it never talks to. Only virtio-fs turns that failure into an errno the guest
 /// understands, and every other part fails with no clear cause.
+#[cfg(unix)]
 pub(crate) const BASE_RESERVE: usize = 128;
 
 /// The most [`raise_open_files`] asks the kernel for.
@@ -47,6 +52,7 @@ pub(crate) const BASE_RESERVE: usize = 128;
 const CEILING: u64 = 65_536;
 
 /// The process's soft and hard open-file limits.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OpenFileLimit {
     /// The limit the kernel holds the process to.
@@ -55,6 +61,7 @@ pub(crate) struct OpenFileLimit {
     pub(crate) hard: u64,
 }
 
+#[cfg(unix)]
 impl OpenFileLimit {
     /// Returns the limits in force.
     ///
@@ -157,6 +164,20 @@ pub fn apply_open_file_limit(cfg: &BootConfig) -> io::Result<()> {
     Ok(())
 }
 
+/// Leaves the process as it is: Windows has no per-process open-file limit to
+/// set.
+///
+/// The VM's limit bounds what its exports hold there all the same, as `budget`
+/// derives it.
+///
+/// # Errors
+///
+/// Never errors; the signature matches the macOS one.
+#[cfg(target_os = "windows")]
+pub fn apply_open_file_limit(_cfg: &BootConfig) -> io::Result<()> {
+    Ok(())
+}
+
 /// Returns how many descriptors the process can hold now; see
 /// [`clamp_soft_limit`].
 #[cfg(target_os = "macos")]
@@ -227,6 +248,7 @@ const BRIDGE_MARGIN: usize = 2 * BASE_RESERVE;
 /// Errors if the limit cannot be read, or if the limit that results is less
 /// than `needed` and [`BRIDGE_MARGIN`] together. A limit that could not rise,
 /// or not all the way, is enough while it holds both.
+#[cfg(unix)]
 pub(crate) fn reserve_open_files(needed: usize) -> io::Result<()> {
     let limit = OpenFileLimit::current()?;
     let least = u64::try_from(needed.saturating_add(BRIDGE_MARGIN)).unwrap_or(u64::MAX);
@@ -310,7 +332,7 @@ fn desired_limit(hard: u64) -> u64 {
     hard.min(CEILING)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

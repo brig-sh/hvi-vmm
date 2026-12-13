@@ -25,13 +25,20 @@
 //! between a host file and guest RAM with no host buffer.
 
 mod guest;
+#[cfg(unix)]
 mod io;
 mod region;
 mod shared;
+#[cfg(windows)]
+mod windows;
 
 pub use guest::{GuestRam, GuestRamView};
 #[cfg(any(test, target_os = "macos"))]
+#[cfg(unix)]
 pub(crate) use io::IOV_MAX;
+#[cfg(unix)]
 pub(crate) use io::{read_vectored_at_volatile, write_vectored_at_volatile};
 pub use region::RamRegion;
 pub use shared::SharedRam;
+#[cfg(windows)]
+pub(crate) use windows::{read_vectored_at_volatile, write_vectored_at_volatile};

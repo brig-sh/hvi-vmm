@@ -39,9 +39,11 @@ use std::task::Waker;
 use vmm_sys_util::eventfd::EventFd;
 
 use mmio::Interrupt;
+#[cfg(all(test, unix))]
+use queue::VIRTQ_DESC_F_INDIRECT;
 use queue::{DescriptorChain, Queue, QueueConfig, QUEUE_MAX_SIZE};
 #[cfg(test)]
-use queue::{VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+use queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 
 use crate::memory::GuestRam;
 

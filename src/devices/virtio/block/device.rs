@@ -18,6 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::mem::offset_of;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -133,7 +134,12 @@ impl VirtioBlk {
         }
         let mut id = [0u8; SERIAL_LEN];
         id[..serial.len()].copy_from_slice(serial.as_bytes());
+        // Windows has no block special files, so an image there is always a
+        // regular file.
+        #[cfg(unix)]
         let block_device = std::fs::metadata(path)?.file_type().is_block_device();
+        #[cfg(windows)]
+        let block_device = false;
         let mut options = OpenOptions::new();
         options.read(true).write(!read_only);
         #[cfg(target_os = "linux")]
@@ -170,7 +176,10 @@ impl VirtioBlk {
         // The backing store is identified across the two processes that care
         // about it without agreeing on a path: hvi may have been given a
         // relative one, and the reader is given its own.
+        #[cfg(unix)]
         let disk_id = disk_id(&file.metadata()?);
+        #[cfg(windows)]
+        let disk_id = disk_id(&file)?;
         Ok(VirtioBlk {
             file: Some(file),
             capacity_sectors,
@@ -184,7 +193,7 @@ impl VirtioBlk {
     }
 
     /// Returns whether the disk is read-only.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn read_only(&self) -> bool {
         self.read_only
     }
@@ -352,6 +361,7 @@ const BLOCK_DEVICE_LOCK_PAUSE: Duration = Duration::from_millis(50);
 /// device gives one id. For a regular file it is `st_dev` rotated left by 32
 /// bits, xor `st_ino`, so two images on different filesystems with one inode
 /// number differ.
+#[cfg(unix)]
 #[must_use]
 pub fn disk_id(meta: &std::fs::Metadata) -> u64 {
     store_id(
@@ -360,6 +370,44 @@ pub fn disk_id(meta: &std::fs::Metadata) -> u64 {
         meta.ino(),
         meta.rdev(),
     )
+}
+
+/// Returns the id `IoSink::on_block` reports for the image open as `file`, on
+/// Windows.
+///
+/// There are no block devices on Windows, so the image is a regular file. Its
+/// id is the volume serial number rotated left by 32 bits, xor the file's
+/// 64-bit index, which is the rule for a file. std's `MetadataExt` gives
+/// neither value on stable Rust, so they come from the handle, and the arm
+/// takes the file, not its metadata.
+///
+/// # Errors
+///
+/// Errors with what `GetFileInformationByHandle` reported.
+#[cfg(windows)]
+pub fn disk_id(file: &File) -> std::io::Result<u64> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `file` is an open file, so its handle is valid for the call, and
+    // `info` is a live, zeroed BY_HANDLE_FILE_INFORMATION that the call fills.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so it filled `info`.
+    let info = unsafe { info.assume_init() };
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok(store_id(
+        false,
+        u64::from(info.dwVolumeSerialNumber),
+        index,
+        0,
+    ))
 }
 
 /// Returns [`disk_id`] for a node `ino` on filesystem `dev`, which is the
@@ -393,8 +441,13 @@ pub fn open_disks(disks: &[config::DiskConfig]) -> Result<Vec<Arc<Mutex<VirtioBl
             |e: &dyn std::fmt::Display| format!("virtio-blk disk {index} ({}): {e}", disk.path);
         // The lock would refuse this too, with a message about another process.
         // Here the other holder is known, so the message names it.
+        #[cfg(unix)]
         let id = std::fs::metadata(&disk.path)
             .map(|meta| disk_id(&meta))
+            .map_err(|e| fail(&e))?;
+        #[cfg(windows)]
+        let id = File::open(&disk.path)
+            .and_then(|file| disk_id(&file))
             .map_err(|e| fail(&e))?;
         if let Some(earlier) = opened.iter().position(|(_, other)| *other == id) {
             let earlier_writes = !disks[earlier].read_only;

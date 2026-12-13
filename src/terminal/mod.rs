@@ -18,7 +18,9 @@
 //! drops the escape sequences that would change host state. Its input is stdin,
 //! which `RawTerm` puts in raw mode for the run and `input` reads on a thread
 //! of its own. A binary can call [`restore_on_fatal_signals`] so the terminal
-//! is also restored when a fatal signal ends the process.
+//! is also restored when a fatal signal ends the process. On Windows it also
+//! installs a vectored exception handler that restores the console mode on a
+//! hardware fault.
 
 mod filter;
 pub(crate) mod input;
