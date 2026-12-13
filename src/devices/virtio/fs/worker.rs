@@ -24,6 +24,7 @@ use std::task::Waker;
 use std::time::Duration;
 
 use super::budget::VmOpenFiles;
+use super::host;
 use super::server::{self, VirtioFs};
 use crate::config::{BootConfig, MIN_EXPORT_OPEN_FILES};
 use crate::devices::virtio::wake::WorkerWake;
@@ -115,7 +116,7 @@ pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
             &budget,
             shares.len(),
         )?;
-        dev.set_guest_ids(server::GuestIds {
+        dev.set_guest_ids(host::GuestIds {
             uid: share.uid,
             gid: share.gid,
         });

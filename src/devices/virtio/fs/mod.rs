@@ -19,7 +19,9 @@
 //! directories. The server holds a host descriptor for every handle the guest
 //! has open. `budget` derives how many descriptors the exports may hold from
 //! the VM's open-file limit. `worker` builds the exports and runs each device's
-//! worker thread, which serves the requests a vCPU leaves to it.
+//! worker thread, which serves the requests a vCPU leaves to it. `host` is the
+//! seam between the server and the host's file system, one arm per host OS, and
+//! `fuse` holds the FUSE wire format the arms share.
 //!
 //! On Linux a vhost-user daemon the caller runs, such as `virtiofsd`, serves
 //! each export. `vhost_user` holds the device, which hands the queues to the
@@ -30,10 +32,12 @@ pub(crate) mod budget;
 #[cfg(target_os = "macos")]
 pub(crate) mod fuse;
 #[cfg(target_os = "macos")]
+pub(crate) mod host;
+#[cfg(target_os = "macos")]
 pub mod server;
 pub mod vhost_user;
 #[cfg(target_os = "macos")]
 pub(crate) mod worker;
 
 #[cfg(target_os = "macos")]
-pub use server::GuestIds;
+pub use host::GuestIds;

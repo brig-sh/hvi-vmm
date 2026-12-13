@@ -78,7 +78,7 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::devices::virtio::fs::server;
+use crate::devices::virtio::fs::host::macos::{sync_volume, FSIOC_SYNC_VOLUME};
 use crate::memory::{GuestRam, RamRegion, SharedRam};
 
 /// The Seatbelt profile, in SBPL.
@@ -234,7 +234,7 @@ fn policy_for<'a>(roots: impl IntoIterator<Item = (&'a Path, bool)>) -> io::Resu
         policy.push_str(&format!(
             "\n;; virtio-fs SYNCFS: sync a volume (FSIOC_SYNC_VOLUME), and no other fsctl.\n\
              (allow system-fsctl (fsctl-command {}))\n",
-            server::FSIOC_SYNC_VOLUME
+            FSIOC_SYNC_VOLUME
         ));
     }
     Ok(policy)
@@ -543,7 +543,7 @@ fn probes() -> Vec<Probe> {
             expect_ok: true,
             run: |f| {
                 use std::os::unix::io::AsFd;
-                server::sync_volume(f.export_root.as_fd())
+                sync_volume(f.export_root.as_fd())
             },
         },
         Probe {
@@ -843,10 +843,7 @@ mod tests {
     /// no fsctl at all.
     #[test]
     fn only_a_writable_export_brings_the_volume_sync_grant() {
-        let grant = format!(
-            "(allow system-fsctl (fsctl-command {}))",
-            server::FSIOC_SYNC_VOLUME
-        );
+        let grant = format!("(allow system-fsctl (fsctl-command {}))", FSIOC_SYNC_VOLUME);
         let ro = policy_for([(Path::new("/tmp/ro"), false)]).unwrap();
         assert!(
             !ro.contains("system-fsctl"),
@@ -872,10 +869,7 @@ mod tests {
             .filter(|l| !l.starts_with(';'))
             .filter(|l| l.contains("(allow"))
             .collect();
-        let fsctl = format!(
-            "(allow system-fsctl (fsctl-command {}))",
-            server::FSIOC_SYNC_VOLUME
-        );
+        let fsctl = format!("(allow system-fsctl (fsctl-command {}))", FSIOC_SYNC_VOLUME);
         assert_eq!(
             allows,
             vec![
