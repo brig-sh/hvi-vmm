@@ -343,6 +343,7 @@ pub(crate) mod tests {
 
     /// Builds a bzImage whose 64-bit entry point jumps to itself, so a vCPU
     /// that enters it never exits on its own.
+    #[cfg(target_os = "linux")]
     pub(crate) fn spinning_bzimage() -> Vec<u8> {
         let mut k = synthetic_bzimage();
         // The protected-mode body follows the two setup sectors, and the 64-bit

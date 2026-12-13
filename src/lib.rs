@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `hvi` -- a small microVMM for Linux guests, with three host
+//! `hvi` -- a small microVMM for Linux guests, with four host
 //! backends behind one entry point:
 //!
 //! - **macOS / Apple silicon** — Apple's Hypervisor.framework (the `applevisor`
@@ -20,8 +20,11 @@
 //!   at run time.
 //! - **Linux / aarch64** — KVM (`kvm-ioctls` / `kvm-bindings`), arm64 guest.
 //! - **Linux / x86-64** — KVM, x86-64 guest.
+//! - **Windows / x86-64** — the Windows Hypervisor Platform (the `windows-sys`
+//!   crate), x86-64 guest. Exploratory: it builds and lints, and has never run
+//!   (see `docs/windows-whp.md`).
 //!
-//! All three share everything above the hypervisor: the guest memory layout,
+//! All four share everything above the hypervisor: the guest memory layout,
 //! kernel image loading and the devicetree or MP table of each guest
 //! architecture ([`arch`]), virtio devices ([`devices::virtio`]), the serial
 //! ports ([`devices::legacy`]) and the `RawEvent` ledger ([`events`]). On any
@@ -103,6 +106,9 @@ pub mod sandbox;
 pub mod signal;
 pub mod teardown;
 pub mod terminal;
+// The Win32 helpers the Windows host layer shares.
+#[cfg(windows)]
+pub(crate) mod win32;
 
 /// The prefix of the library's log lines on stderr.
 pub(crate) const LOG_PREFIX: &str = "[hvi]";
@@ -115,11 +121,18 @@ use arch::aarch64::hvf as backend;
 use arch::aarch64::kvm as backend;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use arch::x86_64::kvm as backend;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use arch::x86_64::whp as backend;
 #[cfg(not(any(
     all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
-    all(target_arch = "x86_64", target_os = "linux")
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
 )))]
-compile_error!("hvi builds for aarch64 macOS, aarch64 Linux and x86-64 Linux only");
+compile_error!(
+    "hvi builds for aarch64 macOS, aarch64 Linux, x86-64 Linux and x86-64 Windows (exploratory) only"
+);
 
 /// Boots `cfg` and runs the guest until it powers off, resets, or the host
 /// requests a stop.

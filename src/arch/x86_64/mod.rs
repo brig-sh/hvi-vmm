@@ -22,17 +22,18 @@
 //! the GDT the boot vCPU enters long mode on, `regs` holds the registers it
 //! enters with, `cpuid` the CPUID bits every guest gets, `setup` the boot steps
 //! every backend takes, and `ports` the bus of the legacy devices on port I/O.
-//! `kvm` runs the guest on Linux.
+//! `kvm` runs the guest on Linux, and `whp` on the Windows Hypervisor
+//! Platform.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) mod cpuid;
 pub mod layout;
 pub mod loader;
 pub(crate) mod longmode;
 pub(crate) mod ports;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) mod regs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) mod setup;
 
 /// The most vCPUs an x86-64 guest can have.
@@ -42,9 +43,11 @@ pub(crate) mod setup;
 /// takes 254, and 255, the broadcast id, stays unused.
 pub const MAX_VCPUS: u32 = 254;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod acpi;
 #[cfg(target_os = "linux")]
 pub(crate) mod kvm;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod mptable;
+#[cfg(target_os = "windows")]
+pub(crate) mod whp;

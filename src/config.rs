@@ -792,13 +792,14 @@ impl BootConfig {
     /// Refuses an open-file limit below [`MIN_EXPORT_OPEN_FILES`].
     ///
     /// The limit has no effect on Linux, where the vhost-user daemons hold the
-    /// exports' descriptors. A value below the exports' floor is refused here
-    /// too, since no VM with an export could run with it on macOS.
+    /// exports' descriptors, nor on Windows, which serves no export yet. A
+    /// value below the exports' floor is refused here too, since no VM with an
+    /// export could run with it on macOS.
     ///
     /// # Errors
     ///
     /// Errors for a limit below the floor.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn check_open_file_limit(&self) -> Result<(), String> {
         match self.max_open_files {
             Some(limit) if limit < MIN_EXPORT_OPEN_FILES => Err(format!(
@@ -816,8 +817,10 @@ impl BootConfig {
     /// [`check_open_file_limit`](Self::check_open_file_limit) refuses, for an
     /// option the host has no device for, for two exports with one tag, for
     /// exports [`check_fs`] or [`check_export_overlap`] refuses, on arm64 for
-    /// an irqchip choice, and on x86-64 for more vCPUs than
-    /// `arch::x86_64::MAX_VCPUS`.
+    /// an irqchip choice, on x86-64 for more vCPUs than
+    /// `arch::x86_64::MAX_VCPUS`, and on Windows for every option the WHP
+    /// backend has not been ported for: a directory export, a vhost-user
+    /// export, a tap and the kernel irqchip.
     pub(crate) fn check(&self) -> Result<(), String> {
         self.check_open_file_limit()?;
         // The arm64 backends have a GIC, whose kind follows the host.
@@ -861,6 +864,33 @@ impl BootConfig {
                 return Err(format!(
                     "--net-tap {ifname}: no /dev/net/tun on macOS; use --net-gateway"
                 ));
+            }
+        }
+        // The WHP backend is exploratory, and every option below needs a port
+        // it does not have yet; docs/windows-whp.md lists them. Each is
+        // refused up front, so a guest never boots without the device it was
+        // given.
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(share) = self.fs_shares.first() {
+                return Err(format!(
+                    "virtio-fs {:?}: hvi does not serve a directory on Windows yet",
+                    share.tag
+                ));
+            }
+            if let Some(export) = self.fs.first() {
+                return Err(format!(
+                    "--fs tag={},socket=: vhost-user exports are served on Linux only",
+                    export.tag
+                ));
+            }
+            if let Some(ifname) = &self.net_tap {
+                return Err(format!("--net-tap {ifname}: no /dev/net/tun on Windows"));
+            }
+            if self.irqchip == Some(IrqChip::Kernel) {
+                return Err(
+                    "--irqchip kernel: KVM only; Windows serves the IOAPIC in hvi".to_string(),
+                );
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -1002,6 +1032,75 @@ impl fmt::Display for BootError {
 impl std::error::Error for BootError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.error.source()
+    }
+}
+
+// One test per refusal of the Windows arm of `BootConfig::check`. Compiled
+// under the Windows cross-lint; they have never run.
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::{BootConfig, CachePolicy, FsConfig, FsShare, IrqChip, ShareMode};
+    use std::path::PathBuf;
+
+    /// Returns the error `check` gives for `cfg`, which must be refused.
+    fn refusal(cfg: &BootConfig) -> String {
+        cfg.check().expect_err("Windows refuses this option")
+    }
+
+    #[test]
+    fn a_directory_export_is_refused() {
+        let mut cfg = BootConfig::with_no_devices(1);
+        cfg.fs_shares.push(FsShare {
+            path: PathBuf::from("C:\\share"),
+            tag: "share".to_string(),
+            mode: ShareMode::ReadWrite,
+            cache: CachePolicy::Auto,
+            uid: 0,
+            gid: 0,
+        });
+        assert!(refusal(&cfg).contains("does not serve a directory on Windows"));
+    }
+
+    #[test]
+    fn a_vhost_user_export_is_refused() {
+        let mut cfg = BootConfig::with_no_devices(1);
+        cfg.fs.push(FsConfig {
+            tag: "share".to_string(),
+            socket: PathBuf::from("fs.sock"),
+            num_queues: FsConfig::DEFAULT_NUM_QUEUES,
+            queue_size: FsConfig::DEFAULT_QUEUE_SIZE,
+        });
+        assert!(refusal(&cfg).contains("Linux only"));
+    }
+
+    #[test]
+    fn a_tap_is_refused() {
+        let mut cfg = BootConfig::with_no_devices(1);
+        cfg.net_tap = Some("tap0".to_string());
+        assert!(refusal(&cfg).contains("no /dev/net/tun on Windows"));
+    }
+
+    #[test]
+    fn a_gateway_socket_is_accepted() {
+        let mut cfg = BootConfig::with_no_devices(1);
+        cfg.net_gateway = Some("gw.sock".to_string());
+        assert_eq!(cfg.check(), Ok(()));
+    }
+
+    #[test]
+    fn an_agent_socket_is_accepted() {
+        let mut cfg = BootConfig::with_no_devices(1);
+        cfg.agent_sock = Some("agent.sock".to_string());
+        assert_eq!(cfg.check(), Ok(()));
+    }
+
+    #[test]
+    fn the_kernel_irqchip_is_refused_and_the_split_one_is_not() {
+        let mut cfg = BootConfig::with_no_devices(1);
+        cfg.irqchip = Some(IrqChip::Kernel);
+        assert!(refusal(&cfg).contains("--irqchip kernel"));
+        cfg.irqchip = Some(IrqChip::Split);
+        assert_eq!(cfg.check(), Ok(()));
     }
 }
 
@@ -1655,7 +1754,9 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
+    // Windows refuses the kernel irqchip; see
+    // the_kernel_irqchip_is_refused_and_the_split_one_is_not.
+    #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     #[test]
     fn irqchip_choice_is_taken_on_x86_64() {
         for irqchip in [IrqChip::Split, IrqChip::Kernel] {

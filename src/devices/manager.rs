@@ -146,6 +146,8 @@ pub(crate) enum DeviceKind {
     /// The virtio-vsock device.
     Vsock,
     /// A virtio-fs export.
+    // Windows serves no export yet.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     Fs,
 }
 
@@ -389,6 +391,7 @@ impl<C: irq::Chip> DeviceManager<C> {
     /// # Errors
     ///
     /// Errors when the machine has no slot left for one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn export_slots(&mut self, count: usize) -> Result<Vec<Slot>, String> {
         (0..count)
             .map(|index| {
@@ -529,7 +532,7 @@ mod tests {
     }
 
     /// Returns a manager on `slots`.
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     fn manager(slots: SlotAllocator) -> DeviceManager<RecordingIrqChip> {
         let (ram, ledger) = ram_and_ledger();
         DeviceManager::new(&ram, &ledger, slots, RecordingIrqChip::default())
@@ -607,7 +610,7 @@ mod tests {
         };
         #[cfg(target_os = "linux")]
         devices.attach_virtio_devices(&cfg, -1).unwrap();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         devices.attach_virtio_devices(&cfg).unwrap();
         let slot = |base: u64, irq, kind| DeviceRecord {
             kind,

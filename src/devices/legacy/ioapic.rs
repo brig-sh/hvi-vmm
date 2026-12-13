@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The IOAPIC hvi serves for a hypervisor that runs only the local APICs, such
-//! as KVM's split irqchip.
+//! The IOAPIC hvi serves for a hypervisor that runs only the local APICs:
+//! KVM's split irqchip and the Windows Hypervisor Platform.
 //!
 //! An [`IoApic`] holds the register file and the inputs, and hands the
 //! hypervisor what it needs to deliver them through an [`MsiRouting`], as Cloud
@@ -21,7 +21,8 @@
 //! `InterruptSourceGroup`. Each input is the GSI of the same number. Its route
 //! is the MSI its redirection entry describes, which the IOAPIC gives the
 //! routing whenever it changes, and a trigger asks the routing to signal the
-//! GSI. KVM signals through an irqfd on an MSI route.
+//! GSI. KVM signals through an irqfd on an MSI route, and WHP requests the
+//! route's interrupt.
 //!
 //! Every input is edge-triggered, as every hvi device drives it. An input
 //! holds an edge that arrives while the guest has it masked, or while it has no

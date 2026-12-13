@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Windows has no sandbox, and refuses a run that asks for one.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 // The sandbox cannot be turned off again, and `HVI_SECCOMP` is read from the
 // process environment, so this test runs in a test process of its own.
 #![cfg(target_os = "linux")]

@@ -18,7 +18,8 @@
 //!
 //! Each backend reads the leaves its hypervisor supports and passes each one it
 //! changes through [`patch`], then adds what is its own. KVM passes leaf 1 only
-//! and adds the TSC-deadline bit.
+//! and adds the TSC-deadline bit; WHP passes leaves 1 and 6 and answers the
+//! clock leaves.
 
 /// Leaf 1 ECX bit 24: the local APIC timer has a TSC-deadline mode.
 #[cfg(any(test, target_os = "linux"))]

@@ -182,6 +182,41 @@ impl<K> Guest<K> {
         })
     }
 
+    /// Fills `data` from guest RAM at `address`, or, outside guest RAM, as
+    /// [`read_mmio`](Self::read_mmio) does.
+    ///
+    /// It is for an access the hypervisor hands over without saying whether
+    /// it is to RAM, such as one made by an instruction it emulates.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn mem_or_mmio_read(
+        &self,
+        cpu: u32,
+        address: u64,
+        data: &mut [u8],
+        pc: impl FnOnce() -> Option<u64>,
+    ) {
+        if self.ram.read(address, data).is_err() {
+            self.read_mmio(cpu, address, data, pc);
+        }
+    }
+
+    /// Writes `data` to guest RAM at `address`, or, outside guest RAM, as
+    /// [`write_mmio`](Self::write_mmio) does, and returns the stop the write
+    /// asks for.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn mem_or_mmio_write(
+        &self,
+        cpu: u32,
+        address: u64,
+        data: &[u8],
+        pc: impl FnOnce() -> Option<u64>,
+    ) -> Option<Stop> {
+        if self.ram.write(address, data).is_ok() {
+            return None;
+        }
+        self.write_mmio(cpu, address, data, pc)
+    }
+
     /// Fills `data` from the device on `port`. A port no device claims reads
     /// all ones, as an absent port does on a PC.
     #[cfg(target_arch = "x86_64")]

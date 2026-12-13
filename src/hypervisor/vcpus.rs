@@ -28,13 +28,13 @@
 //! from a [`Kick`] implementation that owns the table of vCPU threads.
 //!
 //! `run_loop` is the loop of a vCPU thread for a backend whose hypervisor
-//! needs nothing of its own around a run, such as HVF. KVM keeps a loop of its
+//! needs nothing of its own around a run: HVF and WHP. KVM keeps a loop of its
 //! own, `hypervisor::kvm::run_vcpu`, for its `immediate_exit` byte and its
 //! signal kick.
 
 use std::cell::{Cell, RefCell};
 use std::io;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,10 +42,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::config::Stop;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::hypervisor::guest::{Guest, SafepointVcpu};
 use crate::hypervisor::quiesce::Quiesce;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::plugin::Plugin;
 use crate::run::StopHandle;
 use crate::LOG_PREFIX;
@@ -71,6 +71,26 @@ pub(crate) trait Kick: Send + Sync {
     /// It returns whether every kick went out. It is for a caller that cannot
     /// wait for a lock, such as a panic hook on the thread that holds it.
     fn try_kick_all(&self) -> bool;
+
+    /// Takes vCPU `cpu`'s pending kick, and returns whether there was one.
+    ///
+    /// A backend whose kick cannot end a run that has not begun yet marks the
+    /// kick pending, and [`run_loop`] takes it before it reads the running flag
+    /// and again just before it enters the guest, so a kick between the two is
+    /// seen without a run. The default has nothing pending.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn take_pending(&self, _cpu: u32) -> bool {
+        false
+    }
+
+    /// Tells the hypervisor that the vCPUs are parked for a pause (`true`) or
+    /// released from it (`false`).
+    ///
+    /// [`Vcpus`] calls it once per transition, so a nested pause calls neither
+    /// direction twice. The default does nothing. The WHP backend suspends the
+    /// partition's time while the vCPUs are parked, so the guest's TSC and
+    /// reference time do not jump.
+    fn guest_paused(&self, _paused: bool) {}
 }
 
 /// The vCPUs of the run in progress, as a panic hook stops them.
@@ -123,6 +143,12 @@ pub(crate) struct Vcpus<K> {
     /// What every stop runs after its kicks, in the order the backend added
     /// them.
     stop_hooks: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
+    /// Whether [`Kick::guest_paused`] last told the hypervisor that the vCPUs
+    /// are parked.
+    ///
+    /// A pause sets it and a resume or a stop clears it, each with a swap, so
+    /// the kicker hears of each transition once.
+    time_suspended: AtomicBool,
 }
 
 impl<K: Kick> Vcpus<K> {
@@ -141,6 +167,7 @@ impl<K: Kick> Vcpus<K> {
             stop_handle: stop,
             kicker,
             stop_hooks: Mutex::new(Vec::new()),
+            time_suspended: AtomicBool::new(false),
         }
     }
 
@@ -228,6 +255,11 @@ impl<K: Kick> Vcpus<K> {
             }
         };
         if self.quiesce.wait_for_with(others) && self.is_running() {
+            // A nested pause finds the time already suspended and tells the
+            // kicker nothing.
+            if !self.time_suspended.swap(true, Ordering::SeqCst) {
+                self.kicker.guest_paused(true);
+            }
             true
         } else {
             self.quiesce.release();
@@ -237,6 +269,9 @@ impl<K: Kick> Vcpus<K> {
 
     /// Releases the vCPUs a successful [`pause`](Self::pause) parked.
     pub(crate) fn resume(&self) {
+        if self.time_suspended.swap(false, Ordering::SeqCst) {
+            self.kicker.guest_paused(false);
+        }
         self.quiesce.release();
     }
 
@@ -268,6 +303,9 @@ impl<K: Kick> Vcpus<K> {
         // to ends at once and it reads the flag without entering the guest. The
         // release runs on every call, since a pause can request the quiesce
         // again after the first one.
+        if self.time_suspended.swap(false, Ordering::SeqCst) {
+            self.kicker.guest_paused(false);
+        }
         self.quiesce.release();
     }
 
@@ -604,16 +642,18 @@ impl Drop for PanicDetailGuard {
 
 /// Runs vCPU `cpu` of `guest` on the calling thread until the VM stops.
 ///
-/// Each pass checks the running flag, parks at the quiesce checkpoint and lets
-/// `plugin` look at the guest from the boot vCPU. It then calls `run`, which
-/// enters the guest once and serves the exit, and returns `ControlFlow::Break`
-/// with the run's outcome to end the loop. A break reports its outcome through
+/// Each pass takes the vCPU's pending kick, checks the running flag, parks at
+/// the quiesce checkpoint, lets `plugin` look at the guest from the boot vCPU,
+/// and takes the pending kick again, skipping the run when there was one, as
+/// [`Kick::take_pending`] describes. It then calls `run`, which enters the
+/// guest once and serves the exit, and returns `ControlFlow::Break` with the
+/// run's outcome to end the loop. A break reports its outcome through
 /// [`Vcpus::report`].
 ///
 /// The plugin runs on vcpu0 only, between guest entries, because only the
 /// vCPU's own thread can read its registers. A panic in `run` unwinds to
 /// [`Vcpus::spawn`], which reports it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn run_loop<K: Kick, V: SafepointVcpu>(
     guest: &Guest<K>,
     cpu: u32,
@@ -622,10 +662,18 @@ pub(crate) fn run_loop<K: Kick, V: SafepointVcpu>(
     mut run: impl FnMut(&mut V) -> ControlFlow<Outcome>,
 ) {
     let plugin = plugin.filter(|_| cpu == 0);
-    while guest.vcpus.is_running() {
+    let kicker = guest.vcpus.kicker();
+    loop {
+        kicker.take_pending(cpu);
+        if !guest.vcpus.is_running() {
+            break;
+        }
         // Safe point for every vCPU: park here while vcpu0 lets a plugin look
         // at the guest.
         guest.pass_safepoint(&*vcpu, plugin);
+        if kicker.take_pending(cpu) {
+            continue;
+        }
         if let ControlFlow::Break(outcome) = run(vcpu) {
             guest.vcpus.report(outcome);
             break;
@@ -864,6 +912,69 @@ mod tests {
             start.elapsed()
         );
         stopper.join().unwrap();
+    }
+
+    /// A kicker that records the pause notices it hears.
+    #[derive(Default)]
+    struct PauseRecorder(Mutex<Vec<bool>>);
+
+    impl Kick for PauseRecorder {
+        fn kick(&self, _cpu: u32) {}
+
+        fn kick_all(&self) {}
+
+        fn try_kick_all(&self) -> bool {
+            true
+        }
+
+        fn guest_paused(&self, paused: bool) {
+            self.0.lock().unwrap().push(paused);
+        }
+    }
+
+    fn pause_notices(vcpus: &Vcpus<PauseRecorder>) -> Vec<bool> {
+        vcpus.kicker().0.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn pause_and_resume_tell_the_kicker_once() {
+        let vcpus = test_vcpus(1, PauseRecorder::default());
+        vcpus.mark_started(0);
+        assert!(vcpus.pause());
+        assert_eq!(pause_notices(&vcpus), [true]);
+        vcpus.resume();
+        assert_eq!(pause_notices(&vcpus), [true, false]);
+    }
+
+    // The guest's pause handler can run while a plugin's pause is in effect.
+    #[test]
+    fn a_nested_pause_tells_the_kicker_once() {
+        let vcpus = test_vcpus(1, PauseRecorder::default());
+        vcpus.mark_started(0);
+        assert!(vcpus.pause());
+        assert!(vcpus.pause());
+        vcpus.resume();
+        vcpus.resume();
+        assert_eq!(pause_notices(&vcpus), [true, false]);
+    }
+
+    #[test]
+    fn a_timed_out_pause_tells_the_kicker_nothing() {
+        let vcpus = test_vcpus(2, PauseRecorder::default());
+        vcpus.mark_started(0);
+        vcpus.mark_started(1);
+        assert!(!vcpus.pause(), "the second vCPU never reaches a checkpoint");
+        assert!(pause_notices(&vcpus).is_empty());
+    }
+
+    #[test]
+    fn a_stop_during_a_pause_resumes_time() {
+        let vcpus = test_vcpus(1, PauseRecorder::default());
+        vcpus.mark_started(0);
+        assert!(vcpus.pause());
+        vcpus.stop();
+        vcpus.stop();
+        assert_eq!(pause_notices(&vcpus), [true, false]);
     }
 
     #[test]

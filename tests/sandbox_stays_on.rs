@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Windows has no sandbox, and refuses a run that asks for one.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 // The sandbox cannot be turned off again, so this test turns it on in a test
 // process of its own rather than in the library's.
 

@@ -54,8 +54,8 @@ pub(crate) fn port_bus(uart: &Arc<Mutex<Uart16550>>) -> Result<Bus, String> {
 }
 
 /// Puts [`NoPic`] on the 8259 ports of `port_bus` and [`NmiStatus`] on its
-/// port, for a guest whose IOAPIC has no 8259 beside it, as on KVM's split
-/// irqchip.
+/// port, for a guest whose IOAPIC has no 8259 beside it: KVM's split irqchip
+/// and WHP.
 ///
 /// # Errors
 ///
@@ -91,7 +91,7 @@ impl bus::Device for NoPic {
 /// Linux reads the port for the reason of an NMI no handler claims. The two
 /// top bits say a system error or an I/O check raised it, and hvi raises
 /// neither. KVM serves the port only beside its PIT, which a guest of the
-/// split irqchip does not have.
+/// split irqchip does not have, and WHP serves no port at all.
 pub(crate) struct NmiStatus;
 
 impl NmiStatus {

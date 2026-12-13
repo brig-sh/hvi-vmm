@@ -16,8 +16,8 @@
 //! code that builds it shows as a changed hash.
 //!
 //! The hashes were taken from the KVM backend before its boot steps, long-mode
-//! registers and CPUID patch moved into shared code (`setup`, `regs` and
-//! `cpuid` in `arch::x86_64`), and the shared code gives the same bytes.
+//! registers and CPUID patch were shared with the WHP backend (`setup`, `regs`
+//! and `cpuid` in `arch::x86_64`), and the shared code gives the same bytes.
 //! They cover the ACPI tables and the MP table for the arguments KVM's boot
 //! passes, and guest RAM after the boot's load steps. The long-mode registers
 //! of a real vCPU depend on the host's KVM, so [`kvm_vcpu_snapshot`] prints

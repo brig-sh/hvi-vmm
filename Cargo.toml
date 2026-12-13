@@ -19,7 +19,7 @@ edition = "2021"
 # also judges the code by the toolchain that builds it. tools/tidy.sh fails when
 # the two differ.
 rust-version = "1.95.0"
-description = "The microVMM that runs brig's sandboxes -- Hypervisor.framework (macOS) and KVM (Linux) backends"
+description = "The microVMM that runs brig's sandboxes -- Hypervisor.framework (macOS), KVM (Linux) and, exploratory, WHP (Windows) backends"
 license = "Apache-2.0"
 repository = "https://github.com/brig-sh/hvi-vmm"
 # Not a registry crate. It is consumed by path or by commit, and saying so
@@ -31,6 +31,9 @@ publish = false
 #   macOS + aarch64  -> Apple Hypervisor.framework (applevisor)
 #   Linux + aarch64  -> KVM (kvm-ioctls / kvm-bindings), arm64 guest
 #   Linux + x86_64   -> KVM (kvm-ioctls / kvm-bindings), x86-64 guest
+#   Windows + x86_64 -> Windows Hypervisor Platform (windows-sys), x86-64
+#                       guest; exploratory: unit-tested in CI, booted by hand
+#                       on a WHP host (docs/windows-whp.md)
 # On any other target the build stops with a compile error.
 [dependencies]
 serde = { version = "1", features = ["derive"] }
