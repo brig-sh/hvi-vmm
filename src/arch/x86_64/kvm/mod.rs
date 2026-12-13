@@ -47,6 +47,8 @@ mod boot;
 mod cpuid;
 mod ioapic;
 mod regs;
+#[cfg(test)]
+mod snapshots;
 mod vcpu;
 
 pub(crate) use boot::boot;
