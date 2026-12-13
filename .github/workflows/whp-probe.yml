@@ -1,0 +1,92 @@
+name: whp-probe
+
+# Asks a hosted Windows runner whether the Windows Hypervisor Platform exists
+# there, and if it does, builds hvi and runs stage 1 of tools/windows-smoke.ps1.
+# Dispatch only, and it has never run: whether windows-latest exposes WHP is
+# unknown. The probe step never fails, so the answer is in the job either way.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: WHP probe
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Probe the Windows Hypervisor Platform
+        id: probe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $whp = 'false'
+          try {
+            $feature = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+            Write-Host "HypervisorPlatform feature: $($feature.State)"
+          } catch {
+            Write-Host "Get-WindowsOptionalFeature failed: $($_.Exception.Message)"
+          }
+          try {
+            $source = 'using System; using System.Runtime.InteropServices; public static class Probe { [DllImport("WinHvPlatform.dll")] private static extern int WHvGetCapability(int code, out int buffer, uint size, out uint written); public static string Run() { int value; uint written; int hr = WHvGetCapability(0, out value, 4, out written); return hr.ToString("x8") + " " + value; } }'
+            Add-Type -TypeDefinition $source
+            $result = [Probe]::Run()
+            Write-Host "WHvGetCapability(HypervisorPresent): $result"
+            if ($result -match ' 1$') { $whp = 'true' }
+          } catch {
+            Write-Host "WHvGetCapability failed: $($_.Exception.Message)"
+          }
+          "whp=$whp" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding ascii -Append
+
+      - uses: ./.github/actions/setup-rust
+        if: steps.probe.outputs.whp == 'true'
+        with:
+          target: x86_64-pc-windows-msvc
+          cache-key: windows-probe
+
+      - name: Build hvi
+        if: steps.probe.outputs.whp == 'true'
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - uses: oras-project/setup-oras@005458ad77f1c8facd38a094e4af2e69e5607ff4 # v2.0.2
+        if: steps.probe.outputs.whp == 'true'
+
+      - name: Fetch the guest kernel and initramfs
+        if: steps.probe.outputs.whp == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          oras pull ghcr.io/brig-sh/kernel:amd64-6.12.95@sha256:2971e04828d9f68e123850889610778724a3906e25e22eb0699d3ca57886842e -o kernel-amd64
+          # A release's netboot directory does not change, so the file is
+          # pinned by its digest, as the kernel is.
+          curl -fsSL -o initramfs-virt https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/netboot-3.24.4/initramfs-virt
+          echo "cf39ceb8bd232584851218bf827668e07818cba82aeea784b1cc03969d01c3a5  initramfs-virt" | sha256sum -c -
+
+      - name: Smoke stage 1
+        if: steps.probe.outputs.whp == 'true'
+        shell: powershell
+        run: >-
+          tools\windows-smoke.ps1 -Stage1
+          -Hvi target\x86_64-pc-windows-msvc\release\hvi.exe
+          -Kernel kernel-amd64\kernel
+          -Initramfs initramfs-virt
+          -Out smoke
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: whp-smoke
+          path: smoke
+          if-no-files-found: ignore
+
+      - name: Report
+        if: always()
+        shell: bash
+        env:
+          WHP: ${{ steps.probe.outputs.whp }}
+        run: echo "WHP available on this runner:${WHP:-unknown}"
