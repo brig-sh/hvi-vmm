@@ -41,4 +41,4 @@ pub(crate) use io::{read_vectored_at_volatile, write_vectored_at_volatile};
 pub use region::RamRegion;
 pub use shared::SharedRam;
 #[cfg(windows)]
-pub(crate) use windows::{read_vectored_at_volatile, write_vectored_at_volatile};
+pub(crate) use windows::{read_vectored_at_volatile, write_vectored_at_volatile, IOV_MAX};

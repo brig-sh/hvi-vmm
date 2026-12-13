@@ -122,6 +122,12 @@ pub struct FsShare {
     pub uid: u32,
     /// The guest gid the host user's files carry in this export.
     pub gid: u32,
+    /// Whether the host keeps the mode and owner the guest sets per entry, in
+    /// WSL's metadata extended attributes on Windows.
+    ///
+    /// It is off by default. macOS always keeps them in an xattr of its own,
+    /// so the configuration check refuses it there.
+    pub metadata: bool,
 }
 
 /// A virtio-fs export served by a vhost-user daemon the caller runs.
@@ -221,7 +227,8 @@ impl FsSpec {
     /// The syntax [`parse`](Self::parse) takes, for an error to quote.
     pub const SYNTAX: &'static str =
         "tag=<tag>,socket=<socket>[,num_queues=<n>][,queue_size=<size>] \
-         or tag=<tag>,path=<dir>[,readonly=on|off][,cache=auto|always|none][,uid=<n>][,gid=<n>]";
+         or tag=<tag>,path=<dir>[,readonly=on|off][,cache=auto|always|none][,uid=<n>][,gid=<n>]\
+         [,metadata=on|off]";
     /// The longest tag, which is the length of the config-space field.
     pub const MAX_TAG_LEN: usize = 36;
 
@@ -252,6 +259,7 @@ impl FsSpec {
                 "cache",
                 "uid",
                 "gid",
+                "metadata",
             ],
             bad,
         )?;
@@ -283,7 +291,7 @@ impl FsSpec {
             (None, None) => Err(bad("no path or socket".into())),
             (None, Some(socket)) => {
                 other(
-                    &["readonly", "cache", "uid", "gid"],
+                    &["readonly", "cache", "uid", "gid", "metadata"],
                     "socket",
                     "the daemon decides the mode, the cache and the ownership \
                      (for virtiofsd: --readonly, --cache, --translate-uid, --translate-gid)",
@@ -329,6 +337,11 @@ impl FsSpec {
                     Some("none") => CachePolicy::None,
                     Some(v) => return Err(bad(format!("cache {v:?} is not auto, always or none"))),
                 };
+                let metadata = match get("metadata") {
+                    None | Some("off") => false,
+                    Some("on") => true,
+                    Some(v) => return Err(bad(format!("metadata {v:?} is not on or off"))),
+                };
                 let id = |key: &str| -> Result<u32, String> {
                     get(key).map_or(Ok(0), |v| {
                         v.parse()
@@ -342,6 +355,7 @@ impl FsSpec {
                     cache,
                     uid: id("uid")?,
                     gid: id("gid")?,
+                    metadata,
                 }))
             }
         }
@@ -767,7 +781,7 @@ impl BootConfig {
     /// # Errors
     ///
     /// Errors with the least limit the VM can run with.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn check_open_file_limit(&self) -> Result<(), String> {
         // The check is on the limit asked for, whatever the process can hold.
         let open_files = crate::devices::virtio::fs::budget::VmOpenFiles::new(self, usize::MAX);
@@ -792,14 +806,13 @@ impl BootConfig {
     /// Refuses an open-file limit below [`MIN_EXPORT_OPEN_FILES`].
     ///
     /// The limit has no effect on Linux, where the vhost-user daemons hold the
-    /// exports' descriptors, nor on Windows, which serves no export yet. A
-    /// value below the exports' floor is refused here too, since no VM with an
-    /// export could run with it on macOS.
+    /// exports' descriptors. A value below the exports' floor is refused here
+    /// too, since no VM with an export could run with it on macOS.
     ///
     /// # Errors
     ///
     /// Errors for a limit below the floor.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn check_open_file_limit(&self) -> Result<(), String> {
         match self.max_open_files {
             Some(limit) if limit < MIN_EXPORT_OPEN_FILES => Err(format!(
@@ -816,11 +829,11 @@ impl BootConfig {
     /// Errors for an open-file limit
     /// [`check_open_file_limit`](Self::check_open_file_limit) refuses, for an
     /// option the host has no device for, for two exports with one tag, for
-    /// exports [`check_fs`] or [`check_export_overlap`] refuses, on arm64 for
-    /// an irqchip choice, on x86-64 for more vCPUs than
-    /// `arch::x86_64::MAX_VCPUS`, and on Windows for every option the WHP
-    /// backend has not been ported for: a directory export, a vhost-user
-    /// export, a tap and the kernel irqchip.
+    /// exports [`check_fs`] or [`check_export_overlap`] refuses, on macOS for
+    /// an export with `metadata=on`, on arm64 for an irqchip choice, on x86-64
+    /// for more vCPUs than `arch::x86_64::MAX_VCPUS`, and on Windows for every
+    /// option the WHP backend has not been ported for: a vhost-user export, a
+    /// tap and the kernel irqchip.
     pub(crate) fn check(&self) -> Result<(), String> {
         self.check_open_file_limit()?;
         // The arm64 backends have a GIC, whose kind follows the host.
@@ -841,13 +854,17 @@ impl BootConfig {
             }
             check_fs(&self.fs, self.vcpus.max(1))?;
         }
-        #[cfg(target_os = "macos")]
+        // Both serve the exports in this process.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let mut tags = std::collections::HashSet::with_capacity(self.fs_shares.len());
             if let Some(share) = self.fs_shares.iter().find(|share| !tags.insert(&share.tag)) {
                 return Err(format!("duplicate virtio-fs tag {:?}", share.tag));
             }
             check_export_overlap(&self.fs_shares)?;
+        }
+        #[cfg(target_os = "macos")]
+        {
             // The macOS backend serves every export itself, so it refuses a
             // daemon's socket.
             if let Some(export) = self.fs.first() {
@@ -865,6 +882,13 @@ impl BootConfig {
                     "--net-tap {ifname}: no /dev/net/tun on macOS; use --net-gateway"
                 ));
             }
+            if let Some(share) = self.fs_shares.iter().find(|share| share.metadata) {
+                return Err(format!(
+                    "virtio-fs {:?}: metadata=on is for Windows; macOS always keeps the \
+                     mode and owner in its own xattr",
+                    share.tag
+                ));
+            }
         }
         // The WHP backend is exploratory, and every option below needs a port
         // it does not have yet; docs/windows-whp.md lists them. Each is
@@ -872,12 +896,6 @@ impl BootConfig {
         // given.
         #[cfg(target_os = "windows")]
         {
-            if let Some(share) = self.fs_shares.first() {
-                return Err(format!(
-                    "virtio-fs {:?}: hvi does not serve a directory on Windows yet",
-                    share.tag
-                ));
-            }
             if let Some(export) = self.fs.first() {
                 return Err(format!(
                     "--fs tag={},socket=: vhost-user exports are served on Linux only",
@@ -1047,18 +1065,42 @@ mod windows_tests {
         cfg.check().expect_err("Windows refuses this option")
     }
 
-    #[test]
-    fn a_directory_export_is_refused() {
-        let mut cfg = BootConfig::with_no_devices(1);
-        cfg.fs_shares.push(FsShare {
+    fn share() -> FsShare {
+        FsShare {
             path: PathBuf::from("C:\\share"),
             tag: "share".to_string(),
             mode: ShareMode::ReadWrite,
             cache: CachePolicy::Auto,
             uid: 0,
             gid: 0,
-        });
-        assert!(refusal(&cfg).contains("does not serve a directory on Windows"));
+            metadata: false,
+        }
+    }
+
+    #[test]
+    fn an_export_is_accepted() {
+        let mut cfg = BootConfig::with_no_devices(1);
+        cfg.fs_shares.push(share());
+        assert_eq!(cfg.check(), Ok(()));
+    }
+
+    #[test]
+    fn metadata_on_is_accepted() {
+        let mut cfg = BootConfig::with_no_devices(1);
+        let mut export = share();
+        export.metadata = true;
+        cfg.fs_shares.push(export);
+        assert_eq!(cfg.check(), Ok(()));
+    }
+
+    #[test]
+    fn two_exports_with_one_tag_are_refused() {
+        let mut cfg = BootConfig::with_no_devices(1);
+        let mut second = share();
+        second.path = PathBuf::from("C:\\other");
+        cfg.fs_shares.push(share());
+        cfg.fs_shares.push(second);
+        assert!(refusal(&cfg).contains("duplicate virtio-fs tag"));
     }
 
     #[test]
@@ -1126,6 +1168,7 @@ mod tests {
                 cache: CachePolicy::Auto,
                 uid: 0,
                 gid: 0,
+                metadata: false,
             })
             .collect()
     }
@@ -1191,6 +1234,7 @@ mod tests {
                 cache: CachePolicy::Auto,
                 uid: 0,
                 gid: 0,
+                metadata: false,
             },
             FsShare {
                 path: dir.join("link"),
@@ -1199,6 +1243,7 @@ mod tests {
                 cache: CachePolicy::Auto,
                 uid: 0,
                 gid: 0,
+                metadata: false,
             },
         ])
         .unwrap_err();
@@ -1481,6 +1526,7 @@ mod tests {
                 cache: CachePolicy::Auto,
                 uid: 0,
                 gid: 0,
+                metadata: false,
             }
         );
         let fs = share("tag=t,path=/p,readonly=on,cache=none,uid=1000,gid=100");
@@ -1495,6 +1541,27 @@ mod tests {
             share("tag=t,path=/p,cache=always").cache,
             CachePolicy::Always
         );
+    }
+
+    #[test]
+    fn fs_path_takes_metadata() {
+        assert!(!share("tag=t,path=/p").metadata, "off by default");
+        assert!(!share("tag=t,path=/p,metadata=off").metadata);
+        assert!(share("tag=t,path=/p,metadata=on").metadata);
+        for (spec, why) in [
+            (
+                "tag=t,path=/p,metadata=yes",
+                "metadata \"yes\" is not on or off",
+            ),
+            (
+                "tag=t,socket=/s,metadata=on",
+                "metadata does not apply to a socket export",
+            ),
+        ] {
+            let err = FsSpec::parse(spec).expect_err(spec);
+            assert!(err.contains(why), "{spec}: {err}");
+        }
+        assert!(FsSpec::SYNTAX.contains("[,metadata=on|off]"));
     }
 
     #[test]
@@ -1621,14 +1688,14 @@ mod tests {
 
     /// Returns what hvi reserves for a VM with `disks` disks, `exports` exports
     /// and an agent bridge if `agent`.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn reserve(disks: usize, exports: usize, agent: bool) -> usize {
         crate::devices::virtio::fs::budget::vmm_reserve(disks, exports, agent)
     }
 
     // The agent bridge reserves descriptors of its own, so a VM with one and no
     // export still needs a limit that holds them.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn open_file_limit_below_the_reserve_is_refused_without_exports() {
         let least = reserve(0, 0, true);
@@ -1647,7 +1714,7 @@ mod tests {
     }
 
     // With an export, the limit holds the reserve and the exports' floor.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn open_file_limit_below_the_reserve_and_floor_is_refused() {
         let least = reserve(1, 1, false) + super::MIN_EXPORT_OPEN_FILES;
@@ -1666,7 +1733,7 @@ mod tests {
         cfg.check().unwrap();
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn default_open_file_limit_holds_a_vm_with_every_device() {
         let cfg = BootConfig {
@@ -1716,6 +1783,29 @@ mod tests {
         assert!(
             err.contains("vhost-user exports are served on Linux only"),
             "{err}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metadata_on_is_refused_on_macos() {
+        let dir = std::env::temp_dir();
+        let mut fs_shares = shares(&[(dir.to_str().unwrap(), ShareMode::ReadWrite)]);
+        let cfg = BootConfig {
+            fs_shares: fs_shares.clone(),
+            ..BootConfig::with_no_devices(1)
+        };
+        assert_eq!(cfg.check(), Ok(()), "metadata=off is accepted");
+        fs_shares[0].metadata = true;
+        let cfg = BootConfig {
+            fs_shares,
+            ..BootConfig::with_no_devices(1)
+        };
+        let err = cfg.check().unwrap_err();
+        assert!(err.contains("metadata=on is for Windows"), "{err}");
+        assert!(
+            err.contains("\"tag0\""),
+            "the error names the export: {err}"
         );
     }
 

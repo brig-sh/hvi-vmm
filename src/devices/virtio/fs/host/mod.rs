@@ -21,6 +21,8 @@
 //! Linux errno, the number the guest receives, whatever the host reported.
 //!
 //! The macOS arm (`macos`) is the macOS server's host code.
+//! The NTFS arm (`ntfs`) serves the same calls on Windows, on `NtCreateFile`
+//! relative to a directory handle.
 //!
 //! # The seam
 //!
@@ -44,7 +46,9 @@
 //! - `name_from_bytes(&[u8]) -> Result<Name, i32>`, `name_to_os(&[u8]) ->
 //!   Result<OsString, i32>`, `bytes_to_os(Vec<u8>) -> Result<OsString, i32>`,
 //!   `os_to_name(&OsStr) -> Result<Name, i32>` and `os_to_bytes(&OsStr) ->
-//!   Result<Vec<u8>, i32>`: on macOS only an interior NUL fails
+//!   Result<Vec<u8>, i32>`: on macOS only an interior NUL fails; on Windows
+//!   every guest name passes `rules::check_guest_name` here, before the request
+//!   layer joins it to anything
 //! - `open_root(&Path) -> io::Result<HostDir>`
 //! - `open_dir_nofollow_at(Option<HostDirRef>, &Name) -> Result<HostDir, i32>`
 //! - `open_entry_nofollow(HostDirRef, &Name) -> Result<HostDir, i32>`
@@ -101,6 +105,11 @@
 //! entry) and `WRITABLE_CACHE_SECS` (how long a writable share's attribute
 //! and entry replies stay valid in the guest).
 //!
+//! The NTFS arm keeps a guest mode and owner only in an export whose
+//! [`GuestIds::store_attr`] is set. It honors the flag in `guest_attr`,
+//! `stored_guest_attr`, `initialize_guest_metadata`, `apply_owner`,
+//! `apply_mode` and `clear_suid_sgid`.
+//!
 //! Each function counts its kernel calls through [`note_host_op`], once per
 //! call, so the tests' host-op budgets hold on either arm.
 
@@ -110,6 +119,11 @@ use std::fs::File;
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::*;
+
+#[cfg(windows)]
+pub(crate) mod ntfs;
+#[cfg(windows)]
+pub(crate) use ntfs::*;
 
 // macOS cannot apply arbitrary Linux owners from an unprivileged VMM, and
 // applying a guest mode such as 0000 to the host inode would prevent the VMM
@@ -218,6 +232,12 @@ pub struct GuestIds {
     pub uid: u32,
     /// The guest gid the host user's files belong to.
     pub gid: u32,
+    /// Whether the host keeps the guest's mode and owner per entry in this
+    /// export, the share's `metadata=on`.
+    ///
+    /// The macOS arm always keeps them, see `STORES_GUEST_ATTR`, and reads only
+    /// `uid` and `gid`. The NTFS arm keeps them only when this is set.
+    pub store_attr: bool,
 }
 
 /// One directory entry captured at OPENDIR time.

@@ -5164,10 +5164,11 @@ impl VirtioFs {
     }
 
     /// Returns whether the host keeps the guest's mode and owner per entry in
-    /// this export, which a host that always does ([`STORES_GUEST_ATTR`])
-    /// does on every export.
+    /// this export: on every export of a host that always does
+    /// ([`STORES_GUEST_ATTR`]), and otherwise on one that asks to
+    /// ([`GuestIds::store_attr`], the share's `metadata=on`).
     fn stores_guest_attr(&self) -> bool {
-        STORES_GUEST_ATTR
+        STORES_GUEST_ATTR || self.ids.store_attr
     }
 
     /// Returns the seconds a reply saying a name is missing stays valid in the
@@ -8567,6 +8568,7 @@ mod tests {
         mapped.set_guest_ids(GuestIds {
             uid: 1000,
             gid: 100,
+            store_attr: false,
         });
         let (_default_dir, mut default) = fixture_with_access(true);
         for (dev, ids) in [(&mut mapped, (1000, 100)), (&mut default, (0, 0))] {

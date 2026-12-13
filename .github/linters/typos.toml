@@ -20,3 +20,6 @@ fter = "fter"
 wronly = "wronly"
 # flate2, the gzip crate e2e uses, which the Renovate commit bodies name.
 flate = "flate"
+# Win32 spells ERROR_FILENAME_EXCED_RANGE, the code for a name over the
+# length limit, this way; the NTFS arm of virtio-fs maps it to ENAMETOOLONG.
+exced = "exced"

@@ -46,7 +46,7 @@ use crate::devices::virtio;
 use crate::devices::virtio::block::{self, VirtioBlk};
 #[cfg(target_os = "linux")]
 use crate::devices::virtio::fs::vhost_user;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::devices::virtio::fs::worker;
 use crate::devices::virtio::mmio::{self, Interrupt, RANGE_SIZE};
 use crate::devices::virtio::net::{self, VirtioNet};
@@ -146,8 +146,6 @@ pub(crate) enum DeviceKind {
     /// The virtio-vsock device.
     Vsock,
     /// A virtio-fs export.
-    // Windows serves no export yet.
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
     Fs,
 }
 
@@ -173,7 +171,7 @@ pub(crate) struct Devices {
     /// What the devices run on the host beside the vCPUs.
     pub(crate) host: HostWork,
     /// The virtio-fs exports, served in this process.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) exports: Vec<worker::Export>,
 }
 
@@ -228,7 +226,7 @@ impl<C: irq::Chip> DeviceManager<C> {
                 disks: Vec::new(),
                 net: None,
                 host: HostWork::default(),
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 exports: Vec::new(),
             },
         }
@@ -263,7 +261,7 @@ impl<C: irq::Chip> DeviceManager<C> {
         self.attach_vsock(cfg.agent_sock.as_deref())?;
         #[cfg(target_os = "linux")]
         self.attach_exports(&cfg.fs, ram_fd)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.attach_exports(cfg)?;
         Ok(())
     }
@@ -375,7 +373,7 @@ impl<C: irq::Chip> DeviceManager<C> {
     ///
     /// Errors when no slot is left for an export, `worker::attach` fails, or a
     /// range overlaps one already on the bus.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn attach_exports(&mut self, cfg: &BootConfig) -> Result<(), Error> {
         let slots = self.export_slots(cfg.fs_shares.len())?;
         for (export, slot) in worker::attach(cfg)?.into_iter().zip(slots) {
@@ -391,7 +389,7 @@ impl<C: irq::Chip> DeviceManager<C> {
     /// # Errors
     ///
     /// Errors when the machine has no slot left for one.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn export_slots(&mut self, count: usize) -> Result<Vec<Slot>, String> {
         (0..count)
             .map(|index| {

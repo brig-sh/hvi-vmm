@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
-    HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WIN32_ERROR,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -60,6 +61,13 @@ pub(crate) fn check_hresult(hr: HRESULT, what: &str) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Returns the calling thread's last error code, for a caller that maps the
+/// code itself.
+pub(crate) fn last_code() -> WIN32_ERROR {
+    // SAFETY: `GetLastError` reads the calling thread's own error code.
+    unsafe { GetLastError() }
 }
 
 /// Returns `s` as a NUL-terminated UTF-16 string, as the `W` calls take it.

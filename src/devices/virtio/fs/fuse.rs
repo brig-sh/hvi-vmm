@@ -133,7 +133,12 @@ pub fn opcode_name(opcode: u32) -> &'static str {
 // Linux open flags carried on the wire. They must never be passed directly to
 // macOS, whose constants differ.
 pub(crate) const LINUX_O_ACCMODE: u32 = 0x3;
+// The NTFS arm's open rules read it; macOS compares the access mode with the
+// other two.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) const LINUX_O_RDONLY: u32 = 0x0;
 pub(crate) const LINUX_O_WRONLY: u32 = 0x1;
+#[allow(dead_code)]
 pub(crate) const LINUX_O_RDWR: u32 = 0x2;
 pub(crate) const LINUX_O_EXCL: u32 = 0x80;
 pub(crate) const LINUX_O_TRUNC: u32 = 0x200;
@@ -153,6 +158,7 @@ pub(crate) const FATTR_CTIME: u32 = 1 << 10;
 pub(crate) const FATTR_KILL_SUIDGID: u32 = 1 << 11;
 
 pub(crate) const FUSE_GETATTR_FH: u32 = 1;
+#[allow(dead_code)]
 pub(crate) const FUSE_FSYNC_FDATASYNC: u32 = 1;
 pub(crate) const FUSE_OPEN_KILL_SUIDGID: u32 = 1;
 pub(crate) const FUSE_WRITE_KILL_SUIDGID: u32 = 1 << 2;
@@ -162,11 +168,17 @@ pub(crate) const RENAME_NOREPLACE: u32 = 1;
 pub(crate) const RENAME_EXCHANGE: u32 = 2;
 pub(crate) const RENAME_WHITEOUT: u32 = 4;
 
+#[allow(dead_code)]
 pub(crate) const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
+#[allow(dead_code)]
 pub(crate) const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
+#[allow(dead_code)]
 pub(crate) const FALLOC_FL_COLLAPSE_RANGE: u32 = 0x08;
+#[allow(dead_code)]
 pub(crate) const FALLOC_FL_ZERO_RANGE: u32 = 0x10;
+#[allow(dead_code)]
 pub(crate) const FALLOC_FL_INSERT_RANGE: u32 = 0x20;
+#[allow(dead_code)]
 pub(crate) const FALLOC_FL_UNSHARE_RANGE: u32 = 0x40;
 
 pub(crate) const LINUX_XATTR_CREATE: u32 = 1;
@@ -199,23 +211,28 @@ pub(crate) const DT_SOCK: u32 = 12;
 pub(crate) const ENOENT: i32 = 2;
 pub(crate) const EPERM: i32 = 1;
 pub(crate) const EIO: i32 = 5;
+#[allow(dead_code)]
 pub(crate) const ENXIO: i32 = 6;
 pub(crate) const EBADF: i32 = 9;
 pub(crate) const EAGAIN: i32 = 11;
 pub(crate) const EACCES: i32 = 13;
 pub(crate) const EEXIST: i32 = 17;
+#[allow(dead_code)]
 pub(crate) const EXDEV: i32 = 18;
 pub(crate) const ENOTDIR: i32 = 20;
 pub(crate) const EISDIR: i32 = 21;
 pub(crate) const EINVAL: i32 = 22;
 pub(crate) const ENOTTY: i32 = 25;
 pub(crate) const EFBIG: i32 = 27;
+#[allow(dead_code)]
 pub(crate) const ENOSPC: i32 = 28;
 pub(crate) const EROFS: i32 = 30;
 pub(crate) const ENOSYS: i32 = 38;
+#[allow(dead_code)]
 pub(crate) const ENOTEMPTY: i32 = 39;
 pub(crate) const ELOOP: i32 = 40;
 pub(crate) const ERANGE: i32 = 34;
+#[allow(dead_code)]
 pub(crate) const EDEADLK: i32 = 35;
 pub(crate) const ENODATA: i32 = 61;
 pub(crate) const EOPNOTSUPP: i32 = 95;
@@ -229,16 +246,25 @@ pub(crate) const EOPNOTSUPP: i32 = 95;
 // unable to execute its own cc1 -- with nothing to suggest the real cause.
 // Reproduced by booting the same image twice: at `ulimit -n 256` the guest
 // fails all over, at 8192 the identical workload is clean.
+#[allow(dead_code)]
 pub(crate) const ENOMEM: i32 = 12;
+#[allow(dead_code)]
 pub(crate) const EBUSY: i32 = 16;
 pub(crate) const ENFILE: i32 = 23;
+#[allow(dead_code)]
 pub(crate) const EMFILE: i32 = 24;
+#[allow(dead_code)]
 pub(crate) const ETXTBSY: i32 = 26;
+#[allow(dead_code)]
 pub(crate) const EMLINK: i32 = 31;
+#[allow(dead_code)]
 pub(crate) const ENAMETOOLONG: i32 = 36;
 pub(crate) const ENOLCK: i32 = 37;
+#[allow(dead_code)]
 pub(crate) const EOVERFLOW: i32 = 75;
+#[allow(dead_code)]
 pub(crate) const ESTALE: i32 = 116;
+#[allow(dead_code)]
 pub(crate) const EDQUOT: i32 = 122;
 
 /// Returns whether an OPEN with these `fuse_open_in` flags may change the

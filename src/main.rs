@@ -312,7 +312,7 @@ fn boot_guest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             // working on macOS, with one line saying where it went. The Linux
             // backends refuse it, and their refusal names the `socket=` form.
             "--share-ro" | "--share-rw" => {
-                if cfg!(target_os = "macos") {
+                if cfg!(any(target_os = "macos", target_os = "windows")) {
                     eprintln!(
                         "[hvi] note: {a} <dir> <tag> is now --fs tag=<tag>,path=<dir>{}; \
                          the old form still works",
@@ -364,6 +364,7 @@ fn boot_guest(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     cache,
                     uid: 0,
                     gid: 0,
+                    metadata: false,
                 });
                 legacy_shares.push(fs_shares.len() - 1);
             }

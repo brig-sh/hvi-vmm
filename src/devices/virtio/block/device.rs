@@ -377,7 +377,12 @@ pub fn disk_id(meta: &std::fs::Metadata) -> u64 {
 ///
 /// There are no block devices on Windows, so the image is a regular file. Its
 /// id is the volume serial number rotated left by 32 bits, xor the file's
-/// 64-bit index, which is the rule for a file. std's `MetadataExt` gives
+/// inode, which is the rule for a file. The inode is the one virtio-fs gives
+/// the file (`file_identity` in its NTFS arm) from its 128-bit file id
+/// (`FileIdInfo`): the low 64 bits on NTFS, and a number
+/// of its own on any other volume, ReFS and a Dev Drive among them, whose low
+/// halves are not unique, so two images are never taken for one. A volume
+/// that has no 128-bit id gives the 64-bit index. std's `MetadataExt` gives
 /// neither value on stable Rust, so they come from the handle, and the arm
 /// takes the file, not its metadata.
 ///
@@ -391,6 +396,12 @@ pub fn disk_id(file: &File) -> std::io::Result<u64> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
+
+    use crate::devices::virtio::fs::host::file_identity;
+
+    if let Ok((serial, ino)) = file_identity(file) {
+        return Ok(store_id(false, serial, ino, 0));
+    }
 
     let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
     // SAFETY: `file` is an open file, so its handle is valid for the call, and

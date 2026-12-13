@@ -44,7 +44,6 @@ const MACOS_SOFT_LIMIT: u64 = 256;
 /// A guest that took the process's last descriptor would break parts of the VMM
 /// it never talks to. Only virtio-fs turns that failure into an errno the guest
 /// understands, and every other part fails with no clear cause.
-#[cfg(unix)]
 pub(crate) const BASE_RESERVE: usize = 128;
 
 /// The most [`raise_open_files`] asks the kernel for.
@@ -175,6 +174,25 @@ pub fn apply_open_file_limit(cfg: &BootConfig) -> io::Result<()> {
 /// Never errors; the signature matches the macOS one.
 #[cfg(target_os = "windows")]
 pub fn apply_open_file_limit(_cfg: &BootConfig) -> io::Result<()> {
+    Ok(())
+}
+
+/// Returns how many handles the process can hold, which Windows bounds by
+/// memory alone, so the VM's own open-file limit is the bound on its exports.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub(crate) fn usable_open_files() -> usize {
+    usize::MAX
+}
+
+/// Leaves the limit as it is: Windows has none to raise.
+///
+/// # Errors
+///
+/// Never errors; the signature matches the macOS one.
+#[cfg(target_os = "windows")]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn raise_open_files() -> io::Result<()> {
     Ok(())
 }
 

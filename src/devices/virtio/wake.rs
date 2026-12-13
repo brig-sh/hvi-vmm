@@ -25,7 +25,7 @@ use std::os::windows::io::{AsHandle, BorrowedHandle};
 use std::sync::Arc;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::task::Wake;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -189,7 +189,7 @@ impl WorkerWake {
     /// # Panics
     ///
     /// Panics if the wait fails, since the device would no longer be served.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn wait_timeout(&self, stop: &StopToken, timeout: Duration) -> bool {
         self.wait_deadline(stop, Some(Instant::now() + timeout))
     }
@@ -312,7 +312,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn timed_wait_ends_at_its_deadline_or_at_a_signal_or_a_stop() {
         let wake = WorkerWake::new().unwrap();

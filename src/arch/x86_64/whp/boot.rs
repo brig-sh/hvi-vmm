@@ -148,6 +148,7 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn Error + Send + S
         disks,
         net,
         host,
+        exports,
     } = devices.finish();
     let uart = Arc::new(Mutex::new(Uart16550::new()));
     let mut port_bus = port_bus(&uart)?;
@@ -209,7 +210,13 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn Error + Send + S
         run_cpu,
     );
     let failure: Option<Box<dyn Error + Send + Sync>> = spawned.err().map(Into::into);
-    run_to_stop(&context.guest, threads, failure, io_threads)
+    let result = run_to_stop(&context.guest, threads, failure, io_threads);
+
+    // Report what the guest used, so a limit can be set from a real number.
+    for (index, export) in exports.iter().enumerate() {
+        export.report_usage(index);
+    }
+    result
 }
 
 /// Returns whether the kernel's own parameters in `cmdline`, the ones before a

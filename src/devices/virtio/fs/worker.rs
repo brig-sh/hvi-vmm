@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The exports of the macOS virtio-fs devices, as [`attach`] builds them.
+//! The exports of the in-process virtio-fs devices, as [`attach`] builds them.
 //!
 //! Each device has a worker thread, which serves the requests a vCPU leaves
 //! past its inline budget, and a wake the worker waits on.
@@ -35,15 +35,18 @@ use crate::sandbox::Thread;
 use crate::teardown::StopToken;
 use crate::LOG_PREFIX;
 
-/// One virtio-fs export as the macOS backend wires it.
+/// One virtio-fs export as the in-process backends wire it.
 pub(crate) struct Export {
     /// The device behind the transport.
     pub(crate) dev: Arc<Mutex<VirtioFs>>,
     /// What wakes the device's worker thread.
     pub(crate) wake: Arc<WorkerWake>,
-    /// The host directory the device serves.
+    /// The host directory the device serves; Seatbelt in `hvf/boot.rs` reads
+    /// it.
+    #[allow(dead_code)]
     pub(crate) root: PathBuf,
-    /// Whether the guest may write it.
+    /// Whether the guest may write it; Seatbelt in `hvf/boot.rs` reads it.
+    #[allow(dead_code)]
     pub(crate) writable: bool,
 }
 
@@ -75,6 +78,8 @@ pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
     // raise its limit is the one most likely to be short.
     let usable = limits::usable_open_files();
     match raised {
+        // Windows has no process limit, so there is none to report.
+        Ok(()) if cfg!(windows) => {}
         Ok(()) => eprintln!("{LOG_PREFIX} open-file limit: {usable}"),
         Err(e) => eprintln!("{LOG_PREFIX} {e}; a busy guest may see EMFILE as I/O errors"),
     }
@@ -108,6 +113,12 @@ pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
             share.tag,
             if writable { "read-write" } else { "read-only" }
         );
+        // metadata=on stores the mode and owner in EAs, which the volume must
+        // keep.
+        #[cfg(windows)]
+        if share.metadata {
+            host::require_ea_volume(&root, &share.tag)?;
+        }
         let mut dev = VirtioFs::with_budget(
             root.clone(),
             &share.tag,
@@ -119,6 +130,7 @@ pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
         dev.set_guest_ids(host::GuestIds {
             uid: share.uid,
             gid: share.gid,
+            store_attr: share.metadata,
         });
         let wake = Arc::new(WorkerWake::new()?);
         dev.set_waker(Waker::from(Arc::clone(&wake)));
