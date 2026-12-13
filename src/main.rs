@@ -79,9 +79,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("sandbox selftest: every probe matched the profile");
                 Ok(())
             }
-            #[cfg(not(target_os = "macos"))]
+            // On Windows the same subcommand proves the lockdown: it enters it
+            // in this process and checks each refusal against the same call
+            // made before.
+            #[cfg(target_os = "windows")]
             {
-                Err("`sandbox-selftest` exercises Seatbelt; macOS only".into())
+                let bad = hvi::sandbox::lockdown::selftest()?;
+                if bad > 0 {
+                    return Err(format!(
+                        "{bad} lockdown probe(s) did not behave as the lockdown says they should"
+                    )
+                    .into());
+                }
+                println!("sandbox selftest: every probe matched the lockdown");
+                Ok(())
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                Err("`sandbox-selftest` exercises Seatbelt and the Windows lockdown".into())
             }
         }
         // The Linux counterpart: installs the production seccomp allowlists in

@@ -14,30 +14,44 @@
 
 //! The Win32 pieces the Windows host layer shares, one copy each: an error
 //! with what failed in front of it, NUL-terminated UTF-16 strings, waits on
-//! handles and events.
+//! handles, events, job objects, the process token and SIDs.
 //!
-//! Each is the smallest owner of a handle that its callers need. The standard
-//! library's `OwnedHandle` closes what they hold.
+//! Each is the smallest owner of a handle or a buffer that its callers need.
+//! The standard library's `OwnedHandle` closes what they hold, and a buffer
+//! Windows allocates for the caller is freed by [`Local`].
 
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr, OsString};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    WIN32_ERROR,
+    GetLastError, LocalFree, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WIN32_ERROR,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+#[cfg(test)]
+use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+use windows_sys::Win32::Security::{
+    CopySid, CreateWellKnownSid, EqualSid, GetLengthSid, GetTokenInformation, TokenElevation,
+    TokenUser, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION,
+    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
+    WaitForMultipleObjects, INFINITE,
 };
 
 /// Returns the calling thread's last error with `what` in front of it.
@@ -75,6 +89,18 @@ pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
 
+/// Returns the NUL-terminated UTF-16 string at `p`.
+///
+/// # Safety
+///
+/// `p` points at a NUL-terminated UTF-16 string that stays live for the call.
+pub(crate) unsafe fn from_wide(p: *const u16) -> OsString {
+    // SAFETY: the caller guarantees a NUL within the string.
+    let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+    // SAFETY: the `len` units before the NUL are the string.
+    OsString::from_wide(unsafe { std::slice::from_raw_parts(p, len) })
+}
+
 /// Opens the existing file or directory at `path` for `access`, with
 /// `FILE_FLAG_BACKUP_SEMANTICS` and `flags`, sharing it with every other open.
 ///
@@ -105,6 +131,35 @@ pub(crate) fn open_existing(
     }
     // SAFETY: a fresh handle that nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// A buffer Windows allocated for the caller to free with `LocalFree`, such as
+/// a string SID or a security descriptor; it is freed on drop.
+pub(crate) struct Local<T>(*mut T);
+
+impl<T> Local<T> {
+    /// Takes `ptr`, which Windows allocated with `LocalAlloc`, or null.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is null, or a `LocalAlloc` allocation nothing else frees.
+    pub(crate) unsafe fn new(ptr: *mut T) -> Self {
+        Self(ptr)
+    }
+
+    /// Returns the pointer, which stays valid while `self` lives.
+    pub(crate) fn as_ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+impl<T> Drop for Local<T> {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: a `LocalAlloc` allocation this value owns, freed once.
+            unsafe { LocalFree(self.0.cast()) };
+        }
+    }
 }
 
 /// Returns `timeout` in the whole milliseconds a wait takes, rounded up so a
@@ -256,9 +311,294 @@ impl AsRawHandle for Event {
     }
 }
 
+/// An unnamed job object, closed on drop.
+pub(crate) struct Job(OwnedHandle);
+
+impl Job {
+    /// Returns a job with no limit and no process.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `CreateJobObjectW` fails.
+    pub(crate) fn new() -> io::Result<Self> {
+        // SAFETY: default security and no name.
+        let raw = unsafe { CreateJobObjectW(null(), null()) };
+        if raw.is_null() {
+            return Err(last_error("CreateJobObjectW"));
+        }
+        // SAFETY: a new handle that nothing else owns.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
+    }
+
+    /// Sets the job's `LimitFlags` to `flags`, and its active-process limit to
+    /// `active_processes`, which counts when `flags` carries
+    /// `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `SetInformationJobObject` fails.
+    pub(crate) fn limit(&self, flags: u32, active_processes: u32) -> io::Result<()> {
+        // SAFETY: plain data, for which all zeroes is valid.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = flags;
+        info.BasicLimitInformation.ActiveProcessLimit = active_processes;
+        self.set(JobObjectExtendedLimitInformation, &info)
+    }
+
+    /// Sets the job's user-interface restrictions to `class`, a mask of
+    /// `JOB_OBJECT_UILIMIT_*` bits.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `SetInformationJobObject` fails.
+    pub(crate) fn restrict_ui(&self, class: u32) -> io::Result<()> {
+        let restrictions = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: class,
+        };
+        self.set(JobObjectBasicUIRestrictions, &restrictions)
+    }
+
+    /// Sets one class of the job's information to `info`.
+    fn set<T>(
+        &self,
+        class: windows_sys::Win32::System::JobObjects::JOBOBJECTINFOCLASS,
+        info: &T,
+    ) -> io::Result<()> {
+        // SAFETY: `info` is the structure `class` names, by size.
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.0.as_raw_handle(),
+                class,
+                std::ptr::from_ref(info).cast::<c_void>(),
+                size_of::<T>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("SetInformationJobObject"));
+        }
+        Ok(())
+    }
+
+    /// Puts the process behind `process` in the job.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `AssignProcessToJobObject` fails, as for a process already in
+    /// a job that refuses this one as a nested job.
+    pub(crate) fn assign(&self, process: BorrowedHandle<'_>) -> io::Result<()> {
+        // SAFETY: both handles are open for the call.
+        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process.as_raw_handle()) } == 0
+        {
+            return Err(last_error("AssignProcessToJobObject"));
+        }
+        Ok(())
+    }
+
+    /// Puts this process in the job, and keeps the job's handle open for the
+    /// life of the process, so the job holds it to the end.
+    ///
+    /// # Errors
+    ///
+    /// Errors as [`assign`](Self::assign) does.
+    pub(crate) fn hold_this_process(self) -> io::Result<()> {
+        // SAFETY: the pseudo handle of this process, always valid.
+        let this = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
+        self.assign(this)?;
+        // The handle is not closed: the job lives as long as the process.
+        std::mem::forget(self);
+        Ok(())
+    }
+}
+
+/// This process's access token.
+pub(crate) struct Token(OwnedHandle);
+
+impl Token {
+    /// Opens this process's token for `access`.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `OpenProcessToken` fails.
+    pub(crate) fn this_process(access: u32) -> io::Result<Self> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: the pseudo handle is always valid and `token` is live.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) } == 0 {
+            return Err(last_error("OpenProcessToken"));
+        }
+        // SAFETY: a new handle that nothing else owns.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(token) }))
+    }
+
+    /// Reads the information of class `class` into an 8-aligned buffer.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `GetTokenInformation` fails.
+    pub(crate) fn information(&self, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+        let mut len = 0u32;
+        // SAFETY: a null buffer of length 0 asks for the size, which `len`
+        // takes.
+        unsafe { GetTokenInformation(self.0.as_raw_handle(), class, null_mut(), 0, &mut len) };
+        let mut buffer = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        // SAFETY: the buffer is at least `len` bytes and 8-aligned.
+        let ok = unsafe {
+            GetTokenInformation(
+                self.0.as_raw_handle(),
+                class,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                len,
+                &mut len,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("GetTokenInformation"));
+        }
+        Ok(buffer)
+    }
+
+    /// Reads a class whose information is one `DWORD`.
+    fn dword(&self, class: TOKEN_INFORMATION_CLASS) -> io::Result<u32> {
+        Ok(self.information(class)?[0] as u32)
+    }
+
+    /// Returns whether the token is elevated.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the token cannot be read.
+    pub(crate) fn is_elevated(&self) -> io::Result<bool> {
+        const _: () = assert!(size_of::<TOKEN_ELEVATION>() == size_of::<u32>());
+        Ok(self.dword(TokenElevation)? != 0)
+    }
+
+    /// Returns the SID of the token's user.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the token cannot be read.
+    pub(crate) fn user(&self) -> io::Result<Sid> {
+        let buffer = self.information(TokenUser)?;
+        // SAFETY: Windows filled the buffer with a TOKEN_USER whose SID points
+        // into the same buffer, which lives for the copy.
+        unsafe { Sid::copy_from((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    }
+}
+
+impl AsHandle for Token {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+}
+
+/// A security identifier, in a buffer of its own aligned as Windows wants.
+pub(crate) struct Sid(Vec<u64>);
+
+impl Sid {
+    /// Returns a copy of the SID at `sid`.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `CopySid` fails.
+    ///
+    /// # Safety
+    ///
+    /// `sid` points at a valid SID for the call.
+    pub(crate) unsafe fn copy_from(sid: PSID) -> io::Result<Self> {
+        // SAFETY: the caller guarantees a valid SID.
+        let len = unsafe { GetLengthSid(sid) };
+        let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: the buffer holds `len` bytes and `sid` is valid.
+        if unsafe { CopySid(len, buffer.as_mut_ptr().cast(), sid) } == 0 {
+            return Err(last_error("CopySid"));
+        }
+        Ok(Self(buffer))
+    }
+
+    /// Returns the well-known SID `kind`, such as `WinLocalSystemSid`.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `CreateWellKnownSid` fails, as for a kind that needs a domain.
+    pub(crate) fn well_known(kind: WELL_KNOWN_SID_TYPE) -> io::Result<Self> {
+        let mut buffer = vec![0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(8)];
+        let mut len = SECURITY_MAX_SID_SIZE;
+        // SAFETY: the buffer holds `len` bytes; no domain is passed.
+        if unsafe { CreateWellKnownSid(kind, null_mut(), buffer.as_mut_ptr().cast(), &mut len) }
+            == 0
+        {
+            return Err(last_error("CreateWellKnownSid"));
+        }
+        Ok(Self(buffer))
+    }
+
+    /// Returns the SID whose string form is `s`, such as `S-1-5-18`.
+    ///
+    /// # Errors
+    ///
+    /// Errors if `ConvertStringSidToSidW` refuses the string.
+    #[cfg(test)]
+    pub(crate) fn parse(s: &str) -> io::Result<Self> {
+        let s = wide(s);
+        let mut sid = null_mut();
+        // SAFETY: a NUL-terminated string; Windows allocates `sid` for the
+        // caller to free with LocalFree.
+        if unsafe { ConvertStringSidToSidW(s.as_ptr(), &mut sid) } == 0 {
+            return Err(last_error("ConvertStringSidToSidW"));
+        }
+        // SAFETY: allocated by ConvertStringSidToSidW for LocalFree.
+        let sid = unsafe { Local::new(sid) };
+        // SAFETY: a valid SID that `sid` keeps live for the copy.
+        unsafe { Self::copy_from(sid.as_ptr()) }
+    }
+
+    /// Returns the SID of the user this process runs as.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the token cannot be read.
+    pub(crate) fn current_user() -> io::Result<Self> {
+        Token::this_process(TOKEN_QUERY)?.user()
+    }
+
+    /// Returns the SID as Windows takes it; it is valid while `self` lives.
+    pub(crate) fn as_psid(&self) -> PSID {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+impl PartialEq for Sid {
+    fn eq(&self, other: &Self) -> bool {
+        // SAFETY: both are valid SIDs that outlive the call.
+        unsafe { EqualSid(self.as_psid(), other.as_psid()) != 0 }
+    }
+}
+
+impl std::fmt::Display for Sid {
+    /// Writes the string form, `S-1-5-21-...`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = null_mut();
+        // SAFETY: a valid SID; Windows allocates `out` for the caller to free
+        // with LocalFree.
+        if unsafe { ConvertSidToStringSidW(self.as_psid(), &mut out) } == 0 {
+            return f.write_str("an unreadable SID");
+        }
+        // SAFETY: allocated by ConvertSidToStringSidW for LocalFree.
+        let out = unsafe { Local::new(out) };
+        // SAFETY: a NUL-terminated string that `out` keeps live.
+        f.write_str(&unsafe { from_wide(out.as_ptr()) }.to_string_lossy())
+    }
+}
+
+impl std::fmt::Debug for Sid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid};
 
     #[test]
     fn a_failed_hresult_names_the_call() {
@@ -268,12 +608,39 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_string_ends_in_one_nul_and_reads_back() {
+        let w = wide("hvi.exe");
+        assert_eq!(w.last(), Some(&0));
+        assert_eq!(w.iter().filter(|&&u| u == 0).count(), 1);
+        // SAFETY: `w` is NUL-terminated and live.
+        assert_eq!(unsafe { from_wide(w.as_ptr()) }, "hvi.exe");
+    }
+
+    #[test]
     fn a_wait_rounds_up_and_stays_finite() {
         assert_eq!(millis(None), INFINITE);
         assert_eq!(millis(Some(Duration::ZERO)), 0);
         assert_eq!(millis(Some(Duration::from_micros(1))), 1);
         assert_eq!(millis(Some(Duration::from_millis(7))), 7);
         assert_eq!(millis(Some(Duration::MAX)), INFINITE - 1);
+    }
+
+    #[test]
+    fn well_known_sids_read_as_their_string_forms() {
+        let system = Sid::well_known(WinLocalSystemSid).unwrap();
+        assert_eq!(system.to_string(), "S-1-5-18");
+        let admins = Sid::well_known(WinBuiltinAdministratorsSid).unwrap();
+        assert_eq!(admins.to_string(), "S-1-5-32-544");
+        assert!(system != admins);
+        // SAFETY: a valid SID that outlives the copy.
+        assert!(unsafe { Sid::copy_from(system.as_psid()) }.unwrap() == system);
+        assert!(Sid::current_user()
+            .unwrap()
+            .to_string()
+            .starts_with("S-1-5-"));
+        let user = Sid::parse("S-1-5-21-1-2-3-1001").unwrap();
+        assert_eq!(user.to_string(), "S-1-5-21-1-2-3-1001");
+        assert!(Sid::parse("not a SID").is_err());
     }
 
     #[test]

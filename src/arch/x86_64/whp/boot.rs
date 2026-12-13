@@ -30,9 +30,9 @@
 //! leaf 6, so it calibrates nothing against a timer it lacks: see `cpuid`.
 //!
 //! The IOAPIC is built before the devices, which take their lines and triggers
-//! from it. Windows has no sandbox, so the boot logs that the VMM keeps its
-//! host authority; `sandbox::check_run` has already refused a run that asked
-//! for one.
+//! from it. The process enters the Windows lockdown (`sandbox::lockdown`) once
+//! it holds everything it opens by name and before the first I/O thread
+//! exists, as the HVF boot enters its Seatbelt profile.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -189,7 +189,19 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn Error + Send + S
     // a first Ctrl+C stops the run rather than ending the process.
     crate::signal::start_stop_signal_thread()?;
     let _raw = terminal::RawTerm::enable();
-    stderrln!("{LOG_PREFIX} sandbox: none on Windows (the VMM keeps full host authority)");
+    // Lock the process down before the first I/O thread exists. Everything
+    // above acquires host authority (the partition, the guest RAM, the disk
+    // images, the share roots, the ledger, the gateway connection, the agent
+    // listener, the console); everything below serves guest I/O with what is
+    // already open. A lockdown that does not go on fails the boot, because
+    // continuing would leave a guest-facing process with what it gave up.
+    if cfg.sandbox {
+        let entered = crate::sandbox::lockdown::enter()
+            .map_err(|e| format!("{e}; re-run with --no-sandbox to boot without the lockdown"))?;
+        stderrln!("{LOG_PREFIX} {}", entered.summary());
+    } else {
+        stderrln!("{LOG_PREFIX} lockdown: OFF (--no-sandbox); the VMM keeps full host authority");
+    }
 
     let io_threads = IoThreads::start(
         StopSource::new()?,
@@ -201,7 +213,7 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn Error + Send + S
     )?;
     // The run closes the ledger from here on.
     ledger_guard.disarm();
-    let _current = record_start(&context.guest, false);
+    let _current = record_start(&context.guest, cfg.sandbox);
     let (threads, spawned) = context.guest.vcpus.spawn(
         vcpus.into_iter().map(|vcpu| VcpuThread {
             context: context.clone(),

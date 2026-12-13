@@ -730,7 +730,8 @@ pub struct BootConfig {
     pub plugin: Option<std::sync::Arc<dyn crate::plugin::Plugin>>,
     /// Whether the VMM process is confined before it services any guest I/O, by
     /// a Seatbelt profile on macOS (`sandbox::seatbelt`) or seccomp-bpf
-    /// allowlists on Linux (`sandbox::seccomp`).
+    /// allowlists on Linux (`sandbox::seccomp`), or the lockdown on Windows
+    /// (`sandbox::lockdown`).
     ///
     /// Neither module is an intra-doc link, because each is compiled only on
     /// its own OS and the link would dangle on every other target. It is on by

@@ -16,23 +16,26 @@
 //!
 //! The virtio devices parse guest-controlled data in the same process as the
 //! vCPU threads, so hvi confines that process. `seccomp` installs seccomp-bpf
-//! allowlists on Linux, one per thread, and `seatbelt` enters a Seatbelt
-//! profile on macOS. Each has a selftest that checks the confinement holds, run
-//! as `hvi seccomp-selftest` and `hvi sandbox-selftest`.
-//!
-//! Windows has no sandbox yet. A run there keeps the host authority of the
-//! process, so `check_run` refuses a run that asks for the sandbox, and the
-//! caller has to say `--no-sandbox` to boot unconfined.
+//! allowlists on Linux, one per thread, `seatbelt` enters a Seatbelt profile
+//! on macOS, and on Windows `lockdown` (in `windows`) sets process mitigation
+//! policies, a job object and a token without privileges. Each has a selftest
+//! that checks the confinement holds, run as `hvi seccomp-selftest` on Linux
+//! and `hvi sandbox-selftest` on macOS and Windows.
 
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
 #[cfg(target_os = "linux")]
 pub mod seccomp;
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+#[cfg(target_os = "windows")]
+pub use windows::lockdown;
 
 /// Which seccomp filter a thread installs on itself on Linux.
 ///
-/// macOS has no filter per thread, since the Seatbelt profile covers the whole
-/// process, and Windows has no confinement at all.
+/// macOS and Windows have no filter per thread: the Seatbelt profile and the
+/// Windows lockdown each cover the whole process.
 ///
 /// A kind of thread that gets a filter of its own adds a variant, so a `match`
 /// on this outside the crate takes a wildcard arm.
@@ -57,8 +60,8 @@ pub enum Thread {
 /// Confines the calling host-side I/O thread with `filter`.
 ///
 /// On Linux the thread installs the seccomp filter `filter` names on itself.
-/// On macOS the Seatbelt profile already covers the whole process. On Windows
-/// it does nothing.
+/// On macOS the Seatbelt profile already covers the whole process, and on
+/// Windows the lockdown does.
 pub(crate) fn confine_io_thread(filter: Thread) {
     #[cfg(test)]
     CONFINED.set(Some(filter));
@@ -90,13 +93,12 @@ pub(crate) fn confined() -> Option<Thread> {
 /// be left. On Linux a later run with the sandbox on is refused only from a
 /// thread that [`check_thread`] refuses. On macOS the profile refuses what a
 /// later run sets up, such as its guest RAM, so every later run is refused.
-/// Windows has no sandbox, so there a run that asks for it is refused, and a
-/// run without it starts.
+/// On Windows the lockdown refuses nothing a later run sets up, so only a
+/// later run with the sandbox off is refused, as on Linux.
 ///
 /// # Errors
 ///
-/// Errors with the reason when the sandbox is on and the run cannot start, or
-/// on Windows when the run asks for the sandbox.
+/// Errors with the reason when the sandbox is on and the run cannot start.
 pub(crate) fn check_run(sandbox: bool) -> Result<(), &'static str> {
     #[cfg(target_os = "linux")]
     {
@@ -114,8 +116,8 @@ pub(crate) fn check_run(sandbox: bool) -> Result<(), &'static str> {
         }
     }
     #[cfg(target_os = "windows")]
-    if sandbox {
-        return Err("hvi has no sandbox on Windows; re-run with --no-sandbox");
+    if lockdown::is_entered() && !sandbox {
+        return Err("cannot start a run with the sandbox off once it is on");
     }
     Ok(())
 }
@@ -144,27 +146,12 @@ pub(crate) fn check_thread() -> Result<(), &'static str> {
 /// Returns whether a syscall outside the allowlists ends the process.
 ///
 /// On Linux it does once the seccomp filters are armed, outside log mode. On
-/// macOS the Seatbelt profile refuses such a call with an error, so it never
-/// does, and on Windows nothing filters a call.
+/// macOS the Seatbelt profile refuses such a call with an error, and so does
+/// the Windows lockdown, so it never does there.
 pub(crate) fn is_trapping() -> bool {
     #[cfg(target_os = "linux")]
     let trapping = seccomp::is_trapping();
     #[cfg(not(target_os = "linux"))]
     let trapping = false;
     trapping
-}
-
-// The negative test of the Windows refusal: a run that asks for the sandbox
-// is denied, and only a run without it starts. Compiled under the Windows
-// cross-lint; it has never run.
-#[cfg(all(test, target_os = "windows"))]
-mod windows_tests {
-    use super::*;
-
-    #[test]
-    fn a_run_that_asks_for_the_sandbox_is_refused() {
-        let error = check_run(true).expect_err("Windows has no sandbox");
-        assert!(error.contains("--no-sandbox"), "{error}");
-        assert_eq!(check_run(false), Ok(()));
-    }
 }

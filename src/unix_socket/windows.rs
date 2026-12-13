@@ -25,9 +25,19 @@
 //!   for, see `crate::poll`. The vsock worker selects every socket for one
 //!   event of its own instead, and reads the network events off it as edges,
 //!   the way mio reports them on Unix: see [`Watch`].
+//! - The owner check. Before a connect, the stream checks who owns the socket
+//!   file and refuses one that another user owns, see
+//!   `sandbox::windows::dacl::trusted_owner`.
+//! - The DACL. Windows checks an AF_UNIX connect against the socket file's
+//!   DACL, and a bind takes no security descriptor, so the file gets what its
+//!   directory passes down. The listener therefore puts a protected DACL for
+//!   the user and SYSTEM on its socket file between the bind and the listen,
+//!   and a bind fails when it cannot.
 //!
-//! A stale socket file is a reparse point with the AF_UNIX tag, see
-//! [`stale_socket_file`].
+//! Neither check holds against a user who can replace files in the socket's
+//! directory between the check and the connect, so the socket belongs in a
+//! directory only the user can write. A stale socket file is a reparse point
+//! with the AF_UNIX tag, see [`stale_socket_file`].
 
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
@@ -43,16 +53,18 @@ use windows_sys::Win32::Networking::WinSock::{
     FD_CLOSE_BIT, FD_READ, FD_WRITE, POLLERR, POLLHUP, POLLNVAL, POLLWRNORM, SOCKET, SOCKET_ERROR,
     WSANETWORKEVENTS, WSAPOLLFD,
 };
+use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileDispositionInfo, GetFileInformationByHandleEx,
     SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES,
+    FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
 
 use crate::poll::{AsSource, Source};
-use crate::win32::Event;
+use crate::sandbox::windows::dacl;
+use crate::win32::{Event, Sid};
 
 /// The last Winsock error as an `io::Error`.
 pub(crate) fn wsa_error() -> io::Error {
@@ -115,13 +127,18 @@ pub(crate) struct UnixStream {
 impl UnixStream {
     /// Connects to the socket listening at `path`.
     ///
-    /// The stream it returns is already nonblocking.
+    /// The stream it returns is already nonblocking. The socket file is
+    /// checked first, see [`check_socket_owner`]: hvi does not connect to a
+    /// socket another user bound.
     ///
     /// # Errors
     ///
-    /// Errors if nothing listens at `path` or the socket cannot be created.
+    /// Errors if nothing listens at `path` or the socket cannot be created,
+    /// and if another user owns the socket file.
     pub(crate) fn connect(path: &str) -> io::Result<Self> {
         let addr = SockAddr::unix(path)?;
+        check_socket_owner(path)
+            .map_err(|e| io::Error::new(e.kind(), format!("refusing Unix socket {path}: {e}")))?;
         let sock = unix_socket()?;
         sock.connect(&addr)?;
         Self::selected(sock)
@@ -260,7 +277,8 @@ impl UnixListener {
     ///
     /// # Errors
     ///
-    /// Errors if the socket cannot be bound.
+    /// Errors if the socket cannot be bound, or its socket file cannot be
+    /// restricted to the user and SYSTEM.
     pub(crate) fn bind(path: &str) -> io::Result<Self> {
         Self::selected(bind_listening(path)?)
     }
@@ -298,7 +316,8 @@ impl AsRawSocket for UnixListener {
     }
 }
 
-/// Binds an AF_UNIX socket at `path` and listens.
+/// Binds an AF_UNIX socket at `path`, restricts the socket file to the user
+/// and SYSTEM, and listens.
 ///
 /// A stale socket file at `path` is removed first. A previous run leaves one,
 /// and it would make the bind fail. Any other file at `path` stays, and the
@@ -306,12 +325,20 @@ impl AsRawSocket for UnixListener {
 ///
 /// # Errors
 ///
-/// Errors if the socket cannot be bound or listened on.
+/// Errors if the socket cannot be bound, restricted or listened on.
 fn bind_listening(path: &str) -> io::Result<Socket> {
     let addr = SockAddr::unix(path)?;
     remove_stale_socket_file(path);
     let sock = unix_socket()?;
     sock.bind(&addr)?;
+    // Before the listen, so no connection is accepted under the DACL the
+    // directory passed down.
+    restrict_socket_file(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot restrict Unix socket {path} to this user: {e}"),
+        )
+    })?;
     sock.listen(16)?;
     Ok(sock)
 }
@@ -387,6 +414,73 @@ fn remove_stale_socket_file(path: &str) {
             size_of::<FILE_DISPOSITION_INFO>() as u32,
         );
     }
+}
+
+/// Gives the socket file hvi bound at `path` a protected DACL that admits the
+/// user and SYSTEM and nobody else.
+///
+/// Winsock's `bind` takes no security descriptor, so the file it creates gets
+/// the ACEs its directory passes down. A directory made directly under `C:\`
+/// passes down Modify to Authenticated Users, which would let every local user
+/// connect, since an AF_UNIX connect on Windows is checked against the socket
+/// file's DACL. The DACL goes on after the bind and before the `listen`, and
+/// a connect before the `listen` is refused, so no connection is accepted
+/// under the inherited DACL.
+///
+/// # Errors
+///
+/// Errors if the file cannot be opened for `WRITE_DAC`, is not an AF_UNIX
+/// socket file, or refuses the DACL.
+fn restrict_socket_file(path: &str) -> io::Result<()> {
+    // SetSecurityInfo reads the descriptor it replaces, so a handle with
+    // WRITE_DAC alone is refused.
+    let file = open_reparse_point(path, FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)?;
+    if !is_socket_file(&file)? {
+        return Err(io::Error::other(
+            "the file at the path is no longer an AF_UNIX socket file",
+        ));
+    }
+    let acl = dacl::socket_file(&Sid::current_user()?)?;
+    dacl::set(file.as_handle(), SE_FILE_OBJECT, &acl)
+}
+
+/// Checks the socket file at `path` before a connect: it must be an AF_UNIX
+/// socket file, owned by the user, Administrators or SYSTEM (see
+/// `dacl::trusted_owner`).
+///
+/// A path with nothing at it passes, so the connect reports the missing
+/// socket as it would anyway.
+///
+/// # Errors
+///
+/// Errors with `PermissionDenied`, naming the owner, when another principal
+/// owns the file, and otherwise when the file is not a socket file or its
+/// owner cannot be read.
+fn check_socket_owner(path: &str) -> io::Result<()> {
+    let file = match open_reparse_point(path, FILE_READ_ATTRIBUTES | READ_CONTROL) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !is_socket_file(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not an AF_UNIX socket file",
+        ));
+    }
+    let owner = dacl::owner(file.as_handle(), SE_FILE_OBJECT)?;
+    let user = Sid::current_user()?;
+    if !dacl::trusted_owner(&owner, &user) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "the socket file is owned by {owner}, which is neither this user ({user}), \
+                 Administrators nor SYSTEM; put the socket in a directory only this user can \
+                 write, such as one under %LOCALAPPDATA%"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// How far apart a [`Watch`] looks again for the close of a peer that shut
@@ -736,6 +830,65 @@ mod tests {
         }
         assert_eq!(got, sent);
         assert!(accepted.hung_up(), "the host closed both halves");
+    }
+
+    // The bound file's DACL is the protected one for the user and SYSTEM, with
+    // nothing inherited from the temporary directory.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn bind_leaves_a_protected_dacl_for_the_user_and_system() {
+        use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+        use crate::win32::Local;
+
+        let (bound, path) = listener("dacl");
+        let file = open_reparse_point(&path, FILE_READ_ATTRIBUTES | READ_CONTROL).expect("open");
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: `file` is open with READ_CONTROL; Windows allocates the
+        // descriptor for LocalFree.
+        let r = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(r, 0, "GetSecurityInfo");
+        // SAFETY: allocated by GetSecurityInfo for LocalFree.
+        let descriptor = unsafe { Local::new(descriptor) };
+        let got = dacl::testing::descriptor_sddl(descriptor.as_ptr());
+        drop(file);
+        drop(bound);
+        let _ = std::fs::remove_file(&path);
+
+        let (flags, aces) = got.strip_prefix("D:").unwrap().split_once('(').unwrap();
+        assert!(flags.contains('P'), "the DACL inherits nothing: {got}");
+        let user = Sid::current_user().unwrap();
+        let want = dacl::testing::sddl(&dacl::socket_file(&user).unwrap());
+        assert_eq!(format!("D:({aces}"), want, "the user and SYSTEM alone");
+    }
+
+    // A path that holds a plain file is refused before the connect.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn connect_refuses_a_file_that_is_not_a_socket() {
+        let path = std::env::temp_dir().join(format!("hvi-not-a-socket-{}", std::process::id()));
+        std::fs::write(&path, b"x").expect("a plain file");
+        let path = path.to_str().expect("a UTF-8 temporary path");
+        let err = UnixStream::connect(path)
+            .err()
+            .expect("a plain file is no socket");
+        let _ = std::fs::remove_file(path);
+        assert!(
+            err.to_string().contains("not an AF_UNIX socket file"),
+            "{err}"
+        );
     }
 
     /// Waits on `watch`, as a worker does, for at most `limit`, and returns
