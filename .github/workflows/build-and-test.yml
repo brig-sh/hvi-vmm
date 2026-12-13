@@ -1,7 +1,8 @@
 name: Build and test
 
-# Build and run what a hosted runner can actually run: the unit suites on both
-# host backends and on musl, and a live boot on each of the three backends.
+# Build and run what a hosted runner can actually run: the unit suites on the
+# host backends, on musl and on Windows, and a live boot on each of the three
+# backends a runner can boot.
 
 on:
   workflow_call:
@@ -130,6 +131,23 @@ jobs:
       - run: cargo test --workspace --target aarch64-unknown-linux-musl
       - name: selftest
         run: ./target/aarch64-unknown-linux-musl/release/hvi seccomp-selftest
+
+  # The Windows/WHP backend and the portable core on a hosted Windows runner:
+  # the lib and bin unit tests, which create no WHP partition. A boot needs the
+  # Windows Hypervisor Platform, which the hosted image does not enable, so the
+  # end to end stays on a WHP host (tools/windows-smoke.ps1).
+  test-windows:
+    name: Test windows/x86-64 (WHP, unit tests)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: x86_64-windows-msvc
+      - run: cargo test --locked --lib --bins --target x86_64-pc-windows-msvc
 
   # macOS / Apple silicon backend: Hypervisor.framework build and unit tests,
   # plus the ad-hoc signing step, since an unsigned binary cannot create a VM.

@@ -86,6 +86,24 @@ jobs:
           cache-key: aarch64-musl
       - run: tools/tidy.sh --check --lint-only --target aarch64-unknown-linux-musl
 
+  # The Windows/WHP backend, cross compile-checked from the x86 runner: clippy
+  # and rustdoc for x86_64-pc-windows-msvc need no Windows host. Its unit tests
+  # run on a Windows runner in build-and-test / test-windows. No runner boots a
+  # Windows guest, so a WHP partition is never created in CI.
+  tidy-windows-cross:
+    name: Tidy windows/x86-64 (WHP, lint only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          target: x86_64-pc-windows-msvc
+          cache-key: x86_64-windows
+      - run: tools/tidy.sh --check --lint-only --target x86_64-pc-windows-msvc
+
   # Lints the workflows. The build-and-test jobs hold a lot of bash: loop
   # devices, taps and boot-log searches. A quoting or expression error there
   # costs a self-hosted runner cycle to find.

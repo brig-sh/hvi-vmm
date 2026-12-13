@@ -13,6 +13,11 @@
 #     --target x86_64-unknown-linux-musl     validate-code / tidy-linux-musl
 #   tools/tidy.sh --check --lint-only \
 #     --target aarch64-unknown-linux-musl    validate-code / tidy-linux-musl-arm64
+#   tools/tidy.sh --check --lint-only \
+#     --target x86_64-pc-windows-msvc        validate-code / tidy-windows-cross
+#                                            (the WHP backend; its unit tests
+#                                            run in build-and-test /
+#                                            test-windows)
 #   cargo test --workspace                   build-and-test / test-portable
 #                                            (or build-and-test-macos)
 #   cargo test --locked --manifest-path e2e/Cargo.toml --lib
@@ -25,11 +30,11 @@
 #
 # tidy.sh and the two cargo test runs always run. The rest need something the
 # pinned Rust toolchain does not supply: the rustup target for each cross-lint
-# (aarch64 glibc, x86-64 musl and aarch64 musl), and the binaries for
-# cargo-deny, actionlint plus shellcheck, and typos. The script skips a check
-# when its tool is absent, and names every skip in the closing line. A run with
-# a skip never reports a plain "ok", because a reader must not take a skipped
-# check for one that passed.
+# (aarch64 glibc, x86-64 musl, aarch64 musl and x86-64 Windows), and the
+# binaries for cargo-deny, actionlint plus shellcheck, and typos. The script
+# skips a check when its tool is absent, and names every skip in the closing
+# line. A run with a skip never reports a plain "ok", because a reader must not
+# take a skipped check for one that passed.
 #
 # The virtio-fs performance gate (build-and-test / perf-virtiofs) is not in
 # that list because it builds the merge base as well as the branch, so it
@@ -93,6 +98,14 @@ if rustup target list --installed 2>/dev/null | grep -qx aarch64-unknown-linux-m
     tools/tidy.sh --check --lint-only --target aarch64-unknown-linux-musl
 else
     skipped+=("aarch64-musl lint (rustup target add aarch64-unknown-linux-musl)")
+fi
+
+# The WHP backend for x86-64 Windows. Lint only: its unit tests run on Windows,
+# in build-and-test / test-windows.
+if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-msvc; then
+    tools/tidy.sh --check --lint-only --target x86_64-pc-windows-msvc
+else
+    skipped+=("x86_64-windows cross-lint (rustup target add x86_64-pc-windows-msvc)")
 fi
 
 # The unit suite for this host's backend plus the portable core, the
