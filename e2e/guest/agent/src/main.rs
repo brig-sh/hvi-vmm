@@ -25,6 +25,10 @@
 //! touch a device's registers or an address that no device claims. On arm64,
 //! `hvi-e2e-agent load-pair <address>` reads two words there with one `ldp`,
 //! and `hvi-e2e-agent clean-cache <address>` runs one `dc civac` there.
+//!
+//! Run as `hvi-e2e-agent zero-range <path> <length>`, it zeroes that many bytes
+//! from the start of a file with one `fallocate(2)`, for which busybox's
+//! `fallocate` has no option.
 
 #[cfg(target_os = "linux")]
 mod devmem;
@@ -49,6 +53,7 @@ fn main() {
         Some("clean-cache") => read_once("clean-cache", args.next(), |address| {
             devmem::clean_cache(address).map(|()| "done".to_string())
         }),
+        Some("zero-range") => zero_range(args.next(), args.next()),
         _ => {}
     }
 
@@ -101,6 +106,39 @@ fn read_once(
             std::process::exit(1);
         }
     }
+}
+
+/// Zeroes the first `length` bytes of the file at `path`, which is created or
+/// extended as needed, and exits.
+#[cfg(target_os = "linux")]
+fn zero_range(path: Option<String>, length: Option<String>) -> ! {
+    use std::os::fd::AsRawFd;
+
+    let length = length.and_then(|length| length.parse::<libc::off_t>().ok());
+    let (Some(path), Some(length)) = (path, length) else {
+        eprintln!("hvi-e2e-agent: zero-range needs a path and a length in bytes");
+        std::process::exit(2);
+    };
+    let zeroed = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .and_then(|file| {
+            // SAFETY: fallocate takes a descriptor this closure holds open and
+            // plain values.
+            match unsafe {
+                libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_ZERO_RANGE, 0, length)
+            } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    if let Err(e) = zeroed {
+        eprintln!("hvi-e2e-agent: zeroing {length} bytes of {path}: {e}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 #[cfg(not(target_os = "linux"))]

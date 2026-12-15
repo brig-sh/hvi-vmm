@@ -340,6 +340,43 @@ mod path {
         assert_eq!(read.assert_success().stdout, "again\n");
     }
 
+    // The zeroing of a range is host work that can take seconds, and the share
+    // serves other requests meanwhile. The read is of a file the guest has not
+    // looked up, so it needs replies from the share.
+    #[test]
+    fn file_is_served_while_a_range_is_zeroed() {
+        const LEN: u64 = 2 << 30;
+        let dir = export_dir("export");
+        std::fs::write(dir.join("file"), "served\n").unwrap();
+        let zeroed = dir.join("zeroed");
+        let export = FsExport::new(&dir, "export");
+        let vm = Vm::builder().fs(&export).cpus(2).boot();
+        mount(&vm, "export");
+        vm.sh(&format!(
+            "(hvi-e2e-agent zero-range /mnt/export/zeroed {LEN} 2>/tmp/error; \
+             echo $? > /tmp/status) >/dev/null 2>&1 &"
+        ))
+        .assert_success();
+        // The file grows when the host begins the zeroing.
+        let deadline = Instant::now() + Suite::get().timeout(Duration::from_secs(10));
+        let has_begun = || std::fs::metadata(&zeroed).is_ok_and(|meta| meta.len() > 0);
+        while !has_begun() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let begun = has_begun();
+        let read = vm.sh("cat /mnt/export/file && [ ! -e /tmp/status ]");
+        let end = vm.sh("until [ -s /tmp/status ]; do sleep 0.05; done; \
+             cat /tmp/error; exit $(cat /tmp/status)");
+        vm.power_off();
+        let len = std::fs::metadata(&zeroed).map(|meta| meta.len());
+        let _ = std::fs::remove_file(&zeroed);
+        assert!(begun, "the zeroing did not reach the host file");
+        end.assert_success();
+        assert_eq!(len.unwrap(), LEN);
+        assert_eq!(read.stdout, "served\n");
+        assert!(read.is_success(), "the read waited for the zeroing to end");
+    }
+
     /// Returns whether no one holds a lock on the file at `path`.
     fn lock_is_free(path: &Path) -> bool {
         let file = File::open(path).unwrap();
