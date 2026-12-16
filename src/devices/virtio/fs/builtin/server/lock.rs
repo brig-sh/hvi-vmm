@@ -110,7 +110,7 @@ impl Server {
                 },
             };
             if answer.is_ok() {
-                self.note_posix_lock(waiter.fh, waiter.call);
+                self.record_posix_lock(waiter.fh, waiter.call);
             }
             let response = match answer {
                 Ok(()) => success_response(waiter.unique, &[]),
@@ -127,8 +127,7 @@ impl Server {
 
     /// Serves GETLK, SETLK and SETLKW, for POSIX locks and for flock.
     ///
-    /// No host call blocks. A SETLKW on a held lock is parked; see
-    /// [`Waiter`].
+    /// No host call blocks. A SETLKW on a held lock is parked; see [`Waiter`].
     pub(super) fn lock(&mut self, input: &[u8], opcode: u32, unique: u64) -> Result<Vec<u8>, i32> {
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let start = get_u64(input, 16).ok_or(EINVAL)?;
@@ -153,8 +152,8 @@ impl Server {
                 LINUX_F_UNLCK => libc::LOCK_UN,
                 _ => return Err(EINVAL),
             };
-            // Non-blocking for SETLKW too: a held lock parks the request
-            // rather than the thread. See `Waiter`.
+            // Non-blocking for SETLKW too: a held lock parks the request rather
+            // than the thread. See `Waiter`.
             let call = LockCall::Flock(operation | libc::LOCK_NB);
             return self.settle_lock(fh, unique, call, opcode == SETLKW);
         }
@@ -241,7 +240,7 @@ impl Server {
             }
             Err(None) => return Err(EAGAIN),
         }
-        self.note_posix_lock(fh, call);
+        self.record_posix_lock(fh, call);
         Ok(Vec::new())
     }
 
@@ -250,7 +249,7 @@ impl Server {
     /// The lock lives on the host descriptor, so RELEASE gives the lock up and
     /// closes that descriptor rather than parking it for the next open. A flock
     /// is given up by an unlock of its own at RELEASE, so it leaves no mark.
-    fn note_posix_lock(&mut self, fh: u64, call: LockCall) {
+    fn record_posix_lock(&mut self, fh: u64, call: LockCall) {
         if let LockCall::Posix(_) = call {
             if let Some(handle) = self.handles.get_mut(&fh) {
                 handle.locked = true;

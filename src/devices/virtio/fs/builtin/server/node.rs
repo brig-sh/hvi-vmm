@@ -114,10 +114,10 @@ impl Server {
         // looked for before the error is reported rather than after.
         if let Some(socket) = self.sockets.get(&path).copied() {
             let node = self.socket_node_id(&path, socket.ino);
-            self.remember_lookup(node);
+            self.record_lookup(node);
             return Ok(attr::socket_entry_out(node, socket));
         }
-        let meta = match self.stat_in_export(&path) {
+        let meta = match self.stat_path(&path) {
             Ok(meta) => meta,
             // A name that is not there. Under a caching policy the guest is
             // told so in a reply it may cache, rather than with ENOENT, which
@@ -136,7 +136,7 @@ impl Server {
             Err(err) => return Err(err),
         };
         let node = self.node_for(path.clone(), &meta);
-        self.remember_lookup(node);
+        self.record_lookup(node);
         Ok(self.entry_out(node, &path, &meta))
     }
 
@@ -154,9 +154,9 @@ impl Server {
     }
 
     fn new_entry(&mut self, path: PathBuf) -> Result<Vec<u8>, i32> {
-        let meta = self.stat_in_export(&path)?;
+        let meta = self.stat_path(&path)?;
         let node = self.node_for(path.clone(), &meta);
-        self.remember_lookup(node);
+        self.record_lookup(node);
         Ok(self.entry_out(node, &path, &meta))
     }
 
@@ -178,11 +178,11 @@ impl Server {
         let host_mode = host::creation_mode(mode, false);
         match mode & S_IFMT {
             S_IFREG => {
-                let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
+                let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
                 host::open_file_at(dirfd, &name, LINUX_O_WRONLY | LINUX_O_EXCL, true, host_mode)?;
             }
             S_IFIFO => {
-                let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
+                let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
                 host::mkfifoat(dirfd, &name, host_mode)?;
             }
             // A socket is served from this device rather than created on the
@@ -193,7 +193,7 @@ impl Server {
             _ => return Err(EPERM),
         }
         {
-            let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
+            let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
             attr::initialize_guest_metadata(dirfd, &name, mode, context)?;
         }
         self.new_entry(path)
@@ -209,7 +209,7 @@ impl Server {
         // A host entry at the same name wins: the guest asked to create
         // something that is already there, whatever its type.
         let taken = {
-            let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
+            let (dirfd, entry) = self.path_entry(&self.relative_path(&path)?)?;
             host::exists_at(dirfd, &entry).is_ok()
         };
         if taken || self.sockets.contains_key(&path) {
@@ -226,7 +226,7 @@ impl Server {
         };
         self.sockets.insert(path.clone(), socket);
         let node = self.socket_node_id(&path, ino);
-        self.remember_lookup(node);
+        self.record_lookup(node);
         Ok(attr::socket_entry_out(node, socket))
     }
 
@@ -274,10 +274,10 @@ impl Server {
         let name = dispatch::nul_name(input, 8)?;
         let path = self.child_path(parent, name)?;
         let host_mode = host::creation_mode(mode, true);
-        let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
+        let (dirfd, entry) = self.path_entry(&self.relative_path(&path)?)?;
         host::mkdirat(dirfd, &entry, host_mode)?;
         {
-            let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
+            let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
             attr::initialize_guest_metadata(dirfd, &name, mode, context)?;
         }
         self.new_entry(path)
@@ -293,10 +293,10 @@ impl Server {
         let (name, next) = dispatch::nul_name_with_end(input, 0)?;
         let target = dispatch::nul_name(input, next)?;
         let path = self.child_path(parent, name)?;
-        let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
+        let (dirfd, entry) = self.path_entry(&self.relative_path(&path)?)?;
         host::symlinkat(target, dirfd, &entry)?;
         {
-            let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
+            let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
             attr::initialize_guest_metadata(dirfd, &name, 0o777, context)?;
         }
         self.new_entry(path)
@@ -308,7 +308,7 @@ impl Server {
         let name = dispatch::nul_name(input, 8)?;
         let old_path = self.node_path(old_node)?.to_owned();
         let new_path = self.child_path(new_parent, name)?;
-        let (old_fd, old_name, new_fd, new_name) = self.two_entries_at(&old_path, &new_path)?;
+        let (old_fd, old_name, new_fd, new_name) = self.path_entries(&old_path, &new_path)?;
         host::link(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name)?;
         self.new_entry(new_path)
     }
@@ -338,10 +338,10 @@ impl Server {
             }
             return Ok(Vec::new());
         }
-        let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
+        let (dirfd, entry) = self.path_entry(&self.relative_path(&path)?)?;
         let meta = Stat::at(dirfd, &entry)?;
         host::unlinkat(dirfd, &entry, directory)?;
-        self.invalidate_dirs_by_type(&path, meta.is_dir());
+        self.invalidate_path(&path, meta.is_dir());
         self.forget_node_path(&path, &meta);
         Ok(Vec::new())
     }
@@ -369,7 +369,7 @@ impl Server {
         let new_name = dispatch::nul_name(input, next)?;
         let old_path = self.child_path(old_parent, old_name)?;
         let new_path = self.child_path(new_parent, new_name)?;
-        let (old_fd, old_name, new_fd, new_name) = self.two_entries_at(&old_path, &new_path)?;
+        let (old_fd, old_name, new_fd, new_name) = self.path_entries(&old_path, &new_path)?;
         let old_meta = Stat::at(old_fd.as_fd(), &old_name)?;
         let replaced = Stat::at(new_fd.as_fd(), &new_name).ok();
         host::rename(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name, flags)?;
@@ -377,8 +377,8 @@ impl Server {
         // directory that is true of everything beneath them too.
         let moves_directories =
             old_meta.is_dir() || replaced.map(|meta| meta.is_dir()).unwrap_or(false);
-        self.invalidate_dirs_by_type(&old_path, moves_directories);
-        self.invalidate_dirs_by_type(&new_path, moves_directories);
+        self.invalidate_path(&old_path, moves_directories);
+        self.invalidate_path(&new_path, moves_directories);
         if flags & RENAME_EXCHANGE != 0 {
             self.exchange_node_paths(&old_path, &new_path);
             return Ok(Vec::new());
@@ -469,7 +469,7 @@ impl Server {
     /// errno the check was producing by hand, and it answers it without a
     /// second syscall that could disagree with the first.
     pub(super) fn readlink(&mut self, node: u64) -> Result<Vec<u8>, i32> {
-        let (dirfd, name) = self.entry_at(node)?;
+        let (dirfd, name) = self.node_entry(node)?;
         host::readlinkat(dirfd, &name)
     }
 
@@ -478,7 +478,7 @@ impl Server {
     /// The node map still stores absolute paths, so this is the bridge between
     /// it and the descriptor cache while the call sites move over (#30). The
     /// root itself yields an empty path, which the cache reads as "the root".
-    pub(super) fn relative_of(&self, node: u64) -> Result<PathBuf, i32> {
+    pub(super) fn node_relative_path(&self, node: u64) -> Result<PathBuf, i32> {
         let path = self.node_path(node)?;
         // A node path that is not below the root is a bug in the node
         // bookkeeping rather than something to resolve around, and answering
@@ -489,9 +489,9 @@ impl Server {
             .to_owned())
     }
 
-    /// The path form of [`Self::relative_of`], for the mutations that have
-    /// built a child path but have no node for it yet.
-    pub(super) fn relative_of_path(&self, path: &Path) -> Result<PathBuf, i32> {
+    /// The path form of [`Self::node_relative_path`], for the mutations that
+    /// have built a child path but have no node for it yet.
+    pub(super) fn relative_path(&self, path: &Path) -> Result<PathBuf, i32> {
         Ok(path
             .strip_prefix(&self.root)
             .map_err(|_| EINVAL)?
@@ -503,29 +503,26 @@ impl Server {
     ///
     /// Errors for the export root, which has no final component. Callers that
     /// can be handed the root deal with it before asking.
-    pub(super) fn entry_at(&mut self, node: u64) -> Result<(BorrowedFd<'_>, CString), i32> {
-        let relative = self.relative_of(node)?;
-        self.at_relative(&relative)
+    pub(super) fn node_entry(&mut self, node: u64) -> Result<(BorrowedFd<'_>, CString), i32> {
+        let relative = self.node_relative_path(node)?;
+        self.path_entry(&relative)
     }
 
     /// The same pair for a path already known relative to the export root.
     ///
     /// LOOKUP needs this rather than the node form: the entry it is asked
     /// about has no node yet, which is the whole point of the request.
-    pub(super) fn at_relative(
-        &mut self,
-        relative: &Path,
-    ) -> Result<(BorrowedFd<'_>, CString), i32> {
+    pub(super) fn path_entry(&mut self, relative: &Path) -> Result<(BorrowedFd<'_>, CString), i32> {
         let (parent, name) = host::split_entry(relative)?;
         let dirfd = self.dir_fd(parent)?;
         Ok((dirfd, name))
     }
 
-    /// Returns the same pair as [`at_relative`](Self::at_relative), with the
+    /// Returns the same pair as [`path_entry`](Self::path_entry), with the
     /// parent resolved without changing the directory cache.
     ///
     /// Nothing is closed to make room for the parent.
-    pub(super) fn at_relative_uncached(
+    pub(super) fn path_entry_uncached(
         &mut self,
         relative: &Path,
     ) -> Result<(BorrowedFd<'_>, CString), i32> {
@@ -538,13 +535,13 @@ impl Server {
     ///
     /// Returns each parent's descriptor owned rather than borrowed, because
     /// the borrowed form can only hand out one at a time.
-    fn two_entries_at(
+    fn path_entries(
         &mut self,
         old: &Path,
         new: &Path,
     ) -> Result<(OwnedFd, CString, OwnedFd, CString), i32> {
-        let old_rel = self.relative_of_path(old)?;
-        let new_rel = self.relative_of_path(new)?;
+        let old_rel = self.relative_path(old)?;
+        let new_rel = self.relative_path(new)?;
         let old_name =
             CString::new(old_rel.file_name().ok_or(EINVAL)?.as_bytes()).map_err(|_| EINVAL)?;
         let new_name =
@@ -568,15 +565,15 @@ impl Server {
     /// resolves to a dup of one of its handles instead. Putting the fallback
     /// in the resolver rather than in each handler is what keeps the next
     /// descriptor-reachable request working without a fifth copy of it.
-    pub(super) fn open_entry_at(&mut self, node: u64) -> Result<OwnedFd, i32> {
+    pub(super) fn open_node(&mut self, node: u64) -> Result<OwnedFd, i32> {
         if self.is_orphan(node) {
-            let (_, handle) = self.handle_of_node(node).ok_or(ENOENT)?;
+            let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
             return host::dup_cloexec(handle.file.as_fd());
         }
-        if self.relative_of(node)?.as_os_str().is_empty() {
+        if self.node_relative_path(node)?.as_os_str().is_empty() {
             return host::dup_cloexec(self.dirs.root_fd());
         }
-        let (dirfd, name) = self.entry_at(node)?;
+        let (dirfd, name) = self.node_entry(node)?;
         host::open_entry_nofollow(dirfd, &name)
     }
 
@@ -585,7 +582,7 @@ impl Server {
     /// The export root is the case that has no parent to be asked through, so
     /// it is stated from the root descriptor itself. Everything below it is a
     /// `fstatat` on its parent.
-    pub(super) fn stat_in_export(&mut self, path: &Path) -> Result<Stat, i32> {
+    pub(super) fn stat_path(&mut self, path: &Path) -> Result<Stat, i32> {
         let relative = path
             .strip_prefix(&self.root)
             .map_err(|_| EINVAL)?
@@ -593,13 +590,13 @@ impl Server {
         if relative.as_os_str().is_empty() {
             return Stat::of_fd(self.dirs.root_fd());
         }
-        let (dirfd, name) = self.at_relative(&relative)?;
+        let (dirfd, name) = self.path_entry(&relative)?;
         Stat::at(dirfd, &name)
     }
 
     /// Stats a path inside the export without the descriptor cache, for the
     /// resolutions that happen behind `&self`.
-    fn stat_uncached(&self, path: &Path) -> Result<Stat, i32> {
+    fn stat_path_uncached(&self, path: &Path) -> Result<Stat, i32> {
         let relative = path.strip_prefix(&self.root).map_err(|_| EINVAL)?;
         if relative.as_os_str().is_empty() {
             return Stat::of_fd(self.dirs.root_fd());
@@ -629,7 +626,7 @@ impl Server {
             .paths
             .iter()
             .find(|path| {
-                self.stat_uncached(path)
+                self.stat_path_uncached(path)
                     .map(|meta| (meta.dev(), meta.ino()) == remembered.key)
                     .unwrap_or(false)
             })
@@ -658,7 +655,7 @@ impl Server {
                 candidates
                     .iter()
                     .position(|candidate| {
-                        self.stat_uncached(candidate)
+                        self.stat_path_uncached(candidate)
                             .map(|meta| (meta.dev(), meta.ino()) != key)
                             .unwrap_or(true)
                     })
@@ -713,7 +710,7 @@ impl Server {
         node
     }
 
-    pub(super) fn remember_lookup(&mut self, node: u64) {
+    pub(super) fn record_lookup(&mut self, node: u64) {
         if let Some(remembered) = self.nodes.get_mut(&node) {
             remembered.lookups = remembered.lookups.saturating_add(1);
         }
@@ -857,7 +854,7 @@ impl Server {
     /// inode-scoped and works on any of them. Hash-map order is otherwise
     /// arbitrary, so without this the same request would succeed or fail
     /// depending on which handle came out first.
-    pub(super) fn handle_of_node(&self, node: u64) -> Option<(u64, &file::Handle)> {
+    pub(super) fn node_handle(&self, node: u64) -> Option<(u64, &file::Handle)> {
         let mut any = None;
         for (fh, handle) in &self.handles {
             if handle.node != node {

@@ -121,12 +121,12 @@ impl Server {
             let meta = Stat::of_file(&handle.file)?;
             (handle.path.clone(), meta)
         } else if self.is_orphan(node) {
-            let (_, handle) = self.handle_of_node(node).ok_or(ENOENT)?;
+            let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
             let meta = Stat::of_file(&handle.file)?;
             (handle.path.clone(), meta)
         } else {
             let path = self.node_path(node)?.to_owned();
-            match self.stat_in_export(&path) {
+            match self.stat_path(&path) {
                 Ok(meta) => (path, meta),
                 // The file was unlinked on the host while the guest holds it
                 // open. FUSE names the inode, this server resolves it by
@@ -144,7 +144,7 @@ impl Server {
                 // unlink never arrives here at all: it empties `paths`, and
                 // the `is_orphan` branch above takes it first.
                 Err(ENOENT) => {
-                    let (_, handle) = self.handle_of_node(node).ok_or(ENOENT)?;
+                    let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
                     let meta = Stat::of_file(&handle.file)?;
                     (path, meta)
                 }
@@ -195,7 +195,7 @@ impl Server {
         // An unlinked-but-open node has no path to resolve, so a request that
         // did not carry a handle is served through one of the node's handles.
         let (valid, fh) = if valid & FATTR_FH == 0 && self.is_orphan(node) {
-            let (found, _) = self.handle_of_node(node).ok_or(ENOENT)?;
+            let (found, _) = self.node_handle(node).ok_or(ENOENT)?;
             (valid | FATTR_FH, found)
         } else {
             (valid, fh)
@@ -236,7 +236,7 @@ impl Server {
         // threaded through everything that follows.
         let entry = match path.as_deref() {
             Some(target) => {
-                let relative = self.relative_of_path(target)?;
+                let relative = self.relative_path(target)?;
                 let name = CString::new(relative.file_name().ok_or(EINVAL)?.as_bytes())
                     .map_err(|_| EINVAL)?;
                 let parent = relative.parent().unwrap_or(Path::new("")).to_owned();
@@ -378,12 +378,12 @@ impl Server {
             // anything asking for STATX_BTIME. Without this an unlinked-but-
             // open file answers `fstat` and fails `statx` on the same
             // descriptor.
-            let (_, handle) = self.handle_of_node(node).ok_or(ENOENT)?;
+            let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
             let meta = Stat::of_file(&handle.file)?;
             (Some(handle.path.clone()), meta)
         } else {
             let path = self.node_path(node)?.to_owned();
-            let meta = self.stat_in_export(&path)?;
+            let meta = self.stat_path(&path)?;
             (Some(path), meta)
         };
         let cache_seconds = self.cache_seconds();
@@ -427,8 +427,8 @@ impl Server {
         // The export root has no final component to name, and it exists by
         // construction -- the constructor opened it. Everything else is asked
         // through its parent's descriptor.
-        if !self.relative_of(node)?.as_os_str().is_empty() {
-            let (dirfd, name) = self.entry_at(node)?;
+        if !self.node_relative_path(node)?.as_os_str().is_empty() {
+            let (dirfd, name) = self.node_entry(node)?;
             host::exists_at(dirfd, &name)?;
         }
         if mask & 2 != 0 && !self.writable {
@@ -457,7 +457,7 @@ impl Server {
         let value = input
             .get(value_at..value_at.checked_add(size).ok_or(EINVAL)?)
             .ok_or(EINVAL)?;
-        let fd = self.open_entry_at(node)?;
+        let fd = self.open_node(node)?;
         host::fsetxattr(fd.as_fd(), name, value, flags)?;
         Ok(Vec::new())
     }
@@ -471,14 +471,14 @@ impl Server {
         if is_host_xattr(name) {
             return Err(EOPNOTSUPP);
         }
-        let fd = self.open_entry_at(node)?;
+        let fd = self.open_node(node)?;
         let value = host::fgetxattr(fd.as_fd(), name)?;
         xattr_response(size, value)
     }
 
     pub(super) fn listxattr(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
         let size = get_u32(input, 0).ok_or(EINVAL)?;
-        let fd = self.open_entry_at(node)?;
+        let fd = self.open_node(node)?;
         let value = filter_hidden_xattrs(host::flistxattr(fd.as_fd())?);
         xattr_response(size as usize, value)
     }
@@ -492,7 +492,7 @@ impl Server {
         if is_host_xattr(name) {
             return Err(EOPNOTSUPP);
         }
-        let fd = self.open_entry_at(node)?;
+        let fd = self.open_node(node)?;
         host::fremovexattr(fd.as_fd(), name)?;
         Ok(Vec::new())
     }
@@ -548,7 +548,7 @@ impl Server {
                     // the hot path: one open per node the first time it is
                     // seen, in place of the getxattr this replaces.
                     let stored = self
-                        .open_entry_at(node)
+                        .open_node(node)
                         .ok()
                         .and_then(|fd| stored_guest_attr(fd.as_fd()));
                     if let Some(n) = self.nodes.get_mut(&node) {
@@ -1514,9 +1514,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The xattr handlers resolve through `open_entry_at`, so the orphan
-    // fallback in the resolver is what makes all four of them work; one
-    // stands for the group.
+    // The xattr handlers resolve through `open_node`, so the orphan fallback in
+    // the resolver is what makes all four of them work; one stands for the
+    // group.
     #[test]
     fn xattrs_on_an_orphan_answer_through_the_handle() {
         let (dir, mut dev, issue, _fh) = orphan_fixture();
@@ -1726,7 +1726,7 @@ mod tests {
     }
 
     // STATX and GETATTR answer for the same node, so the root has to reach
-    // both. It has no final component, which is the form `entry_at` cannot
+    // both. It has no final component, which is the form `node_entry` cannot
     // give.
     #[test]
     fn statx_and_getattr_agree_about_the_root() {

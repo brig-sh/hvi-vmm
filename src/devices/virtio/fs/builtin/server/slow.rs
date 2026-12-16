@@ -139,11 +139,11 @@ pub(in super::super) struct Output {
     /// The buffers the reply goes to.
     output: Vec<(u64, u32)>,
     /// What the step produced.
-    pub(super) step: WorkOutput,
+    pub(super) step: StepOutput,
 }
 
 /// What a step of a [`Request`]'s host work produced.
-pub(super) enum WorkOutput {
+pub(super) enum StepOutput {
     /// The request's reply payload or errno.
     Finished(Result<Vec<u8>, i32>),
     /// A SYNCFS with one more handle synced.
@@ -178,13 +178,13 @@ impl Request {
         } = self;
         let step = match work {
             Work::Sync { file, flags } => {
-                WorkOutput::Finished(host::sync_file(&file, flags).map(|()| Vec::new()))
+                StepOutput::Finished(host::sync_file(&file, flags).map(|()| Vec::new()))
             }
             Work::SyncHandle { file, mut syncfs } => {
                 if let Err(err) = file.sync_all() {
                     syncfs.failed.get_or_insert(host::guest_errno(err));
                 }
-                WorkOutput::HandleSynced(syncfs)
+                StepOutput::HandleSynced(syncfs)
             }
             Work::SyncVolume { root, mut syncfs } => {
                 let synced = match sync_volume(root.as_fd()) {
@@ -194,7 +194,7 @@ impl Request {
                         false
                     }
                 };
-                WorkOutput::VolumeSynced { synced, syncfs }
+                StepOutput::VolumeSynced { synced, syncfs }
             }
             Work::Copy {
                 source,
@@ -202,7 +202,7 @@ impl Request {
                 source_offset,
                 target_offset,
                 len,
-            } => WorkOutput::Finished(host::copy_range(
+            } => StepOutput::Finished(host::copy_range(
                 &source,
                 &target,
                 source_offset,
@@ -212,12 +212,12 @@ impl Request {
             Work::Zero { file, start, end } => {
                 let step_end = end.min(start.saturating_add(ZERO_STEP_LEN));
                 match host::zero_range(&file, start, step_end) {
-                    Ok(()) if step_end < end => WorkOutput::Zeroed {
+                    Ok(()) if step_end < end => StepOutput::Zeroed {
                         file,
                         start: step_end,
                         end,
                     },
-                    result => WorkOutput::Finished(result.map(|()| Vec::new())),
+                    result => StepOutput::Finished(result.map(|()| Vec::new())),
                 }
             }
             Work::Listing {
@@ -228,7 +228,7 @@ impl Request {
                 head,
             } => {
                 wait.wait();
-                WorkOutput::Listed {
+                StepOutput::Listed {
                     request,
                     queue_idx,
                     queue_size,
@@ -329,7 +329,7 @@ impl Server {
             step,
         } = slow;
         let next = match step {
-            WorkOutput::Listed {
+            StepOutput::Listed {
                 request,
                 queue_idx,
                 queue_size,
@@ -371,14 +371,14 @@ impl Server {
     /// Ends a slow request after a step of its host work, with no reply.
     pub(in super::super) fn abandon_output(&mut self, slow: Output) {
         let unsynced = match &slow.step {
-            WorkOutput::HandleSynced(syncfs) => syncfs.volume,
-            WorkOutput::VolumeSynced { synced, .. } => {
+            StepOutput::HandleSynced(syncfs) => syncfs.volume,
+            StepOutput::VolumeSynced { synced, .. } => {
                 self.host_syncs.fetch_add(1, Ordering::Relaxed);
                 !synced
             }
             _ => false,
         };
-        let listing = matches!(slow.step, WorkOutput::Listed { .. });
+        let listing = matches!(slow.step, StepOutput::Listed { .. });
         if listing {
             self.readahead.count_wait();
         }
@@ -412,19 +412,19 @@ impl Server {
             self.drop_prepared();
         }
         self.slow_target = None;
-        self.note_op_time(opcode, started);
+        self.record_op_time(opcode, started);
     }
 
     /// Returns the step of slow work after `step`, the request's reply payload
     /// as the inner error when none is left, or the request's errno.
-    pub(super) fn next_step(&mut self, step: WorkOutput) -> Result<Result<Work, Vec<u8>>, i32> {
+    pub(super) fn next_step(&mut self, step: StepOutput) -> Result<Result<Work, Vec<u8>>, i32> {
         match step {
             // `resume` serves the request that waited for a listing.
-            WorkOutput::Listed { .. } => unreachable!("a listing wait has no next step"),
-            WorkOutput::Finished(result) => result.map(Err),
-            WorkOutput::HandleSynced(syncfs) => self.next_syncfs_step(syncfs),
-            WorkOutput::Zeroed { file, start, end } => Ok(Ok(Work::Zero { file, start, end })),
-            WorkOutput::VolumeSynced { synced, syncfs } => {
+            StepOutput::Listed { .. } => unreachable!("a listing wait has no next step"),
+            StepOutput::Finished(result) => result.map(Err),
+            StepOutput::HandleSynced(syncfs) => self.next_syncfs_step(syncfs),
+            StepOutput::Zeroed { file, start, end } => Ok(Ok(Work::Zero { file, start, end })),
+            StepOutput::VolumeSynced { synced, syncfs } => {
                 self.host_syncs.fetch_add(1, Ordering::Relaxed);
                 // See `begin_syncfs`.
                 if !synced {
@@ -484,7 +484,7 @@ impl Server {
         // A guest that stopped sending OPENDIR holds no handle, so a duplicate
         // of the directory's cached descriptor is what gets synced.
         let dir = self.node_path(node)?.to_owned();
-        let relative = self.relative_of_path(&dir)?;
+        let relative = self.relative_path(&dir)?;
         let file = Arc::new(File::from(self.dir_fd_owned(&relative)?));
         Ok(Work::Sync { file, flags })
     }
