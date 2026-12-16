@@ -71,8 +71,7 @@ pub(super) const IOCTL: u32 = 39;
 pub(super) const SETUPMAPPING: u32 = 48;
 pub(super) const REMOVEMAPPING: u32 = 49;
 
-/// Returns the name of a FUSE opcode, or `"?"` for one this device never
-/// dispatches.
+/// Returns the name of a FUSE opcode, or `"?"` for an opcode it does not know.
 ///
 /// Beside the constants so that a new opcode is named where it is defined,
 /// rather than in whichever caller happens to print a report.
@@ -184,7 +183,7 @@ pub(super) const S_IFDIR: u32 = 0o040000;
 pub(super) const S_IFREG: u32 = 0o100000;
 pub(super) const S_IFLNK: u32 = 0o120000;
 pub(super) const S_IFSOCK: u32 = 0o140000;
-/// `DT_SOCK`, the readdir type byte for a socket.
+// The readdir type byte of each file type.
 pub(super) const DT_UNKNOWN: u32 = 0;
 pub(super) const DT_FIFO: u32 = 1;
 pub(super) const DT_CHR: u32 = 2;
@@ -219,9 +218,9 @@ pub(super) const ERANGE: i32 = 34;
 pub(super) const EDEADLK: i32 = 35;
 pub(super) const ENODATA: i32 = 61;
 pub(super) const EOPNOTSUPP: i32 = 95;
-// The errno values of a host that is out of a resource or refuses a name.
-// EMFILE is the one a busy guest meets, since the server holds a host
-// descriptor for every handle the guest has open.
+// More Linux errno values that a host call can return. EMFILE is the one a busy
+// guest meets, since the server holds a host descriptor for every handle the
+// guest has open.
 pub(super) const ENOMEM: i32 = 12;
 pub(super) const EBUSY: i32 = 16;
 pub(super) const ENFILE: i32 = 23;

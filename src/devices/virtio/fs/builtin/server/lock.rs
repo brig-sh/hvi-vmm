@@ -25,8 +25,8 @@ use super::Server;
 use crate::devices::virtio::fs::builtin::device::NUM_QUEUES;
 use crate::memory::GuestRam;
 
-/// A SETLKW `lock` could not answer because another holder has the lock,
-/// carried from `lock` to `serve_ready`, which parks it with its chain.
+/// A SETLKW that `lock` could not answer because another holder has the lock,
+/// left for `serve_ready` to park with its chain.
 #[derive(Clone, Copy)]
 pub(super) struct Pending {
     pub(super) unique: u64,
@@ -47,10 +47,12 @@ pub(super) struct Pending {
 /// room for the holder's own unlock stops the guest the same way. So waiters
 /// hold at most [`Waiter::cap`] descriptors of a queue, and `serve_ready`
 /// answers the next with `ENOLCK`, the error fcntl(2) gives for too many locks,
-/// which a program can report where a hang cannot be. `init` sizes the largest
+/// which a program can report where a hang cannot be. INIT sizes the largest
 /// request to fit beside them.
 pub(super) struct Waiter {
+    /// The index of the request's queue.
     pub(super) queue_idx: usize,
+    /// The head of its chain.
     pub(super) head: u16,
     /// The number of descriptors the chain has, which the cap counts. Linux
     /// sends a SETLKW as three: the header, its arguments and the reply.
@@ -73,18 +75,20 @@ pub(in super::super) struct Answer {
 }
 
 impl Waiter {
-    /// How many entries of a queue of `size` the waiters may hold between them:
-    /// a quarter of the ring. A chain counts as many entries as it has buffers,
-    /// in an indirect table too, because the driver uses the descriptor table
-    /// whenever it cannot allocate an indirect one. The three quarters left
-    /// hold the largest request `init` offers with room to spare.
+    /// Returns how many entries of a queue of `size` the waiters may hold
+    /// between them, a quarter of the ring.
+    ///
+    /// A chain counts as many entries as it has buffers, in an indirect table
+    /// too, because the driver uses the descriptor table whenever it cannot
+    /// allocate an indirect one. The rest of the ring holds the largest request
+    /// INIT offers.
     pub(super) fn cap(size: u16) -> usize {
         usize::from(size / 4)
     }
 }
 
 impl Server {
-    /// Whether a SETLKW is parked waiting for its lock.
+    /// Returns whether a SETLKW is parked waiting for its lock.
     pub(crate) fn has_lock_waiters(&self) -> bool {
         !self.lock_waiters.is_empty()
     }
@@ -166,6 +170,7 @@ impl Server {
             return self.settle_lock(fh, unique, call, opcode == SETLKW);
         }
 
+        // SAFETY: all zeros is a valid `flock`.
         let mut host_lock: libc::flock = unsafe { std::mem::zeroed() };
         host_lock.l_start = i64::try_from(start).map_err(|_| EFBIG)? as libc::off_t;
         // Linux FUSE encodes a lock through EOF with OFFSET_MAX (i64::MAX),
@@ -218,10 +223,12 @@ impl Server {
         Ok(out)
     }
 
-    /// Makes one non-blocking lock call for a SETLK or SETLKW. A lock another
-    /// holder has fails a SETLK with EAGAIN and parks a SETLKW: the request is
-    /// left in `lock_to_park` for `serve_ready`, and the empty reply here is
-    /// not sent.
+    /// Makes one non-blocking lock call for a SETLK, or for a SETLKW when
+    /// `wait` is set.
+    ///
+    /// A lock another holder has fails a SETLK with EAGAIN and parks a SETLKW.
+    /// A parked request is left in `lock_to_park` for `serve_ready`, and its
+    /// empty reply is not sent.
     fn settle_lock(
         &mut self,
         fh: u64,
@@ -236,10 +243,10 @@ impl Server {
             Err(None) if wait => {
                 if let LockCall::Flock(_) = call {
                     // flock(2) drops the lock a descriptor holds before a
-                    // blocking conversion waits. macOS keeps it after a
-                    // failed LOCK_NB, so two shared holders each asking for
-                    // exclusive would park on each other for good. Give it
-                    // up here, as the wait on Linux does.
+                    // blocking conversion waits. macOS keeps it after a failed
+                    // LOCK_NB, so two shared holders each asking for exclusive
+                    // would park on each other for good. Give it up here, as
+                    // the wait on Linux does.
                     // SAFETY: flock on a file the handle owns.
                     unsafe { libc::flock(handle.file.as_raw_fd(), libc::LOCK_UN) };
                 }
@@ -335,9 +342,9 @@ mod tests {
         )
     }
 
-    /// Two guest processes contend a flock, as `go` does on its module cache.
-    /// The waiter's SETLKW must not hold the device: the holder's RELEASE has
-    /// to get through, and the waiter is then answered in that same drain.
+    // Two guest processes contend a flock, as `go` does on its module cache.
+    // The waiter's SETLKW must not hold the device: the holder's RELEASE has to
+    // get through, and the waiter is then answered in that same drain.
     #[test]
     fn a_setlkw_on_a_lock_the_guest_holds_parks_and_is_answered_at_the_release() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -379,10 +386,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// The OFD path parks the same way. The holder's unlock here comes
-    /// through `handle_fuse` directly, so the drain that answers the waiter
-    /// has no new chain: it is the retry on its own, which is what the
-    /// worker's timed park runs.
+    // The OFD path parks the same way. The holder's unlock here comes through
+    // `handle_fuse` directly, so the drain that answers the waiter has no new
+    // chain. It is the retry on its own, which the worker runs on its tick.
     #[test]
     fn a_setlkw_on_a_posix_lock_parks_and_a_bare_drain_answers_it() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -419,8 +425,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A host process holds the lock. Nothing on the device moves when it
-    /// lets go, so the waiter is answered by whichever drain comes next.
+    // A host process holds the lock. Nothing on the device moves when it lets
+    // go, so the waiter is answered by whichever drain comes next.
     #[test]
     fn a_setlkw_on_a_lock_a_host_process_holds_parks_until_it_is_given_up() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -446,11 +452,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Waiters keep their chains, so a ring could fill with them and have no
-    /// room for the holder's unlock: the freeze this change removes, with
-    /// more waiters. Waiters may hold a quarter of the ring's entries; the
-    /// SETLKW that would take more is answered ENOLCK, and the ones already
-    /// parked still get their lock.
+    // Waiters keep their chains, so a ring could fill with them and have no
+    // room for the holder's unlock. Waiters may hold a quarter of the ring's
+    // entries. The SETLKW that would take more is answered ENOLCK, and the ones
+    // already parked still get their lock.
     #[test]
     fn a_ring_a_quarter_full_of_waiters_refuses_the_next_with_enolck() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -464,8 +469,8 @@ mod tests {
         );
         assert_eq!(get_u32(&out, 4), Some(0));
 
-        // A ring of 32 entries: waiters may hold eight, which is two chains
-        // of three, as Linux lays a SETLKW out. The third would make nine.
+        // A ring of 32 entries: waiters may hold eight, which is two chains of
+        // three, as Linux lays a SETLKW out. The third would make nine.
         let base = 0x4000_0000u64;
         let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
         let (desc, avail, used) = (base, base + 0x400, base + 0x800);
@@ -521,11 +526,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Two guest processes hold a shared flock and both ask for exclusive,
-    /// blocking. flock(2) drops the shared lock before such a wait, so one of
-    /// them gets exclusive at once. macOS keeps it after a failed `LOCK_NB`,
-    /// so without the unlock before parking they would wait on each other
-    /// for good.
+    // Two guest processes hold a shared flock and both ask for exclusive,
+    // blocking. flock(2) drops the shared lock before such a wait, so one of
+    // them gets exclusive at once. macOS keeps it after a failed `LOCK_NB`, so
+    // without the unlock before parking they would wait on each other for good.
     #[test]
     fn two_shared_holders_asking_for_exclusive_do_not_park_each_other() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -591,10 +595,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Linux sizes its largest request to the ring less four header entries,
-    /// which is the whole ring. One parked waiter then leaves a holder's
-    /// megabyte write nowhere to go, and the holder waits for the waiter
-    /// that waits for it. INIT offers what fits beside the waiters' quarter.
+    // Linux fills the whole ring with its largest request, four header entries
+    // and the pages. One parked waiter then leaves a holder's megabyte write
+    // nowhere to go, and the holder waits for the waiter that waits for it.
+    // INIT offers what fits beside the waiters' quarter.
     #[test]
     fn init_offers_a_largest_request_that_fits_beside_the_lock_waiters() {
         let (dir, dev) = fixture();
@@ -617,7 +621,7 @@ mod tests {
             "max_write agrees"
         );
 
-        // No queue programmed yet: the full size, as before.
+        // With no queue programmed, INIT offers the full size.
         let (dir2, mut bare) = fixture();
         let out = bare.handle_fuse(&request(INIT, 0, &init_payload_offering_everything()), 4096);
         assert_eq!(get_u16(&out, OUT_HEADER_LEN + 28), Some(256));
@@ -626,9 +630,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir2);
     }
 
-    /// The guest never releases a handle with a lock request in flight on it,
-    /// but a waiter whose handle is gone has nothing to lock, and an answer
-    /// beats a chain that is never completed.
+    // The guest never releases a handle with a lock request in flight on it,
+    // but a waiter whose handle is gone has nothing to lock, and an answer is
+    // better than a chain that is never completed.
     #[test]
     fn a_waiter_whose_handle_is_released_is_answered_ebadf() {
         let (dir, mut dev) = fixture_with_access(true);

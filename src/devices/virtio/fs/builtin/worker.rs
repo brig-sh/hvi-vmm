@@ -33,7 +33,7 @@ use crate::teardown::StopToken;
 /// non-blocking lock call per waiter.
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
-/// The thread that serves the requests of one share that are deferred to it.
+/// The thread that serves the requests of one share that the vCPUs leave to it.
 ///
 /// The worker takes the server's lock for one request at a time, so a vCPU that
 /// notifies between two of them finds the server free. It makes the host calls

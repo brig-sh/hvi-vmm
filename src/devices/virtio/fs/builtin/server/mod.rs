@@ -14,15 +14,11 @@
 
 //! The FUSE server of the macOS virtio-fs device.
 //!
-//! This is the directory-sharing equivalent of the macOS Virtualization
-//! framework's `VZVirtioFileSystemDeviceConfiguration`: the guest speaks the
-//! normal virtio-fs/FUSE wire protocol and the VMM serves it directly from an
-//! unpacked host directory.  There is no host FUSE mount, no macFUSE
-//! dependency, and no block-image conversion.
+//! The guest speaks the virtio-fs FUSE protocol, and the VMM serves it directly
+//! from an unpacked host directory.
 //!
-//! Each device is independently read-only or read-write, allowing an immutable
-//! OCI cache to remain protected while an instance-owned APFS clone or an
-//! explicit volume is exported without a block image.
+//! Each device is read-only or read-write on its own, so an OCI cache can stay
+//! read-only while an instance's APFS clone or a volume is exported writable.
 //!
 //! This module holds the server and its sessions. Its types and methods are in
 //! the modules beside it, by what they serve:
@@ -79,6 +75,7 @@ pub(crate) use host::{sync_volume, FSIOC_SYNC_VOLUME};
 use node::{Node, SocketNode};
 use readahead::Readahead;
 
+/// The largest READ or WRITE payload the server serves, in bytes.
 const MAX_WRITE: u32 = 1 << 20;
 
 /// The FUSE server of a virtio-fs device, which exports exactly one canonical
@@ -117,22 +114,18 @@ pub struct Server {
     inode_ids: HashMap<(u64, u64), u64>,
     /// The node id the next new node gets.
     next_node: u64,
-    /// Unix sockets the guest has bound inside a share, by path.
+    /// Unix sockets the guest has bound inside the export, by path.
     ///
-    /// They live here rather than on the host because a socket needs the
-    /// filesystem for exactly two things -- an inode reporting `S_IFSOCK`,
-    /// and an identity stable enough that a later lookup finds the same one.
-    /// The rendezvous and every byte of data belong to the guest kernel's own
-    /// unix socket table, and no FUSE request ever carries socket traffic, so
-    /// there is nothing the host has to store.
+    /// A socket needs two things from the file system: an inode that reports
+    /// `S_IFSOCK`, and an identity that a later lookup finds again. Its
+    /// rendezvous and its data stay in the guest kernel, and no FUSE request
+    /// carries them, so the host stores nothing.
     ///
-    /// Keeping them out of the share is the point rather than a limitation.
-    /// The host cannot make one anyway -- `mknod(S_IFSOCK)` is EPERM on macOS
-    /// without root, and `bind(2)` cannot reach these paths at all, since a
-    /// share's host path is routinely longer than `sun_path`'s 104 bytes --
-    /// and serving them from here keeps a guest-controlled inode type off the
-    /// host filesystem, which is what the device refused them for to begin
-    /// with.
+    /// The host cannot make these sockets. `mknod(S_IFSOCK)` fails with EPERM
+    /// on macOS without root, and `bind(2)` cannot reach a host path longer
+    /// than the 104 bytes of `sun_path`, which an export's path often is.
+    /// Keeping them here also keeps a guest-chosen inode type off the host file
+    /// system.
     sockets: HashMap<PathBuf, SocketNode>,
     /// The inode number the next bound socket gets.
     next_socket_ino: u64,
@@ -140,12 +133,12 @@ pub struct Server {
     handles: HashMap<u64, file::Handle>,
     /// The open directory handles, by fh.
     dir_handles: HashMap<u64, dir::Handle>,
-    /// Listings guests page through with fh 0, by node. A guest that stopped
-    /// opening directories pages through a listing over several requests, and a
-    /// walk reads a subdirectory before it finishes its parent, so several are
-    /// open at once. Each is read once and kept across the guest's own changes,
-    /// as a handle's snapshot is, so the offsets the guest holds stay valid.
-    /// There are at most [`dir::FH0_LISTINGS_MAX`]; see
+    /// The listings the guest pages through with fh 0, by node.
+    ///
+    /// A walk reads a subdirectory before it finishes its parent, so several
+    /// are open at once. Each is read when its first page is, and kept across
+    /// the guest's own changes as a handle's snapshot is, so the offsets the
+    /// guest holds stay valid. There are at most [`dir::FH0_LISTINGS_MAX`]; see
     /// [`Self::evict_fh0_listings`] for which one goes.
     fh0_listings: HashMap<u64, Fh0Listing>,
     /// The nodes in `fh0_listings`, least recently read first.
@@ -161,10 +154,9 @@ pub struct Server {
     own: Arc<Usage>,
     /// The budget this export draws on with the VM's other exports.
     ///
-    /// Each OPEN, CREATE and TMPFILE holds a host `File` in `handles`, released
-    /// only when the guest sends RELEASE, and each OPENDIR one in
-    /// `dir_handles`, released by RELEASEDIR. Without a limit the guest alone
-    /// would decide how many of the process's descriptors it takes. See
+    /// Each handle in `handles` and `dir_handles` holds a host descriptor until
+    /// the guest releases it or the session ends. Without a limit the guest
+    /// alone would decide how many of the process's descriptors it takes. See
     /// [`VmOpenFiles::budget`](super::budget::VmOpenFiles::budget) for why the
     /// number is derived and not written down, and [`descriptor::Budget`] for
     /// why it is shared.
@@ -177,25 +169,21 @@ pub struct Server {
     /// it. A directory the same request resolves is not cached into that room.
     claimed: bool,
     /// The most handles this export has held at once, for the report when the
-    /// VM stops. The issue asks for this before any limit is tightened: a
-    /// number chosen without knowing what a real build needs is a number that
-    /// breaks one.
+    /// VM stops.
+    ///
+    /// It shows what a real workload needs before a limit is tightened.
     peak_handles: usize,
-    /// Opens served from `parked`.
+    /// Opens served from a parked descriptor.
     parked_hits: u64,
     /// Opens that had to reach the host.
     parked_misses: u64,
     /// The id in the name of the next unlinked tmpfile.
     next_tmpfile: u64,
-    /// How many READs and WRITEs took the zero-copy `preadv`/`pwritev` path.
+    /// How many READs took the zero-copy `preadv` path.
     ///
-    /// Both direct paths fall back to the buffered one by returning `None`,
-    /// which is correct but indistinguishable from the fast path by result
-    /// alone -- so without a counter a regression that disables zero-copy
-    /// entirely still passes every behavioural test.
-    ///
-    /// These are diagnostics rather than a synchronization signal, and nothing
-    /// reads them to decide anything, so relaxed ordering is enough.
+    /// A direct path that falls back to the buffered one gives the same reply,
+    /// so only this count tells a test that the direct path ran. Nothing
+    /// synchronizes on it, so relaxed ordering is enough.
     zero_copy_reads: AtomicU64,
     /// How many WRITEs took the zero-copy `pwritev` path, counted as
     /// `zero_copy_reads` is.
@@ -205,25 +193,18 @@ pub struct Server {
     /// Time spent serving FUSE requests, in nanoseconds, by opcode. Diagnostic
     /// only.
     op_nanos: [AtomicU64; 64],
-    /// Directory descriptors for resolving without paths (#30). Read
-    /// operations resolve through this; the rest of the device still joins
-    /// path strings and moves over a stage at a time.
+    /// The open directories of the export, which names resolve through.
     dirs: DirCache,
-    /// Whether this export has accepted a mutation since the last SYNCFS.
+    /// Whether this export has admitted a mutation since the last SYNCFS.
     ///
-    /// SYNCFS ends in a full sync of the export's volume, whose cost lands on
-    /// everything else on that volume. Charging that to a guest that has
-    /// written nothing buys nothing, and `while :; do sync; done` in a guest
-    /// would otherwise keep the volume flushing for as long as it runs.
-    /// Set where the device admits a mutation rather than where one
-    /// succeeds: a mutation that then fails costs one extra `sync`, and
-    /// missing one would cost durability.
+    /// SYNCFS syncs the export's volume only while this is set. The sync costs
+    /// everything else on that volume, and a guest that runs `sync` in a loop
+    /// without writing would otherwise keep the volume flushing.
     dirty: bool,
     /// How many volume syncs SYNCFS has attempted.
     ///
-    /// The guards above are invisible in the reply -- a SYNCFS that syncs the
-    /// host and one that skips it both answer success -- so without a counter
-    /// a test cannot tell a working guard from one that never fires.
+    /// A SYNCFS that syncs the volume and one that skips it both reply with
+    /// success, so only this count tells a test which one ran.
     host_syncs: AtomicU64,
     /// SETLKW requests waiting for a lock another holder has, oldest first. See
     /// [`lock::Waiter`].
@@ -239,9 +220,8 @@ pub struct Server {
     /// The requests deferred to the worker, oldest first, at most as many as a
     /// queue has entries; see [`Server::can_defer`].
     deferred: VecDeque<Deferred>,
-    /// The SETLKW `lock` has just declined to answer. `serve_ready` takes it
-    /// before it returns, with the chain it belongs to; nothing else runs in
-    /// between, since both happen inside one request.
+    /// The SETLKW that [`lock`](Self::lock) found held and left without a
+    /// reply, until `serve_ready` parks it with its chain in the same request.
     lock_to_park: Option<lock::Pending>,
 }
 
@@ -287,9 +267,9 @@ impl Server {
         budget: &Arc<descriptor::Budget>,
         exports: usize,
     ) -> io::Result<Self> {
-        // The export root, asked once before a guest exists and the only
-        // path this device resolves whole: there is nothing above it to ask
-        // through.
+        // The export root is checked once, before a guest exists. It is the
+        // only path the server resolves whole, since there is no directory
+        // above it to resolve it through.
         #[allow(clippy::disallowed_methods)]
         let root_is_dir = root.is_dir();
         if !root.is_absolute() || !root_is_dir {
@@ -298,13 +278,10 @@ impl Server {
                 "virtio-fs root must be an absolute directory",
             ));
         }
-        // Every node path is built from this one, so resolve it here rather
-        // than trusting the caller to have done it: `..` at the export root is
-        // compared against it, and a mix of resolved and unresolved forms
-        // would make that comparison depend on how the caller spelled the
-        // path.
-        // The export root, resolved once when the share is built. Everything
-        // below it resolves relative to a descriptor instead; see clippy.toml.
+        // Every node path is built from this one, and `..` at the export root
+        // is compared against it, so it is resolved here whatever form the
+        // caller passed. Everything below the root resolves relative to a
+        // descriptor; see clippy.toml.
         #[allow(clippy::disallowed_methods)]
         let root = fs::canonicalize(&root)?;
         // Opened once, and every walk starts from this descriptor. The root
@@ -373,7 +350,7 @@ impl Server {
         })
     }
 
-    /// `(reads, writes)` served zero-copy since boot.
+    /// Returns how many `(reads, writes)` took the zero-copy path.
     #[cfg(test)]
     fn zero_copy_counts(&self) -> (u64, u64) {
         (
@@ -382,7 +359,7 @@ impl Server {
         )
     }
 
-    /// Volume syncs attempted on behalf of the guest since boot, failed ones
+    /// Returns how many volume syncs SYNCFS has attempted, failed ones
     /// included.
     #[cfg(test)]
     fn host_sync_count(&self) -> u64 {
@@ -428,10 +405,9 @@ impl Server {
     /// them.
     ///
     /// There are no workers under `cache=none`, which never serves a prepared
-    /// listing. The workers read the shared tree, so the hypervisor backend
-    /// starts them after it confines the process and joins them with its other
-    /// helper threads. Until then a READDIRPLUS finds nothing prepared and
-    /// reads the host.
+    /// listing. The workers read the shared tree, so the caller must start them
+    /// only after the process is confined. Until they run, a READDIRPLUS finds
+    /// nothing prepared and reads the host.
     pub(crate) fn readahead_workers(
         &self,
     ) -> (Vec<impl FnOnce() + Send + 'static>, readahead::Stop) {
@@ -479,7 +455,8 @@ impl Server {
     }
 
     /// Sets the guest identity the host user's files carry in this export.
-    /// Call it before the server serves a request.
+    ///
+    /// The caller must set it before the server serves a request.
     pub(crate) fn set_guest_ids(&mut self, ids: GuestIds) {
         self.ids = ids;
     }
@@ -499,7 +476,7 @@ impl Server {
         self.deferred.clear();
         self.slow_target = None;
         // The handles are drained first, because removing a tmpfile borrows the
-        // whole device to resolve its directory.
+        // whole server to resolve its directory.
         let handles: Vec<file::Handle> = self.handles.drain().map(|(_, handle)| handle).collect();
         for handle in handles {
             let _ = self.remove_temporary(handle);
@@ -509,26 +486,25 @@ impl Server {
         self.fh0_listings.clear();
         self.fh0_order.clear();
         self.fh0_finished.clear();
-        // The queue and the prepared listings belong to the session that
-        // walked into them.
+        // The queue and the prepared listings belong to the old session.
         self.readahead.invalidate();
         self.sockets.clear();
         self.nodes.retain(|&node, _| node == FUSE_ROOT_ID);
         self.inode_ids.retain(|_, &mut node| node == FUSE_ROOT_ID);
         self.next_node = FUSE_ROOT_ID + 1;
-        // Node ids restart here, so a descriptor left parked would sit under an
-        // id the rebooted guest is handed for a different file.
+        // Node ids restart above, so a descriptor left parked would sit under
+        // an id the rebooted guest is handed for a different file.
         self.drain_parked();
         self.publish_exclusive();
         // Their chains went with the queues.
         self.lock_waiters.clear();
         self.lock_to_park = None;
-        // `dirty` deliberately survives. The handles above are dropped
-        // without a flush, so anything written through them is still only in
-        // the host's page cache, and the next SYNCFS after the driver rebinds
-        // is what reaches it. Clearing the bit here would cost one sync less
-        // and lose those writes; leaving it set costs one sync more when the
-        // guest resets a device it never wrote to.
+        // `dirty` deliberately survives. The handles above are dropped without
+        // a flush, so anything written through them is still only in the host's
+        // page cache, and the next SYNCFS after the driver rebinds is what
+        // reaches it. Clearing the bit here would cost one sync less and lose
+        // those writes; leaving it set costs one sync more when the guest
+        // resets a device it never wrote to.
     }
 }
 
@@ -548,8 +524,10 @@ pub(super) mod testing {
     };
     use crate::memory::GuestRam;
 
+    /// The id in the name of the next fixture directory.
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
+    /// Returns a FUSE request of `opcode` on `node` that carries `payload`.
     pub(super) fn request(opcode: u32, node: u64, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         put_u32(&mut out, (IN_HEADER_LEN + payload.len()) as u32);
@@ -609,39 +587,33 @@ pub(super) mod testing {
         get_u64(&out, OUT_HEADER_LEN).unwrap()
     }
 
-    /// What one round of the metadata workload spent, per phase.
+    /// What one round of the metadata workload spent on the host, per phase.
     ///
-    /// Keep the two numbers apart. They answer different questions, and
-    /// their sum answers neither.
-    ///
-    /// `per_file` is the cost of one LOOKUP and one GETATTR. Only the code
-    /// that serves those two requests changes it.
-    ///
-    /// `listing` also follows the shape of the directory. OPENDIR spends one
-    /// listing of it, each READDIRPLUS page spends a stat for every entry on
-    /// that page, and the number of pages is the number of entries divided by
-    /// the number of dirents that fit in one reply. The entry count, the
-    /// length of the names and the reply budget therefore all change this
-    /// number.
+    /// The two phases are kept apart because only `listing` also follows the
+    /// shape of the directory.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) struct RoundCost {
-        /// Host operations spent on OPENDIR, the READDIRPLUS pages and
-        /// RELEASEDIR.
+        /// Host operations spent on the READDIRPLUS pages.
+        ///
+        /// The first page reads the directory, and each page stats every entry
+        /// on it. The number of pages is the number of entries divided by the
+        /// number of dirents that fit in one reply, so the entry count, the
+        /// length of the names and the reply budget all change this number.
         pub(super) listing: u64,
         /// Host operations spent per file on the LOOKUP/GETATTR pair.
         pub(super) per_file: u64,
     }
 
-    /// Runs one round of the metadata workload: list the tree the way the
-    /// guest does, then look up and stat every file. Returns what each phase
-    /// spent, so a caller can pin the budget or take the time of the round
-    /// without holding a copy of the loop.
+    /// Runs one round of the metadata workload and returns what each phase
+    /// spent.
+    ///
+    /// The round lists the tree the way the guest does, then looks up and stats
+    /// every file.
     pub(super) fn metadata_round_cost(dev: &mut Server, tree_node: u64, files: usize) -> RoundCost {
         let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let start = spent();
-        // A caching share sends no OPENDIR or RELEASEDIR in steady state:
-        // the kernel reads with fh 0 after the first ENOSYS. Each page then
-        // reads the directory itself, which is what `listing` counts.
+        // A caching share sends no OPENDIR or RELEASEDIR in steady state: the
+        // kernel reads with fh 0 after the first ENOSYS.
         let fh = 0u64;
         let mut offset = 0u64;
         loop {
@@ -653,7 +625,8 @@ pub(super) mod testing {
             if out.len() <= OUT_HEADER_LEN {
                 break;
             }
-            // Last dirent's offset field is the next starting point.
+            // The offset field of the last dirent is where the next page
+            // starts.
             let mut pos = OUT_HEADER_LEN;
             let mut last = offset;
             while pos + 152 <= out.len() {
@@ -668,7 +641,7 @@ pub(super) mod testing {
         }
         let listing = spent() - start;
 
-        // Then stat every entry, which is what a build actually does.
+        // Then stat every entry, as a build does.
         let lookups_start = spent();
         for i in 0..files {
             let mut name = format!("file-{i:04}").into_bytes();
@@ -684,8 +657,8 @@ pub(super) mod testing {
                 per_file: 0,
             };
         }
-        // A phase whose cost is not uniform per file would make `per_file` a
-        // lie, so say so rather than rounding it away.
+        // A phase whose cost differs between files has no single `per_file`, so
+        // the round fails instead of rounding.
         assert_eq!(
             lookups % files as u64,
             0,
@@ -707,11 +680,11 @@ pub(super) mod testing {
         payload
     }
 
-    /// Looks `etc/issue` up, opens it read-write, and unlinks it: the orphan
-    /// every test below asks a different question of.
+    /// Returns an export, its server, and the node and handle of `etc/issue`
+    /// after a lookup, an open for reading and writing, and an unlink.
     ///
-    /// The share is writable because the unlink that makes the orphan is
-    /// itself a mutation, which a read-only share answers with EROFS.
+    /// The share is writable because the unlink that makes the orphan is itself
+    /// a mutation, which a read-only share answers with EROFS.
     pub(super) fn orphan_fixture() -> (PathBuf, Server, u64, u64) {
         orphan_fixture_with_cache(CachePolicy::Auto)
     }
@@ -731,7 +704,7 @@ pub(super) mod testing {
         (dir, dev, issue, fh)
     }
 
-    /// A path outside any export, for the escape tests below.
+    /// Returns a path outside any export.
     pub(super) fn outside_path(what: &str) -> PathBuf {
         let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
@@ -740,10 +713,11 @@ pub(super) mod testing {
         ))
     }
 
-    /// Lays out `req` as one chain at descriptor triple `slot`, the way Linux
-    /// sends a request: the in header, its arguments, and a reply descriptor
-    /// for a bare out header at `out`. Publishes it on the avail ring and
-    /// returns the head.
+    /// Publishes `req` on the avail ring as one chain at descriptor triple
+    /// `slot`, and returns its head.
+    ///
+    /// The chain is laid out the way Linux sends a request: the in header, its
+    /// arguments, and a reply descriptor at `out` for a bare out header.
     pub(super) fn queue_chain(
         mem: &GuestRam,
         desc: u64,
@@ -790,8 +764,8 @@ pub(super) mod testing {
         head
     }
 
-    /// A `fuse_lk_in` for a whole-file lock of `lock_type` through `fh`:
-    /// flock when `flock` is set, an OFD lock otherwise.
+    /// Returns a `fuse_lk_in` for a whole-file lock of `lock_type` through
+    /// `fh`, a flock when `flock` is set and an OFD lock otherwise.
     pub(super) fn whole_file_lock(fh: u64, lock_type: u32, flock: bool) -> Vec<u8> {
         let mut lock = vec![0u8; 48];
         lock[0..8].copy_from_slice(&fh.to_le_bytes());
@@ -807,9 +781,10 @@ pub(super) mod testing {
         whole_file_lock(fh, LINUX_F_WRLCK, flock)
     }
 
-    /// Runs one unbounded drain on another thread and waits up to five
-    /// seconds for it. The drain this guards used to block for as long as
-    /// the lock was held, which with a guest holder was forever, so a drain
+    /// Runs one drain on another thread and returns the device and whether work
+    /// remains, or panics after five seconds.
+    ///
+    /// A drain that blocks on a lock the guest holds never returns, so a drain
     /// that does not come back is the defect and not a slow machine.
     pub(super) fn drain_or_hang(dev: VirtioFs, mem: &Arc<GuestRam>) -> (VirtioFs, bool) {
         let mem = Arc::clone(mem);
@@ -822,9 +797,11 @@ pub(super) mod testing {
             .expect("the drain blocked on a held lock instead of parking the request")
     }
 
-    /// A request ring with one SETLKW chain on it, waiting for the lock
-    /// `holder` has on `node`. Returns the device after the first drain, the
-    /// guest RAM, the ring addresses and the reply address.
+    /// Queues a SETLKW through handle `waiter` on `node`, whose lock another
+    /// handle holds, and drains it once so that it parks.
+    ///
+    /// Returns the device, the guest RAM, the ring addresses and the reply
+    /// address.
     pub(super) fn park_a_setlkw(
         dev: Server,
         waiter: u64,
@@ -833,8 +810,7 @@ pub(super) mod testing {
     ) -> (VirtioFs, Arc<GuestRam>, (u64, u64, u64), u64) {
         let base = 0x4000_0000u64;
         let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
-        // A ring of 16: its waiters may hold four entries, one chain of
-        // three.
+        // A ring of 16: its waiters may hold four entries, one chain of three.
         let (desc, avail, used) = (base, base + 0x100, base + 0x200);
         let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
@@ -888,7 +864,6 @@ pub(super) mod testing {
             testing::enabled_interrupt().0,
         )
         .unwrap();
-        // The worker begins the session of the activation.
         dev.drain_notified(mem);
     }
 
@@ -916,7 +891,7 @@ pub(super) mod testing {
         dev.drain_notified(mem);
     }
 
-    /// The `len` the device reported for the one chain `notify_head` submits.
+    /// Returns the `len` the device reported in the first used-ring entry.
     pub(super) fn used_len(mem: &GuestRam, used: u64) -> u32 {
         mem.read_u32(used + 4 + 4).unwrap()
     }
@@ -1013,8 +988,8 @@ pub(super) mod testing {
 }
 
 #[cfg(test)]
-// Test fixtures resolve their own temporary directories, which is setup
-// rather than the per-request path the ban in clippy.toml is about.
+// Test fixtures resolve their own temporary directories, which is setup rather
+// than the per-request path the ban in clippy.toml is about.
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1031,22 +1006,23 @@ mod tests {
     };
     use crate::memory::GuestRam;
 
-    /// Takes the time of the metadata path, where a build tree, an `ls -R`
-    /// or a source checkout spends most of its requests.
-    ///
-    /// It drives the device directly, so it measures host-side work alone.
-    /// There is no guest kernel, and therefore no help from the attribute
-    /// and entry timeouts. Those timeouts lower the number of requests that
-    /// arrive; they do not lower the cost of serving one.
-    ///
-    /// The rounds come from the same helper as the budget test above, so the
-    /// test and this benchmark always measure one workload.
-    ///
-    /// Read the host operations first. That count is exact, while the time
-    /// carries the noise of the machine it ran on.
-    ///
-    /// Run with:
-    ///   cargo test --release -- --ignored --nocapture bench_metadata_workload
+    // Takes the time of the metadata path, where a build tree, an `ls -R` or a
+    // source checkout spends most of its requests.
+    //
+    // It drives the server directly, so it measures host-side work alone. There
+    // is no guest kernel, and therefore no help from the attribute and entry
+    // timeouts. Those timeouts lower the number of requests that arrive; they
+    // do not lower the cost of serving one.
+    //
+    // The rounds come from the same helper as
+    // `the_metadata_workload_spends_a_pinned_host_budget`, so the test and this
+    // benchmark always measure one workload.
+    //
+    // Read the host operations first. That count is exact, while the time
+    // carries the noise of the machine it ran on.
+    //
+    // Run with:
+    //   cargo test --release -- --ignored --nocapture bench_metadata_workload
     #[test]
     #[ignore]
     fn bench_metadata_workload() {
@@ -1074,8 +1050,8 @@ mod tests {
             cost = metadata_round_cost(&mut dev, tree_node, FILES);
         }
         let elapsed = start.elapsed();
-        // One OPENDIR, one RELEASEDIR and the READDIRPLUS pages, plus one
-        // LOOKUP and one GETATTR for each file.
+        // Two requests for the listing, plus one LOOKUP and one GETATTR for
+        // each file.
         let requests = (2 * FILES + 2) as u64 * ROUNDS as u64;
         println!(
             "BENCH metadata: {} requests in {:.3} ms => {:.2} us/request",
@@ -1092,14 +1068,14 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Runs one mutation phase of the build workload. For every
-    /// `MUTATE_EVERY`-th file it writes an object the way a compiler does:
-    /// create a temporary, fill it, close it, then rename it over the
-    /// object from the round before. Returns the host operations it spent.
+    /// Runs one mutation phase of the build workload and returns the host
+    /// operations it spent.
     ///
-    /// The objects already exist when the first round starts. Every round
-    /// therefore lists a directory of the same size, and the read phases on
-    /// each side of this one stay comparable.
+    /// For every `every`-th file it writes an object the way a compiler does:
+    /// create a temporary, fill it, close it, then rename it over the object
+    /// from the round before. The caller creates the objects before the first
+    /// round, so every round lists a directory of the same size, and the read
+    /// phases on each side of this one stay comparable.
     fn build_mutation_cost(dev: &mut Server, tree_node: u64, files: usize, every: usize) -> u64 {
         let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let start = spent();
@@ -1135,9 +1111,9 @@ mod tests {
 
     // Removing files, with the directory cache as full as a build makes it.
     //
-    // Every removal invalidates cached directory descriptors, and finding
-    // which ones used to mean looking at all of them -- so this benchmark is
-    // only honest with a cache that holds what a real tree puts in it.
+    // Every removal invalidates cached directory descriptors, so the cost
+    // depends on how many the cache holds. The benchmark fills it the way a
+    // real tree does.
     //
     // Run with:
     //   cargo test --release -- --ignored --nocapture bench_unlink_workload
@@ -1202,10 +1178,9 @@ mod tests {
     //
     // - The host operations are exact. If a cache rebuilds its state on every
     //   rename, a read round under mutation spends more operations than a quiet
-    //   one. The two counts are equal today.
-    // - The ratio carries the noise of any measurement of time. It moves by
-    //   tens of percent between runs on an idle host, and it can fall below 1.
-    //   Take it as an order of magnitude, never as a measurement.
+    //   one.
+    // - The ratio carries the noise of any measurement of time, and it can fall
+    //   below 1. Take it as an order of magnitude, never as a measurement.
     //
     // Read rounds come from the same helper as the budget test, so the test and
     // both benchmarks always measure one workload.
@@ -1287,11 +1262,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // Renamed from `writable_exports_disable_host_incoherent_caches`: Task 1
-    // made `Auto` (the default) hand out non-zero timeouts and
-    // FOPEN_KEEP_CACHE on writable shares, which is the whole point of that
-    // task. `None` is the policy that keeps the old fully-incoherent
-    // behaviour, so that is what this test now exercises.
     #[test]
     fn writable_none_cache_disables_host_incoherent_caches() {
         let (dir, mut dev) = fixture_with_cache(true, CachePolicy::None);
@@ -1471,8 +1441,8 @@ mod tests {
     fn concurrent_notifies_during_a_drain_leave_nothing_stranded() {
         const REQS: u16 = 64;
         const QUEUE_SIZE: u32 = 128;
-        // Spaced generously so a GETATTR response (well under 0x200 bytes)
-        // can never reach into the next request's input buffer.
+        // Spaced generously so a GETATTR response (well under 0x200 bytes) can
+        // never reach into the next request's input buffer.
         const STRIDE: u64 = 0x400;
 
         let (dir, dev) = fixture();
@@ -1717,10 +1687,10 @@ mod tests {
 
     // Holds the metadata path to a fixed budget of host operations.
     //
-    // This is the gate against a change that makes the device do more host
-    // work per request. It counts operations instead of taking the time,
-    // because the count is exact. A count cannot fail on a busy runner, and
-    // it cannot pass a change that is slower but does the same work.
+    // This is the gate against a change that makes the device do more host work
+    // per request. It counts operations instead of taking the time, because the
+    // count is exact. A count cannot fail on a busy runner, and it cannot pass
+    // a change that is slower but does the same work.
     //
     // The budget has two parts, and a failure means something different in
     // each:
@@ -1732,11 +1702,8 @@ mod tests {
     //   length of the names and the reply budget all change it. Check those
     //   three first, before you look for a regression.
     //
-    // If a change lowers either number, measure again, set the new value
-    // here, and say in the commit why the path is cheaper.
-    //
-    // `devices::virtio::fs` builds on macOS only, so CI runs this test in the
-    // `build-and-test-macos` job. It needs no quiet or dedicated runner.
+    // If a change lowers either number, measure again, set the new value here,
+    // and say in the commit why the path is cheaper.
     #[test]
     fn the_metadata_workload_spends_a_pinned_host_budget() {
         const FILES: usize = 25;
@@ -1744,9 +1711,6 @@ mod tests {
         // GETATTR, less the descriptor that the lookup leaves in the cache.
         const PER_FILE_BUDGET: u64 = 2;
         // True for this fixture only. See the note above on what moves it.
-        // 34 before this branch. OPENDIR no longer opens or lists a
-        // directory, READDIR's stat of it goes with the gate, and the parent
-        // is stat'd only by the page that carries `..`.
         const LISTING_BUDGET: u64 = 28;
 
         let (dir, mut dev) = fixture_with_access(true);
@@ -1756,14 +1720,14 @@ mod tests {
             fs::write(tree.join(format!("file-{i:04}")), b"x").unwrap();
         }
         let tree_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"tree");
-        // The component descriptor for the tree is opened by whichever
-        // request first needs it. Opening it here keeps that one-time cost
-        // out of both phases, so each phase's count is its own.
+        // The component descriptor for the tree is opened by whichever request
+        // first needs it. Opening it here keeps that one-time cost out of both
+        // phases, so each phase's count is its own.
         lookup_node(&mut dev, tree_node, b"file-0000");
 
-        // The first round pays the costs that occur once: the entries in
-        // the node table. The budget applies to the steady state, and the
-        // third round shows that the steady state is real.
+        // The first round pays the costs that occur once: the entries in the
+        // node table. The budget applies to the steady state, and the third
+        // round shows that the steady state is real.
         let warm = metadata_round_cost(&mut dev, tree_node, FILES);
         let steady = metadata_round_cost(&mut dev, tree_node, FILES);
         let repeat = metadata_round_cost(&mut dev, tree_node, FILES);

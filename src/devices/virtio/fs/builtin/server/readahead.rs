@@ -29,41 +29,47 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::attr::{self, GuestAttr};
 use super::host::{self, DirEntry, Stat};
 
-/// Prepared listings a readahead holds unconsumed. Past this, the oldest
-/// goes.
+/// The most prepared listings a readahead holds untaken.
+///
+/// Past this, the oldest goes.
 const READAHEAD_MAX_DIRS: usize = 256;
 
-/// Directories queued for the workers at once. Past this, the one queued
-/// earliest goes, which is the one a walk reaches last.
+/// The most directories queued for the workers at once.
 ///
-/// A queued directory holds its parent's descriptor, shared with its siblings,
-/// so this also bounds the descriptors the queue holds. They are not in the
-/// descriptor budget; see
+/// Past this, the one queued earliest goes, which is the one a walk reaches
+/// last. A queued directory holds its parent's descriptor, shared with its
+/// siblings, so this also bounds the descriptors the queue holds. They are not
+/// in the descriptor budget; see
 /// [`UNBUDGETED_DESCRIPTORS`](super::descriptor::UNBUDGETED_DESCRIPTORS).
 pub(super) const READAHEAD_MAX_QUEUED: usize = 64;
 
-/// Subdirectories a worker queues from one directory it prepared, the first
-/// in listing order. The serving thread queues the rest as the guest pages
-/// through the directory. Half the queue, so a wide directory leaves room
-/// for the siblings queued before it.
+/// The most subdirectories a worker queues from one directory it prepared, the
+/// first in listing order.
+///
+/// The serving thread queues the rest as the guest pages through the directory.
+/// It is half the queue, so a wide directory leaves room for the siblings
+/// queued before it.
 const READAHEAD_SUBDIRS_PER_DIR: usize = READAHEAD_MAX_QUEUED / 2;
 
 /// How many levels below a served listing the workers walk on their own.
-/// The serving thread's requests are level 0; the subdirectories a worker
+///
+/// The serving thread's requests are level 0, and the subdirectories a worker
 /// finds while preparing a level-n directory are level n + 1.
 const READAHEAD_DEPTH: u8 = 3;
 
-/// Worker threads a readahead runs. Two measured better than one or
-/// three: one falls behind a walk, three take CPU from the vCPUs.
+/// The number of worker threads a readahead runs.
+///
+/// One falls behind a walk, and three take CPU from the vCPUs.
 pub(super) const READAHEAD_WORKERS: usize = 2;
 
-/// How long a thread spins before it parks. A parked thread on macOS wakes
-/// tens of microseconds after it is signaled, which is longer than a small
-/// directory takes to prepare.
+/// How long a thread spins before it parks.
+///
+/// A parked thread on macOS wakes tens of microseconds after it is signaled,
+/// which is longer than a small directory takes to prepare.
 const READAHEAD_SPIN: std::time::Duration = std::time::Duration::from_micros(150);
 
-/// The longest the serving thread waits for a listing a worker is
-/// preparing before it reads the directory itself.
+/// The longest the serving thread waits for a listing a worker is preparing
+/// before it reads the directory itself.
 const READAHEAD_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The wait for a listing that a readahead worker is preparing.
@@ -86,11 +92,12 @@ impl ListingWait {
 pub(super) struct PreparedEntry {
     pub(super) info: DirEntry,
     pub(super) meta: Stat,
+    /// The guest attributes stored on the entry, or `None` when it has none.
     pub(super) guest: Option<GuestAttr>,
 }
 
-/// A directory listing a readahead worker prepared, with the change time
-/// the directory had when it was read.
+/// A directory listing a readahead worker prepared, with the change time the
+/// directory had when it was read.
 pub(super) struct PreparedDir {
     pub(super) ctime: (i64, i64),
     /// When the worker read the listing, on [`host::continuous_time`]. The
@@ -100,18 +107,21 @@ pub(super) struct PreparedDir {
     pub(super) entries: Vec<PreparedEntry>,
 }
 
-/// What the readahead threads share. The two counters let a thread spin
-/// on a change without taking the lock: `posted` moves when a request is
-/// queued or a cache slot frees, `completed` when a worker finishes a
-/// directory.
+/// What the readahead threads share.
+///
+/// The two counters let a thread spin on a change without taking the lock.
 pub(super) struct Shared {
     lock: Mutex<State>,
+    /// Signaled when work may have been queued or the workers are told to exit.
     work: std::sync::Condvar,
+    /// Signaled when a worker finishes a directory.
     done: std::sync::Condvar,
+    /// The count of times `work` was signaled.
     posted: AtomicU64,
+    /// The count of times `done` was signaled.
     completed: AtomicU64,
-    /// Set with `State::stopped`, for a worker in the middle of a directory to
-    /// read without the lock.
+    /// A copy of `State::stopped` that a worker in the middle of a directory
+    /// reads without the lock.
     stopping: AtomicBool,
 }
 
@@ -149,12 +159,11 @@ impl Shared {
         guard
     }
 
-    /// Tells the workers to exit. A worker reading a directory leaves it at
-    /// the next entry.
+    /// Tells the workers to exit.
     ///
-    /// It runs from [`Readahead`]'s drop too, so it does not panic on a lock a
-    /// worker's panic poisoned. Each worker panics in turn when it takes that
-    /// lock.
+    /// A worker reading a directory leaves it at the next entry. It runs from
+    /// [`Readahead`]'s drop too, so it does not panic on a lock a worker's
+    /// panic poisoned. Each worker panics in turn when it takes that lock.
     fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
         if let Ok(mut state) = self.lock.lock() {
@@ -165,16 +174,16 @@ impl Shared {
     }
 }
 
-/// Stops a device's readahead workers without taking the server's lock.
+/// The handle that stops a device's readahead workers without taking the
+/// server's lock.
 ///
-/// `boot` stops the workers after the guest has powered off, and the share's
-/// worker may still hold the server then, stuck in a host call. Stopping
-/// through the server would wait for it and never reach the deadline that
-/// reports it.
+/// The share's worker can still hold the server when the I/O threads stop,
+/// stuck in a host call. A stop through the server would wait for that worker
+/// and never reach the deadline that reports it.
 pub struct Stop(Arc<Shared>);
 
 impl Stop {
-    /// Tells the workers to exit. It returns at once; `boot` joins them.
+    /// Tells the workers to exit, without waiting for them.
     pub fn stop(&self) {
         self.0.stop();
     }
@@ -182,11 +191,13 @@ impl Stop {
 
 /// A directory queued for a worker.
 ///
-/// The worker opens `name` under `parent`, the descriptor the directory was
-/// listed through, so no thread here turns a path into a file. It does so
-/// when it takes the entry, outside the lock.
+/// The worker opens `name` under `parent` when it takes the entry, outside the
+/// lock. It never resolves `path`, so a rename of a directory above cannot send
+/// it elsewhere.
 struct QueuedDir {
+    /// The path the prepared listing is kept under.
     path: PathBuf,
+    /// The descriptor of the directory whose listing named this one.
     parent: Arc<OwnedFd>,
     name: CString,
     /// The level below a served listing, 0 for the serving thread's own
@@ -194,29 +205,36 @@ struct QueuedDir {
     depth: u8,
 }
 
+/// The state of a readahead, under the lock in [`Shared`].
 pub(super) struct State {
     /// Directories to prepare, most recent last, at most
-    /// [`READAHEAD_MAX_QUEUED`]. Workers take from the end: a walk descends
-    /// into the directory it listed last, so the most recent request is the
-    /// one the guest asks for next.
+    /// [`READAHEAD_MAX_QUEUED`].
+    ///
+    /// Workers take from the end. A walk descends into the directory it listed
+    /// last, so the most recent request is the one the guest asks for next.
     queue: VecDeque<QueuedDir>,
     /// Prepared directories in insertion order, for eviction.
     order: VecDeque<PathBuf>,
+    /// Directories a worker is preparing.
     in_flight: std::collections::HashSet<PathBuf>,
     /// Queued or in-flight directories already served, read by the serving
-    /// thread or taken prepared. A worker drops them when it reaches them
-    /// or finishes reading them.
+    /// thread or taken prepared.
     skip: std::collections::HashSet<PathBuf>,
+    /// Prepared listings, by path.
     cache: HashMap<PathBuf, PreparedDir>,
+    /// The number of invalidations so far.
+    ///
+    /// A listing read while the generation changed is not cached.
     generation: u64,
+    /// Whether the workers have been told to exit.
     stopped: bool,
 }
 
 impl State {
     /// Queues `dir` as the next to prepare.
     ///
-    /// A directory already queued moves to the top and keeps the shallower
-    /// of its two depths, so it is not prepared twice. A full queue drops the
+    /// A directory already queued moves to the top and keeps the shallower of
+    /// its two depths, so it is not prepared twice. A full queue drops the
     /// entry queued earliest, which is the one a walk reaches last.
     fn push(&mut self, mut dir: QueuedDir) {
         if let Some(pos) = self.queue.iter().position(|queued| queued.path == dir.path) {
@@ -255,9 +273,6 @@ impl State {
             let Ok(name) = CString::new(entry.info.name.as_bytes()) else {
                 continue;
             };
-            // Queued with the descriptor this directory was read through. The
-            // worker opens the one name there, so it never walks the path from
-            // the root.
             self.push(QueuedDir {
                 path: child,
                 parent: Arc::clone(dir_fd),
@@ -267,8 +282,8 @@ impl State {
         }
     }
 
-    /// Removes and returns the prepared listing of `path`, if any, and marks
-    /// it served.
+    /// Removes and returns the prepared listing of `path`, if any, and marks it
+    /// served.
     fn take_prepared(&mut self, path: &Path) -> Option<PreparedDir> {
         let prepared = self.cache.remove(path)?;
         if let Some(pos) = self.order.iter().position(|queued| queued == path) {
@@ -278,8 +293,8 @@ impl State {
         Some(prepared)
     }
 
-    /// Records that the serving thread has served `path`, so a worker drops
-    /// a queued request for it or a result it is still reading.
+    /// Records that the serving thread has served `path`, so a worker drops a
+    /// queued request for it or a result it is still reading.
     ///
     /// Only a path a worker would reach is recorded, so `skip` holds no more
     /// than the queue and the directories in flight.
@@ -290,7 +305,7 @@ impl State {
     }
 }
 
-/// Prepares directory listings on worker threads ahead of the READDIRPLUS
+/// The directory listings that worker threads prepare ahead of the READDIRPLUS
 /// that asks for them.
 ///
 /// A tree walk lists a directory, then each subdirectory it found. The serving
@@ -304,7 +319,7 @@ impl State {
 /// it. Its stats are served only while they are younger than the share's
 /// attribute timeout; see
 /// [`Server::is_prepared_fresh`](super::Server::is_prepared_fresh). Every
-/// request that changes the share clears the cache and bumps the generation,
+/// request that may change the share clears the cache and bumps the generation,
 /// and a worker drops a listing it began under an older generation.
 pub(super) struct Readahead {
     state: Arc<Shared>,
@@ -354,6 +369,7 @@ impl Readahead {
         Stop(Arc::clone(&self.state))
     }
 
+    /// Prepares queued directories until the workers are told to exit.
     fn worker(state: &Shared) {
         let Shared {
             lock,
@@ -375,9 +391,9 @@ impl Readahead {
                 depth,
             }) = guard.queue.pop_back()
             else {
-                // Spin before parking: the next request usually follows
-                // within the time a parked wakeup takes. The spin reads
-                // the counter only, so it does not contend for the lock.
+                // Spin before parking: the next request usually follows within
+                // the time a parked wakeup takes. The spin reads the counter
+                // only, so it does not contend for the lock.
                 let seen = posted.load(Ordering::Acquire);
                 drop(guard);
                 let spin_until = std::time::Instant::now() + READAHEAD_SPIN;
@@ -413,8 +429,7 @@ impl Readahead {
                 .and_then(|fd| prepare_dir(fd.as_fd(), stopping));
             guard = lock.lock().unwrap();
             guard.in_flight.remove(&path);
-            // The serving thread stopped waiting for this one and read the
-            // directory itself.
+            // The serving thread read the directory itself meanwhile.
             let abandoned = guard.skip.remove(&path);
             if guard.queue.is_empty() && guard.in_flight.is_empty() {
                 guard.skip.clear();
@@ -443,17 +458,15 @@ impl Readahead {
         }
     }
 
-    /// Asks a worker to prepare the directory `name` names under `parent`.
-    ///
-    /// `path` names it for the cache. The worker opens it under `parent`,
-    /// so it never resolves the path itself.
+    /// Asks a worker to prepare the directory `name` names under `parent`, and
+    /// to keep its listing under `path`.
     pub(super) fn request(&self, path: PathBuf, parent: Arc<OwnedFd>, name: CString) {
         let mut guard = self.state.lock.lock().unwrap();
         if guard.cache.contains_key(&path) || guard.in_flight.contains(&path) {
             return;
         }
-        // A request from the serving thread is for a directory the guest
-        // is about to ask for, whether or not it was served before.
+        // A request from the serving thread is for a directory the guest is
+        // about to ask for, whether or not it was served before.
         guard.skip.remove(&path);
         guard.push(QueuedDir {
             path,
@@ -493,15 +506,16 @@ impl Readahead {
         None
     }
 
-    /// Counts a listing the serving thread started, as a hit when it served
-    /// the prepared stats and as a miss when it stat'd the entries itself, a
+    /// Counts a listing the serving thread started, as a hit when it served the
+    /// prepared stats and as a miss when it stat'd the entries itself, a
     /// listing whose prepared stats were stale included.
     pub(super) fn count(&self, hit: bool) {
         let counter = if hit { &self.hits } else { &self.misses };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Drops every prepared listing and every request in flight.
+    /// Drops every prepared listing and queued directory, and each listing in
+    /// flight once it is read.
     pub(super) fn invalidate(&self) {
         let mut guard = self.state.lock.lock().unwrap();
         guard.generation += 1;
@@ -511,9 +525,11 @@ impl Readahead {
         guard.order.clear();
     }
 
-    /// Returns `(hits, waits, misses)` since boot: listings served prepared,
-    /// waits in [`Self::take`] for one in flight, and listings read from the
-    /// host. See [`Self::count`].
+    /// Returns `(hits, waits, misses)` since the readahead was made.
+    ///
+    /// They count the listings served prepared, the waits for one in flight
+    /// ([`ListingWait`]), and the listings read from the host. See
+    /// [`Self::count`].
     pub fn stats(&self) -> (u64, u64, u64) {
         (
             self.hits.load(Ordering::Relaxed),
@@ -522,8 +538,8 @@ impl Readahead {
         )
     }
 
-    /// Prepares `path` on the calling thread, for tests that need the
-    /// listing in place before the next request.
+    /// Prepares `path` on the calling thread, for tests that need the listing
+    /// in place before the next request.
     #[cfg(test)]
     pub(super) fn prepare_now(&self, path: &Path) {
         // The test names a directory it created itself, so there is no
@@ -546,12 +562,10 @@ impl Drop for Readahead {
     }
 }
 
-/// Reads and stats a directory through `dir_fd`, for a worker to hold until
-/// the guest asks for it, or `None` when it cannot be read or `stopping` is
-/// set.
+/// Returns the listing of the directory `dir_fd`, with each entry stat'd, or
+/// `None` when it cannot be read or `stopping` is set.
 ///
-/// Every host call here is against `dir_fd` or a descriptor opened from it,
-/// so a worker running beside the guest resolves no names of its own.
+/// Every host call here is against `dir_fd` or a descriptor opened from it.
 fn prepare_dir(dir_fd: BorrowedFd<'_>, stopping: &AtomicBool) -> Option<PreparedDir> {
     let dir_meta = Stat::of_fd(dir_fd).ok()?;
     // `read_dir_at` takes its descriptor over, so it gets a dup and the
@@ -560,7 +574,7 @@ fn prepare_dir(dir_fd: BorrowedFd<'_>, stopping: &AtomicBool) -> Option<Prepared
     let mut entries = Vec::with_capacity(listing.len());
     for info in listing {
         // Checked per entry, so a worker in a large directory when the guest
-        // powers off exits within `boot`'s deadline.
+        // powers off exits within the I/O threads' stop deadline.
         if stopping.load(Ordering::Acquire) {
             return None;
         }
@@ -601,8 +615,7 @@ mod tests {
     use crate::config::CachePolicy;
     use crate::memory::GuestRam;
 
-    /// Returns the names in the first READDIRPLUS page of `node`, read with
-    /// fh 0.
+    /// Returns the names in the first READDIRPLUS page of `node` through fh 0.
     fn readdirplus_names(dev: &mut Server, node: u64) -> Vec<Vec<u8>> {
         let mut input = vec![0u8; 40];
         input[16..20].copy_from_slice(&4096u32.to_le_bytes());
@@ -627,11 +640,11 @@ mod tests {
         fs::write(sub.join("b"), b"b").unwrap();
         let sub_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
 
-        // Served from the prepared listing: the change-time check, the
-        // parent stat, `..` and the walk that puts this directory's
-        // descriptor in the cache are the only host operations. `.` is an
-        // fstat on the descriptor the listing is read through, which costs
-        // no resolution, and neither `a` nor `b` is stat'd at all.
+        // Served from the prepared listing: the change-time check, the parent
+        // stat, `..` and the walk that puts this directory's descriptor in the
+        // cache are the only host operations. `.` is an fstat on the descriptor
+        // the listing is read through, which costs no resolution, and neither
+        // `a` nor `b` is stat'd at all.
         dev.readahead.prepare_now(&sub);
         let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let before = spent();
@@ -651,8 +664,8 @@ mod tests {
             "the page came from the prepared listing"
         );
 
-        // A host-side create after the preparation changes the directory,
-        // so the prepared listing is dropped and the new entry is listed.
+        // A host-side create after the preparation changes the directory, so
+        // the prepared listing is dropped and the new entry is listed.
         dev.readahead.prepare_now(&sub);
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(sub.join("c"), b"c").unwrap();
@@ -660,7 +673,7 @@ mod tests {
         assert_eq!(names.len(), 5);
         assert_eq!(names[4], b"c".to_vec());
 
-        // A request that changes the share drops what was prepared.
+        // A request that may change the share drops what was prepared.
         dev.readahead.prepare_now(&sub);
         let mut unlink = b"c".to_vec();
         unlink.push(0);
@@ -727,9 +740,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // A WRITE on the direct path never reaches `handle`, so it has to drop what
-    // was prepared itself, or the next listing reports the size the file had
-    // before the write.
+    // A WRITE on the direct path never reaches `dispatch_buffered`, so it has
+    // to drop what was prepared itself, or the next listing reports the size
+    // the file had before the write.
     #[test]
     fn direct_write_drops_the_prepared_listing() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -771,8 +784,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // `grep -r` opens every file it reaches, so an OPEN that asks for no
-    // write has to leave the prepared listings in place. One that may write
+    // A recursive search opens every file it reaches, so an OPEN that asks for
+    // no write has to leave the prepared listings in place. One that may write
     // still drops them.
     #[test]
     fn only_an_open_for_writing_drops_the_prepared_listings() {
@@ -817,9 +830,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // A wide directory a worker prepares shares the queue with the siblings
-    // the guest lists after it. Its subdirectories take half the queue at
-    // most, so the siblings queued before it stay.
+    // A wide directory a worker prepares shares the queue with the siblings the
+    // guest lists after it. Its subdirectories take half the queue at most, so
+    // the siblings queued before it stay.
     #[test]
     fn wide_directory_leaves_its_siblings_queued() {
         let (dir, dev) = fixture_with_access(true);
@@ -858,8 +871,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // A wide directory a worker prepares queues only its first
-    // subdirectories, so it cannot push the guest's next pages off the queue.
+    // A wide directory a worker prepares queues only its first subdirectories,
+    // so it cannot push the guest's next pages off the queue.
     #[test]
     fn worker_queues_the_first_subdirectories_of_a_wide_directory() {
         let (dir, dev) = fixture_with_access(true);
@@ -936,9 +949,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // A taken listing left in `order` grew it by one path per directory
-    // walked, and a later eviction by that stale entry dropped a newer
-    // listing of the same directory out of turn.
+    // A taken listing left in `order` would grow it by one path per directory
+    // walked, and an eviction by that stale entry would drop a newer listing of
+    // the same directory out of turn.
     #[test]
     fn taking_a_prepared_listing_leaves_nothing_behind() {
         let (dir, dev) = fixture_with_access(true);
@@ -954,8 +967,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The serving thread reads the directory itself once it stops waiting,
-    // so the worker's late result must not stay cached.
+    // The serving thread reads the directory itself once it stops waiting, so
+    // the worker's late result must not stay cached.
     #[test]
     fn wait_that_times_out_marks_the_late_result_for_dropping() {
         let (dir, dev) = fixture_with_access(true);
@@ -976,10 +989,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // `boot` joins these threads after the guest stops, so the stop handle
-    // alone has to end them, with the device still alive. That `boot` stops
-    // them without taking the device lock is its ordering, which a unit test
-    // cannot see.
+    // The I/O threads' stop joins these threads after the guest stops, so the
+    // stop handle alone has to end them, with the device still alive.
     #[test]
     fn readahead_workers_exit_through_the_stop_handle() {
         let (dir, dev) = fixture_with_cache(true, CachePolicy::None);
@@ -998,8 +1009,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // `boot` gives the workers a deadline after the guest powers off, so one
-    // in the middle of a large directory has to leave it at the next entry.
+    // The I/O threads' stop gives the workers a deadline after the guest powers
+    // off, so one in the middle of a large directory has to leave it at the
+    // next entry.
     #[test]
     fn prepare_dir_leaves_a_directory_when_told_to_stop() {
         let (dir, _dev) = fixture_with_access(true);

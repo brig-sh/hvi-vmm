@@ -28,55 +28,57 @@ use super::{host, Server};
 ///
 /// # Why descriptors rather than paths
 ///
-/// Resolving a path string asks the host to interpret names that mean
-/// something in the guest. An absolute symlink inside a container rootfs --
-/// `/usr/lib/ssl/certs -> /etc/ssl/certs` -- names the guest's `/etc`, and
-/// the host reads the same bytes as its own. Refusing what that resolves to
-/// refuses ordinary guest paths, which is what broke booting a stock image
-/// and what #40 removed.
+/// Resolving a path string asks the host to interpret names that mean something
+/// in the guest. An absolute symlink inside a container rootfs, such as
+/// `/usr/lib/ssl/certs -> /etc/ssl/certs`, names the guest's `/etc`, and the
+/// host reads the same bytes as its own. Refusing what that resolves to refuses
+/// ordinary guest paths.
 ///
 /// Descending by descriptor asks no such question. Each component is opened
-/// relative to the one before it with `O_NOFOLLOW`, so a symlink cannot
-/// redirect the walk, and every descriptor here is reachable from the root by
-/// a chain of non-following opens. Containment stops being a check that can be
-/// wrong and becomes a property of how the descriptor was obtained.
+/// relative to the one before it with `O_NOFOLLOW`, and [`walk`](Self::walk)
+/// expands a symlink itself, inside the export. Every descriptor here is
+/// reachable from the root by a chain of non-following opens, so containment is
+/// a property of how the descriptor was obtained, not a check.
 ///
-/// It also closes a race the old check documented and could not fix: that one
-/// resolved a path and then let the syscall resolve it again, so anything
-/// host-side could swap a component in between.
+/// It also closes a race: a path resolved once and then resolved again by the
+/// syscall lets anything host-side swap a component in between.
 pub(super) struct DirCache {
-    /// The export root. Pinned: never evicted, and the origin of every walk.
+    /// The export root, never evicted and the origin of every walk.
     pub(super) root: OwnedFd,
     /// The descriptor for each cached path, with the order stamp that says
     /// which of its entries in `lru` is the live one.
     pub(super) open: HashMap<PathBuf, (OwnedFd, u64)>,
-    /// Off under `CachePolicy::None`, whose contract is that every lookup
-    /// reaches the host. Holding a descriptor would quietly break that: a
-    /// directory replaced host-side keeps the same path and gets a new inode,
-    /// and a kept descriptor still refers to the old one. With caching off
-    /// every resolution re-walks, so a host-side replacement is picked up on
-    /// the next request, which is what that policy promises.
+    /// Whether descriptors are cached, which is off under `CachePolicy::None`.
+    ///
+    /// That policy promises that every lookup reaches the host. A directory
+    /// replaced host-side keeps its path and gets a new inode, and a kept
+    /// descriptor still refers to the old one, so with caching off every
+    /// resolution walks again.
     caching: bool,
     /// The descriptor of the last directory resolved without caching, with its
     /// path, so a borrowed descriptor can still be handed out.
     scratch: Option<(PathBuf, OwnedFd)>,
-    /// Least-recently-used first, stamped with the order the entry was last
-    /// used at.
+    /// The cached paths, least recently used first, each stamped with the use
+    /// it records.
     ///
     /// A path appears once per use and the stale appearances are left behind,
     /// because removing one by value is a scan of the whole queue comparing
-    /// whole paths -- and this runs on every resolution the device makes, so
-    /// it was the most-walked loop in the device. Eviction drops the stamps
-    /// that no longer match, and the queue is compacted when they take it
-    /// over.
+    /// whole paths, on every resolution the device makes. Eviction skips the
+    /// stamps that no longer match, and the queue is compacted when they take
+    /// it over.
     lru: VecDeque<(PathBuf, u64)>,
-    /// Counts uses, so an entry's newest appearance in `lru` can be told from
-    /// the ones it has left behind.
+    /// The use counter, so an entry's newest appearance in `lru` can be told
+    /// from the ones it has left behind.
     ticks: u64,
+    /// The most descriptors `open` holds.
     pub(super) limit: usize,
 }
 
 impl DirCache {
+    /// Returns an empty cache rooted at `root` that holds at most `limit`
+    /// descriptors, and at least one.
+    ///
+    /// The cache holds nothing when `caching` is not set.
     pub(super) fn new(root: &Path, limit: usize, caching: bool) -> io::Result<Self> {
         let root = host::open_dir_nofollow_at(None, root.as_os_str().as_bytes())
             .map_err(io::Error::from_raw_os_error)?;
@@ -94,10 +96,8 @@ impl DirCache {
     /// Returns a descriptor for the directory at `relative`, a path below the
     /// export root.
     ///
-    /// Keyed by that path rather than by node id, which is what the first
-    /// caller wanted: a lookup needs its *parent's* descriptor, and a child
-    /// node does not know its parent's id. Paths also invalidate naturally,
-    /// since a rename is exactly what changes them.
+    /// Keyed by path rather than by node id, because a lookup needs its
+    /// *parent's* descriptor, and a child node does not know its parent's id.
     ///
     /// A full cache replaces its least recently used entry, so it holds no more
     /// than before. Below its bound a new entry is one more descriptor, and
@@ -143,8 +143,8 @@ impl DirCache {
         Ok(self.keep_walked(relative, fd))
     }
 
-    /// Keeps `fd`, walked to the directory at `relative`, in `scratch` for the
-    /// rest of the request.
+    /// Keeps `fd`, walked to the directory at `relative`, in `scratch` until
+    /// the next walk that misses the cache, or the end of the request.
     ///
     /// Returns a borrow of it.
     fn keep_walked(&mut self, relative: &Path, fd: OwnedFd) -> BorrowedFd<'_> {
@@ -160,34 +160,32 @@ impl DirCache {
         }
     }
 
-    /// Opens each component in turn, resolving symlinks inside the export's
-    /// own namespace.
+    /// Opens the directory at `relative` one component at a time, resolving
+    /// symlinks inside the export's own namespace.
     ///
     /// A symlink stored in a share names something the *guest* means, and the
-    /// guest sees the export as its root. `/etc/ssl/certs` therefore means
-    /// this export's `etc/ssl/certs`, not the host's `/etc` -- reading it the
-    /// host's way is what made the removed containment check refuse ordinary
-    /// container paths (#40).
+    /// guest sees the export as its root. `/etc/ssl/certs` therefore means this
+    /// export's `etc/ssl/certs`, not the host's `/etc`.
     ///
     /// Resolving them the guest's way is both correct and contained: an
     /// absolute target restarts at the export root, a relative one continues
-    /// from where it was found, and `..` cannot climb above the root because
-    /// there is nothing above it to climb to. No path leaves the share, so
-    /// nothing has to be checked afterwards to notice that it did.
+    /// from where it was found, and `..` at the root stays at the root. No path
+    /// leaves the share, so nothing has to be checked afterwards.
     ///
-    /// Every open is still `O_NOFOLLOW`. The kernel never follows anything on
-    /// this device's behalf; each hop is one this walk decided to take.
+    /// Every open is `O_NOFOLLOW`, so the host kernel follows no symlink. The
+    /// walk expands each one itself.
     pub(super) fn walk(&self, relative: &Path) -> Result<OwnedFd, i32> {
-        // Bounds the mutual recursion a pair of symlinks pointing at each
-        // other would otherwise be, and matches what a kernel reports for it.
+        // Bounds the expansions, so two symlinks that point at each other end
+        // in `ELOOP`, the error a kernel gives for a symlink loop.
         const MAX_EXPANSIONS: usize = 40;
 
         let mut pending: VecDeque<OsString> = VecDeque::new();
         for component in relative.components() {
             match component {
                 Component::Normal(name) => pending.push_back(name.to_owned()),
-                // The caller's path is built from the node map and should hold
-                // neither. A target's may, and is handled below.
+                // The caller builds the path from the node map, so it holds
+                // only names. A symlink target may hold `..` or a root, and the
+                // loop below handles those.
                 _ => return Err(EINVAL),
             }
         }
@@ -202,7 +200,8 @@ impl DirCache {
                 continue;
             }
             if name == ".." {
-                // Clamped at the root: the export is the guest's whole world.
+                // At the root this stays at the root, as `..` does at the
+                // guest's `/`.
                 resolved.pop();
                 parent = self.open_resolved(&resolved)?;
                 continue;
@@ -252,10 +251,11 @@ impl DirCache {
         parent.ok_or(EINVAL)
     }
 
-    /// Opens a chain of already-resolved component names from the root.
+    /// Opens the directory a chain of resolved component names leads to from
+    /// the root.
     ///
-    /// `None` for the empty chain, which is the root itself and is pinned
-    /// rather than reopened.
+    /// Returns `None` for the empty chain, which names the root. The root stays
+    /// open in `root` and is not opened again.
     fn open_resolved(&self, names: &[OsString]) -> Result<Option<OwnedFd>, i32> {
         let mut current: Option<OwnedFd> = None;
         for name in names {
@@ -268,6 +268,8 @@ impl DirCache {
         Ok(current)
     }
 
+    /// Marks the cached entry for `relative`, if there is one, as the most
+    /// recently used.
     pub(super) fn touch(&mut self, relative: &Path) {
         self.ticks += 1;
         let tick = self.ticks;
@@ -278,6 +280,8 @@ impl DirCache {
         self.compact_lru();
     }
 
+    /// Caches `fd` for `relative` as the most recently used entry, evicting
+    /// until the cache is below its limit.
     fn admit(&mut self, relative: PathBuf, fd: OwnedFd) {
         while self.open.len() >= self.limit {
             if !self.evict_one() {
@@ -290,16 +294,16 @@ impl DirCache {
         self.open.insert(relative, (fd, tick));
     }
 
-    /// Closes the least recently used descriptor. Returns whether one went.
+    /// Closes the least recently used descriptor.
+    ///
+    /// Returns `false` when the cache holds none.
     pub(super) fn evict_one(&mut self) -> bool {
         while let Some((path, tick)) = self.lru.pop_front() {
-            // An appearance the entry has since been used past is not its
-            // place in the order, so it says nothing about what to evict.
+            // The entry was used again after this appearance, so this one is
+            // stale.
             if self.open.get(&path).map(|entry| entry.1) != Some(tick) {
                 continue;
             }
-            // Dropping the descriptor closes it, which is the whole point of
-            // the bound.
             drop(self.open.remove(&path));
             return true;
         }
@@ -314,9 +318,11 @@ impl DirCache {
         }
     }
 
-    /// Drops the appearances entries have been used past, once they outnumber
-    /// the live ones. Amortised: each compaction is paid for by the pushes
-    /// that made it necessary.
+    /// Drops the stale appearances from `lru` once it holds more than four per
+    /// cached entry.
+    ///
+    /// Each compaction is paid for by the pushes since the last one, so a push
+    /// costs a constant amount on average.
     fn compact_lru(&mut self) {
         if self.lru.len() <= 4 * self.open.len().max(1) {
             return;
@@ -330,11 +336,11 @@ impl DirCache {
 
     /// Drops the descriptor for `relative` and for everything beneath it.
     ///
-    /// A path and the inode behind it are not the same thing, and a mutation
-    /// is where they come apart: remove a directory and make another by the
-    /// same name and every descriptor cached under that name still refers to
-    /// the dead one. The subtree goes too, because removing or renaming a
-    /// directory takes its whole contents with it.
+    /// A mutation can keep a path and change the inode behind it: remove a
+    /// directory and make another by the same name, and a descriptor cached
+    /// under that name still refers to the removed one. The subtree goes too,
+    /// because removing or renaming a directory takes its whole contents with
+    /// it. A walk left in `scratch` below `relative` goes as well.
     pub(super) fn forget_subtree(&mut self, relative: &Path) {
         let doomed: Vec<PathBuf> = self
             .open
@@ -386,12 +392,10 @@ impl Server {
     /// Returns the descriptor of the directory at `relative`, a path below the
     /// export root.
     ///
-    /// The cache grows by a directory only while the VM's budget has room for
-    /// it, after closing a parked descriptor if the budget is spent. A request
-    /// that resolves a path must not take more than the budget allows, and a
-    /// walk needs no cache to work. Without room the directory replaces the
-    /// least recently used one. With none cached, it is resolved for this
-    /// request alone.
+    /// The cache grows by a directory only while the VM's descriptor budget has
+    /// room for it, which can mean closing a parked descriptor first. A walk
+    /// needs no cache, so a request that resolves a path takes no more than the
+    /// budget allows. [`DirCache::dir_fd`] says what happens without room.
     pub(super) fn dir_fd(&mut self, relative: &Path) -> Result<BorrowedFd<'_>, i32> {
         let held = self.exclusive_count();
         let (budget, own) = (&self.budget, &self.own);
@@ -420,8 +424,8 @@ mod tests {
     use super::super::testing::*;
     use super::*;
 
-    /// A tree to walk, returned with its own resolved root so the assertions
-    /// compare like with like on a macOS `/var` -> `/private/var` temp dir.
+    /// Returns a temporary export holding `usr/lib/ssl` and `etc`, by its
+    /// canonical path, and a cache rooted at it.
     fn dircache_fixture() -> (PathBuf, DirCache) {
         let dir = outside_path("dircache");
         fs::create_dir_all(dir.join("usr/lib/ssl")).unwrap();
@@ -431,7 +435,6 @@ mod tests {
         (dir, cache)
     }
 
-    /// The root is the origin of every walk and is never keyed or evicted.
     #[test]
     fn dircache_serves_the_root_without_walking() {
         let (dir, mut cache) = dircache_fixture();
@@ -441,7 +444,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A descriptor for a nested directory, and the second ask is a hit.
     #[test]
     fn dircache_walks_then_reuses() {
         let (dir, mut cache) = dircache_fixture();
@@ -462,19 +464,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A symlink naming somewhere outside cannot reach it.
-    ///
-    /// Not by refusing to follow -- the walk does follow, because a guest that
-    /// stores `include -> etc` means it -- but because the target is read the
-    /// way the guest means it. An absolute target names the guest's root,
-    /// which is this export, so a host path stored in a symlink resolves to
-    /// the same path *inside* the share and simply is not there.
-    ///
-    /// This test asserted ENOTDIR when the walk refused to follow anything.
-    /// That was a behaviour I reasoned into and it was wrong: hvi has always
-    /// followed directory symlinks on purpose, for the distro include trees
-    /// `child_path` documents. The property it was reaching for survives; the
-    /// mechanism and the errno are different.
+    // The walk follows a symlink, because a guest that stores `include -> etc`
+    // means it. An absolute target names the guest's root, which is this
+    // export, so a host path stored in a symlink resolves to the same path
+    // inside the share, where it is absent.
     #[test]
     fn dircache_cannot_walk_through_a_symlink_out_of_the_export() {
         let (dir, mut cache) = dircache_fixture();
@@ -510,8 +503,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// `..` is the component that would climb out of the export, so the walk
-    /// refuses it rather than trusting whoever built the path.
+    // A caller's path holds only names, so a `..` or a root in it is refused
+    // rather than resolved.
     #[test]
     fn dircache_refuses_a_parent_component() {
         let (dir, mut cache) = dircache_fixture();
@@ -553,8 +546,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// The bound is the reason this cannot spend the descriptor budget the
-    /// device already shares with open guest handles (#34).
+    // The bound keeps the cache from spending the descriptor budget it shares
+    // with open guest handles.
     #[test]
     fn dircache_holds_no_more_than_its_limit() {
         let dir = outside_path("dircache-bound");
@@ -575,8 +568,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Eviction is least-recently-used, so a directory kept warm survives a
-    /// sweep through colder ones.
     #[test]
     fn dircache_evicts_the_least_recently_used() {
         let dir = outside_path("dircache-lru");
@@ -596,7 +587,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// FORGET and the invalidating mutations need a way to drop a descriptor.
     #[test]
     fn dircache_forget_releases_the_descriptor() {
         let (dir, mut cache) = dircache_fixture();

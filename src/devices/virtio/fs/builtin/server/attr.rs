@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The attribute requests of the FUSE server, and the attributes the guest
-//! sees for a host file.
+//! The attribute requests of the FUSE server, and the attributes the guest sees
+//! for a host file.
 
 use std::ffi::{CStr, CString};
 use std::fs::{File, Permissions};
@@ -31,17 +31,20 @@ use super::wire::{get_u32, get_u64, put_i32, put_i64, put_u16, put_u32, put_u64}
 use super::Server;
 use crate::config::CachePolicy;
 
-// macOS cannot apply arbitrary Linux owners from an unprivileged VMM, and
-// applying a guest mode such as 0000 to the host inode would prevent the VMM
-// itself from serving later requests. Persist the guest-visible metadata in
-// private, no-follow xattrs while retaining host-owner access.
+/// Prefix of the attributes this device keeps for itself on host files.
 const HVI_XATTR_PREFIX: &[u8] = b"com.nofire.hvi.";
 
+/// Name of the attribute that holds the mode, uid and gid the guest sees for an
+/// entry.
+///
+/// macOS cannot apply arbitrary Linux owners from an unprivileged VMM, and
+/// applying a guest mode such as 0000 to the host inode would keep the VMM from
+/// serving later requests. The guest's values are kept here instead, and the
+/// host owner keeps its access.
 const HVI_XATTR_LINUX_ATTR: &[u8] = b"com.nofire.hvi.linux-attr";
 
-/// Prefix of the attributes macOS reads to decide how it treats a file, such
-/// as `com.apple.quarantine`, `com.apple.provenance` and
-/// `com.apple.FinderInfo`.
+/// Prefix of the attributes macOS reads to decide how it treats a file, such as
+/// `com.apple.quarantine`, `com.apple.provenance` and `com.apple.FinderInfo`.
 const HOST_XATTR_PREFIX: &[u8] = b"com.apple.";
 
 /// Length of the `HVI_XATTR_LINUX_ATTR` value: mode, uid and gid, each a
@@ -49,23 +52,21 @@ const HOST_XATTR_PREFIX: &[u8] = b"com.apple.";
 const GUEST_ATTR_LEN: usize = 12;
 
 /// Seconds a writable share's attribute and entry replies stay valid in the
-/// guest. The guest answers `stat` and `lookup` from its own cache for this
-/// long instead of sending a FUSE request per file, so a larger value cuts
-/// the request count on metadata-heavy walks. The cost is a wider window in
-/// which a change made on the host is invisible to the guest.
+/// guest.
 ///
-/// There is no single upstream number to match. libkrun's passthrough uses
-/// five seconds for every share. virtiofsd is one second under `--cache=auto`
-/// and a day under `--cache=always` and `--cache=metadata`. Five is the low
-/// end of that range and matches the other virtio-fs server that runs on
-/// macOS.
+/// The guest answers `stat` and `lookup` from its own cache for this long
+/// instead of sending a FUSE request per file, so a larger value cuts the
+/// request count on metadata-heavy walks. The cost is a wider window in which a
+/// change made on the host is invisible to the guest. Five seconds covers the
+/// repeated requests of one walk and keeps that window short.
 pub(super) const WRITABLE_CACHE_SECS: u64 = 5;
 
-/// The same for a read-only share. The guest cannot change what it sees, so
-/// the only thing that can make an entry stale is the host, and a minute is
-/// the window that buys. This covers entries and attributes, both of which
-/// name a file that exists; a name that does not is
-/// [`NEGATIVE_CACHE_SECS`].
+/// Seconds a read-only share's attribute and entry replies stay valid in the
+/// guest.
+///
+/// The guest cannot change a read-only share, so only the host can make an
+/// entry stale, and a minute bounds how long the guest misses that. A name that
+/// does not exist is cached for [`NEGATIVE_CACHE_SECS`] instead.
 pub(super) const READ_ONLY_CACHE_SECS: u64 = 60;
 
 /// Seconds the guest may remember that a name was missing.
@@ -73,15 +74,13 @@ pub(super) const READ_ONLY_CACHE_SECS: u64 = 60;
 /// Shorter than [`READ_ONLY_CACHE_SECS`], and the same on both share modes,
 /// because a cached absence fails differently from a cached presence. A stale
 /// positive entry corrects itself the moment the guest uses it: the open
-/// reaches this server and gets ENOENT. A stale negative dentry is answered
-/// by the guest kernel, so the open fails there and this server never hears
-/// about it until the entry expires.
+/// reaches this server and gets ENOENT. A stale negative dentry is answered by
+/// the guest kernel, so the open fails there and this server never hears about
+/// it until the entry expires.
 ///
-/// The read-only argument does not transfer either. A read-only share is one
-/// the guest cannot write, which is what makes a long positive validity safe
-/// -- but the host can still create the name, and on a read-only share the
-/// guest cannot create it itself and drop the dentry that way. The window is
-/// longest exactly where the guest has no way out of it.
+/// A read-only share does not make a long negative validity safe. The host can
+/// still create the name, and the guest cannot create it itself to drop the
+/// dentry.
 pub(super) const NEGATIVE_CACHE_SECS: u64 = WRITABLE_CACHE_SECS;
 
 const STATX_BASIC_STATS: u32 = 0x07ff;
@@ -90,11 +89,12 @@ const STATX_BTIME: u32 = 0x0800;
 
 /// Wire size of `struct fuse_attr`: six 64-bit fields and ten 32-bit ones.
 ///
-/// Only a reply with no inode to describe needs this, to pad out a block it
-/// has nothing to fill. `fuse_attr_len_matches_put_attr` holds it to what
+/// Only a reply with no inode to describe needs this, to pad out a block it has
+/// nothing to fill. `fuse_attr_len_matches_put_attr` holds it to what
 /// [`put_attr`] writes.
 pub(super) const FUSE_ATTR_LEN: usize = 6 * 8 + 10 * 4;
 
+/// The mode, uid and gid the guest sees for an entry.
 #[derive(Clone, Copy)]
 pub(super) struct GuestAttr {
     mode: u32,
@@ -104,17 +104,16 @@ pub(super) struct GuestAttr {
 
 /// The guest-side identity the host user is presented as, in one export.
 ///
-/// Everything the host user owns appears inside the guest as this uid/gid, and
-/// the guest writing as it maps back. Zero -- the default -- makes the person
-/// running hvi root in the guest, which is what a guest whose workload runs as
-/// root needs.
+/// Everything the host user owns appears inside the guest as this uid and gid,
+/// and the guest's writes as them map back to the host user. The default of
+/// zero makes the user running hvi root in the guest, which suits a guest whose
+/// workload runs as root.
 ///
-/// It is configurable because that default silently locks out every guest that
-/// does *not* run as root. Such a guest sees a home directory owned by a root
-/// it is not, and the guest kernel refuses the write before the request ever
-/// reaches this file server -- so the failure is a bare EACCES with nothing
-/// pointing at the mapping that caused it. Point these at the uid the workload
-/// runs as and the files belong to it.
+/// A guest whose workload does not run as root then sees a home directory owned
+/// by a root it is not. The guest kernel refuses its writes before any request
+/// reaches this server, so the failure is a bare EACCES that does not point at
+/// the mapping. With these set to the ids the workload runs as, the files
+/// belong to it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GuestIds {
     /// The guest uid the host user's files belong to.
@@ -143,20 +142,18 @@ impl Server {
             match self.stat_path(&path) {
                 Ok(meta) => (path, meta),
                 // The file was unlinked on the host while the guest holds it
-                // open. FUSE names the inode, this server resolves it by
-                // path, and the path is gone -- so once the attribute
-                // validity expires, `fstat` on the open descriptor fails
-                // while `read` on the same descriptor keeps working. The
-                // kernel does not always set FUSE_GETATTR_FH, so the handle
-                // has to be found here.
+                // open. FUSE names the inode, this server resolves it by path,
+                // and the path is gone. Once the attribute validity expires,
+                // `fstat` on the open descriptor would fail while `read` on the
+                // same descriptor keeps working. The kernel does not always set
+                // FUSE_GETATTR_FH, so the handle has to be found here.
                 //
-                // ENOENT only. Every other stat error is about the path
-                // rather than about the file's absence -- EACCES on a
-                // directory whose mode changed, ENOTDIR, ELOOP, EIO -- and
-                // answering those from a descriptor would report success for
-                // a path the guest genuinely cannot reach. A guest-side
-                // unlink never arrives here at all: it empties `paths`, and
-                // the `is_orphan` branch above takes it first.
+                // Only ENOENT is answered here. Every other stat error is about
+                // the path, not about the file's absence: EACCES on a directory
+                // whose mode changed, ENOTDIR, ELOOP, EIO. Answering those from
+                // a descriptor would report success for a path the guest cannot
+                // reach. A guest-side unlink never arrives here: it empties
+                // `paths`, and the `is_orphan` branch above takes it.
                 Err(ENOENT) => {
                     let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
                     let meta = Stat::of_file(&handle.file)?;
@@ -171,10 +168,9 @@ impl Server {
     pub(super) fn setattr(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
         self.require_writable()?;
         let valid = get_u32(input, 0).ok_or(EINVAL)?;
-        // A socket's attributes live in this device, so a chmod or chown of
-        // one updates the record instead of reaching for a file that is not
-        // there. This is not academic: a program may refuse to use a socket
-        // whose directory or mode is not what it left it as.
+        // A socket's attributes live in this device, so a chmod or chown of one
+        // updates the record, since there is no host file. A program may refuse
+        // to use a socket whose directory or mode is not what it left it as.
         if let Some((path, mut socket)) = self.socket_at(node) {
             if valid & FATTR_MODE != 0 {
                 let mode = get_u32(input, 68).ok_or(EINVAL)?;
@@ -243,11 +239,10 @@ impl Server {
         } else {
             None
         };
-        // Resolved here, and owned rather than borrowed, because `handle`
-        // below holds a borrow of `self.handles` for the rest of the function
-        // and the borrowed descriptor form needs `&mut self`. One duplicate on
-        // the path that has no file handle, rather than a second lifetime
-        // threaded through everything that follows.
+        // Resolved here, and owned rather than borrowed, because `handle` below
+        // holds a borrow of `self.handles` for the rest of the function and the
+        // borrowed descriptor form needs `&mut self`. The cost is one duplicate
+        // descriptor when the request has no file handle.
         let entry = match path.as_deref() {
             Some(target) => {
                 let relative = self.relative_path(target)?;
@@ -323,15 +318,14 @@ impl Server {
                 new_mode &= !0o6000;
             }
             if !current_meta.is_symlink() {
-                // The host copy of a setuid or setgid bit is left exactly
-                // as found. The guest-visible mode lives in the private
-                // xattr, so the host bit carries no meaning here, and an
-                // image unpacked with its setuid bits intact (every
-                // /usr/bin/passwd, su and sudo) has them on the host.
-                // Clearing such a bit is a distinct seatbelt operation,
-                // file-write-setugid, which the sandbox profile does not
-                // grant: fchmodat fails with EPERM and every chmod the
-                // guest makes on the file fails with it, dpkg's
+                // The host copy of a setuid or setgid bit is left exactly as
+                // found. The guest-visible mode lives in the private xattr, so
+                // the host bit carries no meaning here, and an image unpacked
+                // with its setuid bits intact (every /usr/bin/passwd, su and
+                // sudo) has them on the host. Clearing such a bit is a distinct
+                // seatbelt operation, file-write-setugid, which the sandbox
+                // profile does not grant: fchmodat fails with EPERM and every
+                // chmod the guest makes on the file fails with it, dpkg's
                 // chmod-before-unlink of the old binary included.
                 let host_mode = host::creation_mode(new_mode, current_meta.is_dir())
                     | (current_meta.mode() & 0o6000);
@@ -361,8 +355,8 @@ impl Server {
         }
 
         // Clone the path out from under `handle` (rather than keep borrowing
-        // it) so the borrow of `self.handles` ends here, before the `&mut
-        // self` calls below that invalidate the cache and build the reply.
+        // it) so the borrow of `self.handles` ends here, before the `&mut self`
+        // calls below that invalidate the cache and build the reply.
         let (final_path, meta) = if let Some(handle) = handle {
             (handle.path.clone(), Stat::of_file(&handle.file)?)
         } else {
@@ -386,12 +380,12 @@ impl Server {
             let meta = Stat::of_file(&handle.file)?;
             (Some(handle.path.clone()), meta)
         } else if self.is_orphan(node) {
-            // Same as GETATTR: init advertises minor 39, so the guest sends
-            // STATX rather than GETATTR whenever the requested mask reaches
-            // past the basic stats -- GNU `stat`, Rust's `File::metadata`,
-            // anything asking for STATX_BTIME. Without this an unlinked-but-
-            // open file answers `fstat` and fails `statx` on the same
-            // descriptor.
+            // STATX needs the same branch as GETATTR. INIT advertises a minor
+            // version with STATX, so the guest sends STATX whenever the
+            // requested mask reaches past the basic stats, as GNU `stat` and
+            // Rust's `File::metadata` do by asking for STATX_BTIME. Without
+            // this branch an unlinked-but-open file answers `fstat` and fails
+            // `statx` on the same descriptor.
             let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
             let meta = Stat::of_file(&handle.file)?;
             (Some(handle.path.clone()), meta)
@@ -406,6 +400,7 @@ impl Server {
     }
 
     pub(super) fn statfs(&self) -> Result<Vec<u8>, i32> {
+        // SAFETY: `statvfs` is plain data, for which all zeroes is valid.
         let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
         // The root descriptor rather than the root path: the answer is about
         // the filesystem the export is on, and the descriptor names it without
@@ -435,12 +430,12 @@ impl Server {
 
     pub(super) fn access(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
         let mask = get_u32(input, 0).ok_or(EINVAL)?;
-        // Existence only, as before: the guest's own permission model is
+        // Only existence is checked: the guest's own permission model is
         // carried in the private xattr, not in the host's bits.
         //
-        // The export root has no final component to name, and it exists by
-        // construction -- the constructor opened it. Everything else is asked
-        // through its parent's descriptor.
+        // The export root has no final component to name, and it exists because
+        // the constructor opened it. Everything else is asked through its
+        // parent's descriptor.
         if !self.node_relative_path(node)?.as_os_str().is_empty() {
             let (dirfd, name) = self.node_entry(node)?;
             host::exists_at(dirfd, &name)?;
@@ -511,6 +506,8 @@ impl Server {
         Ok(Vec::new())
     }
 
+    /// Returns the seconds an entry or attribute reply stays valid in the
+    /// guest.
     pub(super) fn cache_seconds(&self) -> u64 {
         if self.cache_policy == CachePolicy::None {
             0
@@ -524,17 +521,14 @@ impl Server {
     /// Returns the seconds a reply saying a name is missing stays valid in the
     /// guest.
     ///
-    /// Capped at [`NEGATIVE_CACHE_SECS`] on both share modes. `None` disables
-    /// it, as it disables every other timeout.
+    /// Capped at [`NEGATIVE_CACHE_SECS`] on both share modes.
+    /// [`CachePolicy::None`] makes it zero, as it does every other timeout.
     pub(super) fn negative_cache_seconds(&self) -> u64 {
         self.cache_seconds().min(NEGATIVE_CACHE_SECS)
     }
 
-    /// Returns the attribute reply for `node`.
-    ///
-    /// Every caller already resolved `path` for the stat that produced
-    /// `meta`, so taking it here instead of re-resolving through `node_path`
-    /// saves a stat and reports the path `meta` was read from.
+    /// Returns the attribute reply for `node`, whose host attributes are
+    /// `meta`.
     fn attr_out(&mut self, node: u64, path: &Path, meta: &Stat) -> Vec<u8> {
         let cache_seconds = self.cache_seconds();
         let guest = self.guest_attr(node, Some(path), meta);
@@ -547,20 +541,19 @@ impl Server {
         entry_out(node, meta, cache_seconds, guest)
     }
 
-    /// Cached `com.nofire.hvi.linux-attr` lookup. A getxattr call costs one
-    /// syscall on a miss and two on a hit (size probe then read), and this is
-    /// asked for on every attribute reply -- caching it on the `Node` turns
-    /// that into at most one syscall for the node's whole cached lifetime.
-    /// The mode's file-type bits still always come from the live `meta`, only
-    /// the permission bits and uid/gid are cached.
+    /// Returns the mode, uid and gid the guest sees for `node`.
+    ///
+    /// They come from the node's [`HVI_XATTR_LINUX_ATTR`], or from `meta` when
+    /// it has none. The attribute is read once and cached on the node, since
+    /// every attribute reply asks for it. The file-type bits of the mode always
+    /// come from `meta`.
     fn guest_attr(&mut self, node: u64, path: Option<&Path>, meta: &Stat) -> GuestAttr {
         if path.is_some() {
             let stored = match self.nodes.get(&node).map(|n| n.guest_attr) {
                 Some(Some(cached)) => cached,
                 _ => {
-                    // A miss opens the entry. The cache is what keeps this off
-                    // the hot path: one open per node the first time it is
-                    // seen, in place of the getxattr this replaces.
+                    // A miss opens the entry. The result is cached, so that
+                    // happens once per node.
                     let stored = self
                         .open_node(node)
                         .ok()
@@ -583,11 +576,11 @@ impl Server {
         }
     }
 
-    /// Drops a node's cached guest attribute after this module writes
-    /// `HVI_XATTR_LINUX_ATTR` or otherwise changes what it reports for that
-    /// node, so the next attribute reply re-reads it instead of serving the
-    /// value from before the change. A no-op on Linux, where the field is
-    /// never populated.
+    /// Drops the cached guest attribute of `node`, so the next attribute reply
+    /// reads it again.
+    ///
+    /// A caller that writes the node's [`HVI_XATTR_LINUX_ATTR`] has to call
+    /// this after.
     pub(super) fn invalidate_guest_attr(&mut self, node: u64) {
         if let Some(n) = self.nodes.get_mut(&node) {
             n.guest_attr = None;
@@ -595,11 +588,11 @@ impl Server {
     }
 }
 
-/// The attribute block for a socket this device holds rather than the host.
+/// Writes the attribute block of a socket this device holds rather than the
+/// host.
 ///
-/// Everything a socket inode has is in `SocketNode`; there is no `Metadata` to
-/// read because there is no file. Sizes and timestamps are zero, which is what
-/// a freshly bound socket looks like anyway, and nothing consults them.
+/// Everything a socket inode has is in [`SocketNode`], since there is no host
+/// file to stat. Its size and block count are zero.
 fn put_socket_attr(out: &mut Vec<u8>, node: u64, socket: SocketNode) {
     let (secs, nsecs) = socket.time;
     put_u64(out, node);
@@ -620,12 +613,11 @@ fn put_socket_attr(out: &mut Vec<u8>, node: u64, socket: SocketNode) {
     put_u32(out, 0);
 }
 
-/// Returns the reply for a name that does not exist, valid for
-/// `cache_seconds`.
+/// Returns the reply for a name that does not exist, valid for `cache_seconds`.
 ///
 /// A nodeid of zero is how FUSE spells "no such entry" in a reply the guest is
-/// allowed to cache. The attribute block is present because the wire format
-/// has a fixed size, and zero because there is no inode to describe.
+/// allowed to cache. The attribute block is present because the wire format has
+/// a fixed size, and zero because there is no inode to describe.
 pub(super) fn negative_entry_out(cache_seconds: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
     put_entry_head(&mut out, 0, 0, cache_seconds, 0);
@@ -635,11 +627,10 @@ pub(super) fn negative_entry_out(cache_seconds: u64) -> Vec<u8> {
 
 pub(super) fn socket_entry_out(node: u64, socket: SocketNode) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
-    // No entry/attribute caching. The guest kernel is the only thing that can
-    // tell us a socket has gone, and it does that with UNLINK, so there is
-    // nothing to rediscover by expiring the entry -- but a zero timeout keeps
-    // the guest asking us rather than trusting a cached negative if a lookup
-    // and an unlink race.
+    // The guest caches neither the entry nor its attributes. Only the guest
+    // removes a socket, with UNLINK, so expiring the entry finds nothing new. A
+    // zero timeout still keeps the guest asking this server, not trusting a
+    // cached negative, when a lookup and an unlink race.
     put_entry_head(&mut out, node, 1, 0, 0);
     put_socket_attr(&mut out, node, socket);
     out
@@ -665,8 +656,8 @@ pub(super) fn attr_out(node: u64, meta: &Stat, cache_seconds: u64, guest: GuestA
 
 /// Writes the fields every `fuse_entry_out` carries ahead of its attributes.
 ///
-/// The three replies that use it differ only in what follows and in the
-/// validity they claim, so the layout is written once here.
+/// The replies that use it differ only in what follows and in the validity they
+/// claim, so the layout is written once here.
 fn put_entry_head(
     out: &mut Vec<u8>,
     node: u64,
@@ -689,6 +680,8 @@ fn entry_out(node: u64, meta: &Stat, cache_seconds: u64, guest: GuestAttr) -> Ve
     out
 }
 
+/// Sets the guest's `mode` and the requester's uid and gid on the new entry
+/// `name`.
 pub(super) fn initialize_guest_metadata(
     dirfd: BorrowedFd<'_>,
     name: &CStr,
@@ -711,6 +704,7 @@ pub(super) fn initialize_guest_metadata(
     )
 }
 
+/// Clears the set-user-ID and set-group-ID bits the guest sees on `file`.
 pub(super) fn clear_suid_sgid(_path: &Path, file: &File, ids: GuestIds) -> Result<(), i32> {
     // The open file is the entry, so its own descriptor answers this without
     // naming anything.
@@ -725,15 +719,15 @@ pub(super) fn clear_suid_sgid(_path: &Path, file: &File, ids: GuestIds) -> Resul
 
 /// Returns whether `name` starts with `prefix`, ignoring ASCII case.
 ///
-/// On a volume that folds case in attribute names, another spelling of a
-/// gated name would reach the same attribute.
+/// On a volume that folds case in attribute names, another spelling of a gated
+/// name would reach the same attribute.
 fn has_prefix_ignore_case(name: &[u8], prefix: &[u8]) -> bool {
     name.get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-/// Returns whether `name` is under [`HVI_XATTR_PREFIX`], the record that
-/// holds the guest's mode, uid and gid.
+/// Returns whether `name` is under [`HVI_XATTR_PREFIX`], the prefix of this
+/// device's own attributes.
 fn is_private_xattr(name: &[u8]) -> bool {
     has_prefix_ignore_case(name, HVI_XATTR_PREFIX)
 }
@@ -743,8 +737,8 @@ fn is_private_xattr(name: &[u8]) -> bool {
 /// The guest does not see these names. Gatekeeper and LaunchServices act on
 /// them when the operator opens a file, so a guest that adds or removes one
 /// changes how the host treats that file. SETXATTR, GETXATTR and REMOVEXATTR
-/// answer EOPNOTSUPP, as a Linux filesystem does for a namespace it lacks,
-/// and LISTXATTR leaves them out.
+/// answer EOPNOTSUPP, as a Linux filesystem does for a namespace it lacks, and
+/// LISTXATTR leaves them out.
 fn is_host_xattr(name: &[u8]) -> bool {
     has_prefix_ignore_case(name, HOST_XATTR_PREFIX)
 }
@@ -762,6 +756,7 @@ fn filter_hidden_xattrs(value: Vec<u8>) -> Vec<u8> {
     filtered
 }
 
+/// Writes `guest` to the [`HVI_XATTR_LINUX_ATTR`] of the entry `fd` names.
 fn set_guest_attr(fd: BorrowedFd<'_>, guest: GuestAttr) -> Result<(), i32> {
     let mut value = [0u8; GUEST_ATTR_LEN];
     value[0..4].copy_from_slice(&(guest.mode & 0o177777).to_le_bytes());
@@ -770,11 +765,13 @@ fn set_guest_attr(fd: BorrowedFd<'_>, guest: GuestAttr) -> Result<(), i32> {
     host::fsetxattr(fd, HVI_XATTR_LINUX_ATTR, &value, 0)
 }
 
+/// Returns the [`HVI_XATTR_LINUX_ATTR`] of the entry `fd` names, or `None` when
+/// it has none this device wrote.
 pub(super) fn stored_guest_attr(fd: BorrowedFd<'_>) -> Option<GuestAttr> {
     let name = host::xattr_name(HVI_XATTR_LINUX_ATTR).ok()?;
     // A buffer of the value's length reads it in one call. The general form
-    // asks the host for the length first and then reads, which is two calls
-    // per entry the node table has not seen.
+    // asks the host for the length first and then reads, which is two calls per
+    // entry the node table has not seen.
     let mut value = [0u8; GUEST_ATTR_LEN];
     // SAFETY: `fd` is open for the call, `name` is NUL-terminated, and the
     // buffer's length is passed alongside it.
@@ -807,6 +804,8 @@ fn decode_guest_attr(value: &[u8]) -> Option<GuestAttr> {
     })
 }
 
+/// Returns the mode, uid and gid the guest sees for the entry that `meta`
+/// describes, from the private attribute of `fd` when it has one.
 pub(super) fn guest_attr(fd: Option<BorrowedFd<'_>>, meta: &Stat, ids: GuestIds) -> GuestAttr {
     if let Some(fd) = fd {
         if let Some(mut guest) = stored_guest_attr(fd) {
@@ -823,6 +822,7 @@ pub(super) fn guest_attr(fd: Option<BorrowedFd<'_>>, meta: &Stat, ids: GuestIds)
 }
 
 fn host_uid_to_guest(uid: u32, ids: GuestIds) -> u32 {
+    // SAFETY: `geteuid` takes no pointer and cannot fail.
     if uid == unsafe { libc::geteuid() } {
         ids.uid
     } else {
@@ -831,6 +831,7 @@ fn host_uid_to_guest(uid: u32, ids: GuestIds) -> u32 {
 }
 
 fn host_gid_to_guest(gid: u32, ids: GuestIds) -> u32 {
+    // SAFETY: `getegid` takes no pointer and cannot fail.
     if gid == unsafe { libc::getegid() } {
         ids.gid
     } else {
@@ -883,6 +884,8 @@ fn fuse_times(
     ])
 }
 
+/// Returns the reply to a GETXATTR or LISTXATTR for `value`, or only its size
+/// when `requested` is zero.
 fn xattr_response(requested: usize, value: Vec<u8>) -> Result<Vec<u8>, i32> {
     if requested == 0 {
         let len = u32::try_from(value.len()).map_err(|_| EFBIG)?;
@@ -1001,8 +1004,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The negative reply pads an attribute block it has nothing to fill, so
-    // the padding has to stay the size of the block `put_attr` writes.
+    // The negative reply pads an attribute block it has nothing to fill, so the
+    // padding has to stay the size of the block `put_attr` writes.
     #[test]
     fn fuse_attr_len_matches_put_attr() {
         let mut written = Vec::new();
@@ -1034,13 +1037,8 @@ mod tests {
         );
     }
 
-    /// The guest's own uid, gid and mode survive a round trip now that the
-    /// private attribute travels by descriptor.
-    ///
-    /// This is the attribute that decides what a guest sees as ownership, so a
-    /// wrong answer here reads as a permissions problem rather than a crash --
-    /// the kind of thing a boot test notices late and a unit test should
-    /// notice first.
+    // The private attribute decides what the guest sees as ownership, so a
+    // wrong answer reads as a permissions problem rather than a crash.
     #[test]
     fn the_guests_ownership_survives_a_descriptor_round_trip() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1083,13 +1081,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A symlink's own extended attributes, by descriptor.
-    ///
-    /// The plan in #30 expected this one to stay path-based: `O_NOFOLLOW`
-    /// refuses to open a symlink, so there seemed to be no descriptor to work
-    /// from. macOS has `O_SYMLINK`, which opens the link itself, and that
-    /// closes the gap the plan left open. The attribute must land on the link
-    /// rather than on the file it names, which is the whole point.
+    // `O_NOFOLLOW` refuses to open a symlink, and macOS has `O_SYMLINK` to open
+    // the link itself. The attribute must land on the link, not on the file it
+    // names.
     #[test]
     fn a_symlink_carries_its_own_xattrs_through_a_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1124,8 +1118,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// The private attribute stays hidden, and stays unwritable, now that the
-    /// handlers reach the host through a descriptor.
+    // The guest can neither write the private attribute nor list it.
     #[test]
     fn the_private_xattr_is_still_hidden_from_the_guest() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1175,9 +1168,9 @@ mod tests {
         assert!(!is_host_xattr(b"user.com.apple.x"));
     }
 
-    // Gatekeeper decides from the quarantine attribute whether to assess a
-    // file the operator opens. A guest that strips it from a downloaded file,
-    // or plants it on another, changes how the host treats that file.
+    // Gatekeeper decides from the quarantine attribute whether to assess a file
+    // the operator opens. A guest that strips it from a downloaded file, or
+    // plants it on another, changes how the host treats that file.
     #[test]
     fn guest_cannot_strip_or_plant_host_quarantine() {
         const QUARANTINE: &[u8] = b"com.apple.quarantine";
@@ -1262,9 +1255,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// SETATTR and MKNOD below a directory symlink, which is where the last
-    /// stage of this work broke every other mutation without the suite
-    /// noticing. Covered here before the same thing can happen again.
     #[test]
     fn setattr_and_mknod_work_below_a_directory_symlink() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1305,8 +1295,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// SETATTR must not follow a symlink when it changes a mode: the link's
-    /// own bits are the target, never those of whatever it names.
     #[test]
     fn setattr_chmod_does_not_follow_a_symlink() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1328,8 +1316,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The identity used to be one per process, so two exports could not give
-    // the host user's files two different owners.
     #[test]
     fn each_export_reports_the_host_users_files_as_its_own_guest_ids() {
         let (_mapped_dir, mut mapped) = fixture_with_access(true);
@@ -1348,15 +1334,9 @@ mod tests {
         }
     }
 
-    /// Attaching a previously unseen path to an inode we already know must
-    /// drop that node's cached guest attribute.
-    ///
-    /// That happens for a new hard link, and -- the case that actually
-    /// corrupts -- when the host reuses an inode number for a freshly created
-    /// file while the guest still holds a lookup reference to the unlinked
-    /// one. Before the cache every attribute reply re-read the xattr, so a
-    /// stale value was not representable; the cache makes it possible, and
-    /// this pins the invalidation that prevents it.
+    // A new hard link attaches a new path to a known inode. So does a host that
+    // reuses an inode number for a new file while the guest still holds a
+    // lookup of the unlinked one, and then the cached value is wrong.
     #[test]
     fn a_new_path_for_a_known_inode_drops_the_cached_guest_attribute() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1369,10 +1349,8 @@ mod tests {
         assert_eq!(get_u32(&out, 4), Some(0));
         assert_eq!(get_u32(&out, OUT_HEADER_LEN + 16 + 68), Some(0));
 
-        // Write the xattr behind the device's back, standing in for what a
-        // creation into a reused inode would leave on disk.
-        // Opened directly rather than through the device, which is the point:
-        // this stands in for something changing the attribute behind its back.
+        // Write the attribute directly, not through the device, as a file
+        // created into a reused inode would leave it.
         let behind_its_back = File::open(dir.join("etc/issue")).unwrap();
         set_guest_attr(
             behind_its_back.as_fd(),
@@ -1384,12 +1362,12 @@ mod tests {
         )
         .unwrap();
 
-        // Still the cached answer: serving the memoised miss is the whole
-        // point, and nothing has told us the inode changed identity yet.
+        // The reply is still the cached one, since nothing has shown the device
+        // that the inode changed.
         let out = dev.handle_fuse(&request(GETATTR, issue_node, &[0u8; 16]), 4096);
         assert_eq!(get_u32(&out, OUT_HEADER_LEN + 16 + 68), Some(0));
 
-        // A second name for the same inode is that signal.
+        // A second name for the same inode drops the cached value.
         let mut link = Vec::new();
         put_u64(&mut link, issue_node);
         link.extend_from_slice(b"alias\0");
@@ -1449,10 +1427,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The guest unlinks a file it holds open and, past the attribute
-    // validity, asks for its attributes by node id without a handle: the
-    // server answers through the open handle, and the node goes away with
-    // the FORGET once the guest is done with it.
+    // The guest unlinks a file it holds open and, past the attribute validity,
+    // asks for its attributes by node id without a handle: the server answers
+    // through the open handle, and the node goes away with the FORGET once the
+    // guest is done with it.
     #[test]
     fn getattr_after_unlink_answers_through_the_handle() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1495,7 +1473,7 @@ mod tests {
         let mut release = vec![0u8; 24];
         release[0..8].copy_from_slice(&fh.to_le_bytes());
         dev.handle_fuse(&request(RELEASE, issue_node, &release), 4096);
-        // FORGET with the two lookups the guest holds on the node.
+        // FORGET with every lookup the guest holds on the node.
         let lookups = dev
             .nodes
             .get(&issue_node)
@@ -1529,9 +1507,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The xattr handlers resolve through `open_node`, so the orphan fallback in
-    // the resolver is what makes all four of them work; one stands for the
-    // group.
+    // The xattr handlers resolve through `open_node`, whose orphan fallback
+    // serves every one of them.
     #[test]
     fn xattrs_on_an_orphan_answer_through_the_handle() {
         let (dir, mut dev, issue, _fh) = orphan_fixture();
@@ -1567,9 +1544,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The same resolver carries the cached guest attribute, so a SETATTR on
-    // an orphan must not write a negative into the node and then serve the
-    // host's ownership from it for the rest of the node's life.
+    // The same resolver carries the cached guest attribute, so a SETATTR on an
+    // orphan must not write a negative into the node and then serve the host's
+    // ownership from it for the rest of the node's life.
     #[test]
     fn setattr_on_an_orphan_keeps_the_guests_ownership() {
         let (dir, mut dev, issue, _fh) = orphan_fixture();
@@ -1582,10 +1559,9 @@ mod tests {
         let out = dev.handle_fuse(&request(SETATTR, issue, &chown), 4096);
         assert_eq!(get_u32(&out, 4), Some(0), "chown/chmod of an orphan");
 
-        // Truncating through the same node invalidates the cached attribute
-        // and rebuilds it. That rebuild used to resolve by path, fail, and
-        // store "no guest attribute" -- after which every reply reported the
-        // host's uid rather than the guest's.
+        // Truncating through the same node invalidates the cached attribute and
+        // rebuilds it. A rebuild that resolved by path would fail and cache no
+        // guest attribute, and every later reply would report the host's uid.
         let mut truncate = vec![0u8; 88];
         truncate[0..4].copy_from_slice(&FATTR_SIZE.to_le_bytes());
         truncate[16..24].copy_from_slice(&2u64.to_le_bytes());
@@ -1607,9 +1583,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// ACCESS had no test either, and the export root is the case most likely
-    /// to break: it has no final component to name, so it cannot be asked
-    /// through a parent descriptor and is answered from the root itself.
+    // The export root has no final component to name, so it cannot be asked
+    // through a parent descriptor and is answered from the root itself.
     #[test]
     fn access_answers_for_the_root_and_for_entries() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1635,8 +1610,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A node whose entry has been removed underneath the device answers
-    /// ENOENT rather than succeeding on a stale path.
     #[test]
     fn access_reports_a_vanished_entry() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1751,8 +1724,8 @@ mod tests {
         assert_eq!(get_u32(&out, 4), Some(0), "GETATTR of the root");
         let attr_ino = get_u64(&out, OUT_HEADER_LEN + 16).unwrap();
 
-        // `fuse_statx` carries the inode 64 bytes in, where `fuse_attr` has
-        // it at 16.
+        // `fuse_statx` carries the inode 64 bytes in, where `fuse_attr` has it
+        // at 16.
         let out = dev.handle_fuse(&request(STATX, FUSE_ROOT_ID, &[0u8; 16]), 4096);
         assert_eq!(get_u32(&out, 4), Some(0), "STATX of the root");
         let statx_ino = get_u64(&out, OUT_HEADER_LEN + 64).unwrap();
@@ -1762,8 +1735,8 @@ mod tests {
     }
 
     // A stat that fails for a reason other than "the file is gone" is the
-    // guest's answer. Serving it from a descriptor would report success for
-    // a path the guest genuinely cannot reach.
+    // guest's answer. Serving it from a descriptor would report success for a
+    // path the guest cannot reach.
     #[test]
     fn a_stat_error_that_is_not_enoent_is_not_masked_by_a_handle() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1777,10 +1750,10 @@ mod tests {
         fs::remove_file(dir.join("etc/issue")).unwrap();
         fs::remove_dir(dir.join("etc")).unwrap();
         fs::write(dir.join("etc"), b"not a directory\n").unwrap();
-        // The device is holding a descriptor for the directory that was
-        // there, and a cached descriptor answers without walking. Dropping it
-        // is what an eviction would do, and the walk below is then the one
-        // the guest's request really makes.
+        // The device is holding a descriptor for the directory that was there,
+        // and a cached descriptor answers without walking. Dropping it is what
+        // an eviction would do, and the walk below is then the one the guest's
+        // request really makes.
         dev.dirs.forget_subtree(Path::new("etc"));
         assert!(!dev.is_orphan(issue));
 
@@ -1797,7 +1770,7 @@ mod tests {
     }
 
     // A size change arrives with FATTR_SIZE and no FATTR_FH when the guest
-    // truncates through a path -- `truncate("/proc/self/fd/N")` -- and the
+    // truncates through a path, as `truncate("/proc/self/fd/N")` does, and the
     // size branch refuses a handle that was not opened for writing. Which
     // handle answers must not depend on hash-map order.
     #[test]
@@ -1805,8 +1778,8 @@ mod tests {
         let (dir, mut dev) = fixture_with_access(true);
         let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
         let issue = lookup_node(&mut dev, etc, b"issue");
-        // Five read-only handles around one writable one: without a
-        // preference the writable one is found roughly one time in six.
+        // Five read-only handles around one writable one: without a preference
+        // the writable one is found roughly one time in six.
         for _ in 0..4 {
             open_ro(&mut dev, issue);
         }
@@ -1859,6 +1832,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Returns `request(opcode, node, payload)` sent as `uid` and `gid`.
     fn request_as(opcode: u32, node: u64, payload: &[u8], uid: u32, gid: u32) -> Vec<u8> {
         let mut out = request(opcode, node, payload);
         out[24..28].copy_from_slice(&uid.to_le_bytes());

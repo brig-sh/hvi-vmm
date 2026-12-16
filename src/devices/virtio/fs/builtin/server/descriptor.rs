@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The file handles of the guest, and the host descriptors the server holds
-//! for them.
+//! The host descriptors the server holds for the guest, the budget they count
+//! against, and the descriptors it keeps after the guest closed them.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -33,7 +33,7 @@ use crate::LOG_PREFIX;
 ///
 /// They are its root, the two ends of the pipe that wakes its worker, a parent
 /// for each directory queued for readahead, two for each readahead worker while
-/// it opens a directory, four for the request being served, and two for the
+/// it prepares a directory, four for the request being served, and two for the
 /// slow request its worker runs meanwhile. A SETATTR that truncates a file by
 /// name holds four: the directory it walked to, a duplicate of it, the file,
 /// and the file opened for the truncate. A COPY_FILE_RANGE keeps its two files
@@ -44,31 +44,26 @@ pub(crate) const UNBUDGETED_DESCRIPTORS: usize =
 /// A host descriptor kept after the guest closed the file, so that the next
 /// open of the same node does not pay for another host open.
 ///
-/// A build opens the same files over and over: the macro workload's report has
-/// 726,175 OPENs over a tree of 87,101 files, and the host open is 8.4 us of
-/// the 10.6 us each one cost. What the guest closes is therefore parked here
-/// rather than closed, and handed back when the same node is opened again the
-/// same way.
-///
-/// The attributes are what the open would have been decided on. A host open
-/// consults the file's mode, owner and group; if all three still read the same
-/// and the name still leads to the same inode, the open the device is skipping
-/// would have succeeded and returned this descriptor.
+/// A build opens the same files over and over, and the host open is most of
+/// what an OPEN costs.
 struct Parked {
     file: File,
     /// The open flags this descriptor carries, masked to the ones that change
-    /// what reads and writes through it do. A descriptor is reused only for an
-    /// open that asks for exactly these.
+    /// what reads and writes through it do.
+    ///
+    /// A descriptor is reused only for an open that asks for exactly these.
     flags: u32,
+    /// The file's attributes as last read, which a reuse compares with what the
+    /// name leads to now.
     attrs: HandleAttrs,
-    /// The stamp of this entry's live appearance in `ParkedCache::order`.
+    /// The stamp of this entry's live appearance in [`ParkedCache::order`].
     tick: u64,
 }
 
 /// The descriptors one export keeps only for speed, which the guest closed and
 /// may open again.
 ///
-/// The cache is kept apart from the device, under a lock of its own, so another
+/// The cache is kept apart from the server, under a lock of its own, so another
 /// export of the same VM can close the descriptors when the VM's budget is
 /// spent. That lock is a leaf: nothing else is locked while it is held, so
 /// taking it from another export's request cannot deadlock against this
@@ -80,16 +75,13 @@ struct Parked {
 struct ParkedCache {
     /// The parked descriptors, by node.
     map: HashMap<u64, Parked>,
-    /// The park order, oldest first, which eviction takes from.
+    /// The nodes in park order, oldest first, each with the stamp it was pushed
+    /// at.
     ///
-    /// Each entry carries the stamp it was pushed at, as `DirCache::lru` does.
-    /// Entries are left behind when a descriptor is taken or dropped, because
-    /// removing one by value is a scan of the whole queue. Most of a build's
-    /// opens are served from here, and a scan of every parked entry on each of
-    /// them costs more than the host open it replaces. The stamp is what
-    /// separates a live entry from one the node has been parked past, so
-    /// eviction drops the stale ones rather than closing a descriptor that has
-    /// since been re-parked.
+    /// An entry whose stamp is not its node's [`Parked::tick`] is stale. Taking
+    /// or dropping a descriptor leaves its entry here, because removing one by
+    /// value scans the whole queue, and most of a build's opens are served from
+    /// this cache.
     order: VecDeque<(u64, u64)>,
     /// Stamp counter for `order`.
     ticks: u64,
@@ -98,8 +90,8 @@ struct ParkedCache {
     /// They are host descriptors like any other, so they count against the same
     /// budget as the guest's own handles rather than adding to it.
     limit: usize,
-    /// How many descriptors were evicted to make room since the device was
-    /// made, for the stop report.
+    /// How many descriptors were evicted to make room since the cache was made,
+    /// for the stop report.
     evictions: u64,
 }
 
@@ -189,11 +181,10 @@ impl ParkedCache {
             .collect()
     }
 
-    /// Drops the appearances nodes have been parked past, once they outnumber
-    /// the live ones.
+    /// Drops the stale entries of `order` once it holds more than four entries
+    /// for each parked descriptor.
     ///
-    /// Amortized, as `DirCache::compact_lru` is: each compaction is paid for by
-    /// the pushes that made it necessary.
+    /// Each compaction is then paid for by the pushes that made it necessary.
     fn compact(&mut self) {
         if self.order.len() <= 4 * self.map.len().max(1) {
             return;
@@ -488,18 +479,15 @@ impl Server {
     /// Closes half of every export's parked descriptors, or half of this
     /// export's cached directories when no export has a descriptor parked.
     ///
-    /// The device calls it after the host refused a descriptor, and the guest
-    /// gets that refusal either way. The oldest go first, and a half is rounded
-    /// up. The cached directories go last because a cached directory saves a
-    /// walk on every later request under it, where a parked descriptor saves
-    /// one host open.
+    /// It is for after the host refused a descriptor below the budget, for a
+    /// cause that [`vmm_reserve`](super::super::budget::vmm_reserve) does not
+    /// cover. The guest gets that refusal either way. The parked descriptors
+    /// and cached directories are kept only for speed, so closing them takes
+    /// nothing the guest holds, and the requests after the refusal find room.
     ///
-    /// The host refuses below the budget only for a cause that
-    /// [`vmm_reserve`](super::super::budget::vmm_reserve) does not cover:
-    /// another process has filled the system-wide table, or a program that
-    /// embeds hvi holds the room. The parked descriptors and cached directories
-    /// are kept only for speed, so closing them takes nothing the guest holds,
-    /// and the requests after the refusal find room.
+    /// The oldest go first, and a half is rounded up. The cached directories go
+    /// last because a cached directory saves a walk on every later request
+    /// under it, where a parked descriptor saves one host open.
     ///
     /// Only half is closed, because the refusal says the table is full now, not
     /// how much room the next requests need. Closing all of both caches would
@@ -515,13 +503,14 @@ impl Server {
         }
     }
 
+    /// Returns a new file handle, which is never 0.
     pub(super) fn next_handle(&mut self) -> u64 {
         let fh = self.next_handle;
         self.next_handle = self.next_handle.saturating_add(1).max(1);
         fh
     }
 
-    /// Host descriptors this export currently pins for guest handles.
+    /// Returns how many host descriptors this export holds for guest handles.
     pub(super) fn open_handle_count(&self) -> usize {
         self.handles.len() + self.dir_handles.len()
     }
@@ -556,8 +545,8 @@ impl Server {
     /// # Errors
     ///
     /// Returns ENFILE when the budget is spent and nothing is left to close.
-    /// ENFILE is the errno for "the host is out", and the host itself would
-    /// answer EMFILE.
+    /// ENFILE tells the guest that the host is out of descriptors. EMFILE would
+    /// tell it that the guest process met its own limit.
     pub(super) fn try_reserve_descriptor(&mut self) -> Result<(), i32> {
         self.claimed = false;
         while !self.budget.reclaim(&self.own, self.exclusive_count()) {
@@ -571,21 +560,20 @@ impl Server {
         Ok(())
     }
 
-    /// Records the high-water mark, so the stop report can name it. The issue
-    /// asks for the measurement before the limit is tightened, and this is
-    /// where the number comes from.
+    /// Records the most handles this export has held at once, for the stop
+    /// report.
     pub(super) fn record_handle_peak(&mut self) {
         self.peak_handles = self.peak_handles.max(self.open_handle_count());
     }
 
-    /// The most handles this export has held at once.
+    /// Returns the most handles this export has held at once.
     #[must_use]
     pub(crate) fn peak_handles(&self) -> usize {
         self.peak_handles
     }
 
     /// Returns the most descriptors the VM's exports may hold together; see
-    /// `Budget`.
+    /// [`Budget`].
     #[must_use]
     pub(crate) fn descriptor_budget(&self) -> usize {
         self.budget.limit()
@@ -605,23 +593,21 @@ impl Server {
     ///
     /// O_TRUNC has to reach the host, because reuse would skip the truncation.
     /// Killing suid needs the open's own path too. Under `cache=none` nothing
-    /// is parked: that policy's contract is that the host is consulted for
-    /// every request, and a descriptor opened a while ago is the opposite of
-    /// that.
+    /// is reused, because that policy consults the host on every request.
     pub(super) fn can_reuse_descriptor(&self, flags: u32, open_flags: u32) -> bool {
         self.cache_policy != CachePolicy::None
             && flags & LINUX_O_TRUNC == 0
             && open_flags & FUSE_OPEN_KILL_SUIDGID == 0
     }
 
-    /// Hands back a descriptor the guest closed earlier, if the file it refers
-    /// to is still the file this open would have reached.
+    /// Returns the descriptor parked for `node` and `flags` with its
+    /// attributes, or `None` when there is none or the file has changed.
     ///
     /// The check costs one `fstatat` against the host open it replaces. The
-    /// name must still lead to the same inode, so a file replaced on the host
-    /// is not served from the descriptor of the file it replaced; and the
-    /// mode, owner and group must be unchanged, so an open the host would now
-    /// refuse is not answered from a descriptor it granted earlier.
+    /// name must still lead to a file with the same [`HandleAttrs`]. So a file
+    /// replaced on the host is not served from the descriptor of the file it
+    /// replaced, and an open the host would now refuse is not answered from a
+    /// descriptor it granted earlier.
     pub(super) fn take_parked(&mut self, node: u64, flags: u32) -> Option<(File, HandleAttrs)> {
         // The descriptor leaves the cache before the check and counts as this
         // request's claim meanwhile. Resolving the file's directory can make
@@ -691,8 +677,7 @@ impl Server {
         drop(self.own.with_parked(|cache| cache.remove(node)));
     }
 
-    /// Closes every parked descriptor, for the paths that need the host
-    /// descriptor table back rather than the speed.
+    /// Closes every parked descriptor.
     pub(super) fn drain_parked(&mut self) {
         drop(self.own.with_parked(ParkedCache::clear));
     }
@@ -729,9 +714,9 @@ impl Server {
 ///
 /// A cache that grows with the guest's directory count would take the whole
 /// budget for lookups. What the cache holds counts against the budget, so the
-/// bound is a quarter of it at most. The floor of 128 is otherwise the whole
-/// budget on a 256-descriptor soft limit, which would let the cache meet the
-/// budget with no guest handle open at all.
+/// bound is a quarter of it at most. Under a low open-file limit the floor of
+/// 128 would otherwise be the whole budget, and the cache could meet the budget
+/// with no guest handle open at all.
 ///
 /// The bound is at least one, as
 /// [`DirCache::new`](super::dir_cache::DirCache::new) keeps it: an export's
@@ -776,7 +761,7 @@ mod tests {
         (dir, fs)
     }
 
-    /// Opens `node` read-only and returns the handle, or the errno.
+    /// Opens `node` with `flags` and returns the handle, or the errno.
     fn try_open(dev: &mut Server, node: u64, flags: u32) -> Result<u64, i32> {
         let mut input = vec![0u8; 8];
         input[0..4].copy_from_slice(&flags.to_le_bytes());
@@ -797,8 +782,6 @@ mod tests {
         out[OUT_HEADER_LEN..].to_vec()
     }
 
-    // The point of parking a descriptor: the second open of the same file
-    // does not reach the host for one.
     #[test]
     fn reopened_file_is_served_from_the_parked_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -821,8 +804,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // A file replaced on the host between the close and the reopen is not
-    // served from the descriptor of the file it replaced.
     #[test]
     fn file_replaced_on_the_host_is_not_served_from_the_parked_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -866,8 +847,8 @@ mod tests {
             hits_after, hits_before,
             "the parked descriptor was not reused"
         );
-        // Running as root defeats the mode, so the open may still succeed.
-        // What this pins is that the descriptor cache did not decide it.
+        // Running as root defeats the mode, so the open may still succeed. What
+        // this pins is that the descriptor cache did not decide it.
         if let Ok(fh) = result {
             release_handle(&mut dev, node, fh);
         }
@@ -875,8 +856,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // An unlinked file's descriptor is closed rather than parked, so the
-    // host reclaims the inode when the guest is done with it.
+    // A parked descriptor of an unlinked file would keep its inode on the host.
     #[test]
     fn unlinking_a_file_closes_its_parked_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -896,8 +876,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // O_TRUNC has to reach the host, or the file the guest asked to empty
-    // keeps its contents.
+    // O_TRUNC has to reach the host, or the file the guest asked to empty keeps
+    // its contents.
     #[test]
     fn o_trunc_open_is_not_served_from_a_parked_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -936,8 +916,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // `cache=none` promises the host is consulted for every request, and a
-    // descriptor opened earlier is the opposite of that.
+    // `cache=none` consults the host on every request, so it reuses no
+    // descriptor opened earlier.
     #[test]
     fn nothing_is_parked_under_cache_none() {
         let (dir, mut dev) = fixture_with_cache(true, CachePolicy::None);
@@ -953,9 +933,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // Node ids are never reissued, so a descriptor left parked under a
-    // forgotten one could not be matched again and would pin the inode until
-    // the cache filled.
+    // Node ids are not reissued within a session, so a descriptor left parked
+    // under a forgotten one could not be matched again and would pin the inode
+    // until the cache filled.
     #[test]
     fn forgetting_a_node_closes_its_parked_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1017,8 +997,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The park order is compacted on every push, so reopening one file does
-    // not add an entry per cycle for the life of the device.
+    // The park order is compacted as it grows, so reopening one file does not
+    // add an entry per cycle for the life of the device.
     #[test]
     fn park_order_does_not_grow_with_reopens() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1046,8 +1026,8 @@ mod tests {
     // Eviction goes by the stamp, so it closes the oldest descriptor that is
     // still parked rather than the oldest push. `f0` is parked, taken back, and
     // re-parked after the others, so its first appearance is the head of the
-    // queue while its live one is the newest. Comparing node ids alone closed
-    // the descriptor `f0` had just been re-parked with.
+    // queue while its live one is the newest. A check of the node id alone
+    // would close the descriptor `f0` was just re-parked with.
     #[test]
     fn eviction_closes_the_oldest_live_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1156,13 +1136,12 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // A reuse costs the budget nothing, so it is taken before the gate. The
-    // gate ran first and emptied both caches whole, which closed every parked
-    // descriptor a spent budget was about to serve an open from: the reopen
-    // then found nothing and paid the host, round after round.
+    // A reuse costs the budget nothing, so it is taken before the budget makes
+    // room. Making room first at a spent budget would close the parked
+    // descriptors the reopens are served from, and every reopen would go to the
+    // host.
     //
-    // The limits keep production's proportions, where the two caches are a
-    // quarter of the budget each and cannot meet it on their own.
+    // As in production, neither cache's limit reaches the budget on its own.
     #[test]
     fn reuse_is_taken_before_the_budget_empties_the_caches() {
         const FILES: usize = 4;
@@ -1222,8 +1201,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // Parked descriptors are this device's to give back, so the guest reaches
-    // the handle limit no sooner than it did before they existed.
+    // Parked descriptors are closed to make room, so they cost the guest none
+    // of the handles the budget allows it.
     #[test]
     fn parked_descriptors_are_given_back_before_the_guest_is_refused() {
         let budget = Arc::new(Budget::new(4));
@@ -1674,8 +1653,9 @@ mod tests {
     }
 
     // An OPEN that finds the file's descriptor parked checks that the name
-    // still leads to it. When the host has replaced the file, the open is
-    // refused, and the check made no room: only the stale descriptor closes.
+    // still leads to it. When the host has replaced the file with a directory,
+    // the open is refused, and the check made no room: only the stale
+    // descriptor closes.
     #[test]
     fn parked_descriptor_of_a_replaced_file_closes_only_itself() {
         const LIMIT: usize = 4;

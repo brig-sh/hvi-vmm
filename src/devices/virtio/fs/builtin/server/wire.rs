@@ -23,8 +23,8 @@ use crate::memory::GuestRam;
 /// Writes a success `fuse_out_header` (`total_len`, error 0, `unique`)
 /// scattered across `output`'s leading `OUT_HEADER_LEN` bytes.
 ///
-/// `dispatch::direct_buffers(..., OUT_HEADER_LEN, ...)` excludes those bytes,
-/// so this never overlaps the direct-path payload it is called after.
+/// The payload must lie past those bytes, since this writes over whatever is
+/// there.
 pub(super) fn write_direct_out_header(
     mem: &GuestRam,
     output: &[(u64, u32)],
@@ -55,6 +55,8 @@ pub(super) fn success_response(unique: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Returns a reply with no payload and the error `-errno`, whatever the sign of
+/// `errno`.
 pub(super) fn error_response(unique: u64, errno: i32) -> Vec<u8> {
     let mut out = Vec::with_capacity(OUT_HEADER_LEN);
     put_u32(&mut out, OUT_HEADER_LEN as u32);
