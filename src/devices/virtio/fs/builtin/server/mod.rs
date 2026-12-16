@@ -8554,6 +8554,478 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+/// The fixtures and request builders that the tests of the server share.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+pub(super) mod testing {
+    use super::*;
+    use crate::devices::virtio::fs::builtin::device::VirtioFs;
+
+    use crate::devices::virtio::mmio::testing::{self, Rings};
+    use crate::devices::virtio::{
+        Device as _, QUEUE_MAX_SIZE, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+    };
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
+
+    pub(super) fn request(opcode: u32, node: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u32(&mut out, (IN_HEADER_LEN + payload.len()) as u32);
+        put_u32(&mut out, opcode);
+        put_u64(&mut out, 0x1234);
+        put_u64(&mut out, node);
+        out.resize(IN_HEADER_LEN, 0);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Returns a fresh export directory holding `etc/issue`.
+    pub(super) fn fixture_dir() -> PathBuf {
+        let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hvi-virtiofs-test-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc")).unwrap();
+        fs::write(dir.join("etc/issue"), b"hello\n").unwrap();
+        dir
+    }
+
+    pub(super) fn fixture_with_cache(writable: bool, cache: CachePolicy) -> (PathBuf, Server) {
+        let dir = fixture_dir();
+        let fs = Server::new(fs::canonicalize(&dir).unwrap(), writable, cache).unwrap();
+        (dir, fs)
+    }
+
+    pub(super) fn fixture_with_access(writable: bool) -> (PathBuf, Server) {
+        fixture_with_cache(writable, CachePolicy::Auto)
+    }
+
+    pub(super) fn fixture() -> (PathBuf, Server) {
+        fixture_with_access(false)
+    }
+
+    pub(super) fn lookup_node(dev: &mut Server, parent: u64, name: &[u8]) -> u64 {
+        let mut payload = name.to_vec();
+        payload.push(0);
+        let out = dev.handle_fuse(&request(LOOKUP, parent, &payload), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0));
+        get_u64(&out, OUT_HEADER_LEN).unwrap()
+    }
+
+    pub(super) fn open_rw(dev: &mut Server, node: u64) -> u64 {
+        let mut input = vec![0u8; 8];
+        input[0..4].copy_from_slice(&LINUX_O_RDWR.to_le_bytes());
+        let out = dev.handle_fuse(&request(OPEN, node, &input), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0));
+        get_u64(&out, OUT_HEADER_LEN).unwrap()
+    }
+
+    /// What one round of the metadata workload spent, per phase.
+    ///
+    /// Keep the two numbers apart. They answer different questions, and
+    /// their sum answers neither.
+    ///
+    /// `per_file` is the cost of one LOOKUP and one GETATTR. Only the code
+    /// that serves those two requests changes it.
+    ///
+    /// `listing` also follows the shape of the directory. OPENDIR spends one
+    /// listing of it, each READDIRPLUS page spends a stat for every entry on
+    /// that page, and the number of pages is the number of entries divided by
+    /// the number of dirents that fit in one reply. The entry count, the
+    /// length of the names and the reply budget therefore all change this
+    /// number.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct RoundCost {
+        /// Host operations spent on OPENDIR, the READDIRPLUS pages and
+        /// RELEASEDIR.
+        pub(super) listing: u64,
+        /// Host operations spent per file on the LOOKUP/GETATTR pair.
+        pub(super) per_file: u64,
+    }
+
+    /// Runs one round of the metadata workload: list the tree the way the
+    /// guest does, then look up and stat every file. Returns what each phase
+    /// spent, so a caller can pin the budget or take the time of the round
+    /// without holding a copy of the loop.
+    pub(super) fn metadata_round_cost(dev: &mut Server, tree_node: u64, files: usize) -> RoundCost {
+        let spent = || HOST_META_OPS.with(std::cell::Cell::get);
+        let start = spent();
+        // A caching share sends no OPENDIR or RELEASEDIR in steady state:
+        // the kernel reads with fh 0 after the first ENOSYS. Each page then
+        // reads the directory itself, which is what `listing` counts.
+        let fh = 0u64;
+        let mut offset = 0u64;
+        loop {
+            let mut input = vec![0u8; 40];
+            input[0..8].copy_from_slice(&fh.to_le_bytes());
+            input[8..16].copy_from_slice(&offset.to_le_bytes());
+            input[16..20].copy_from_slice(&4096u32.to_le_bytes());
+            let out = dev.handle_fuse(&request(READDIRPLUS, tree_node, &input), 4096 + 16);
+            if out.len() <= OUT_HEADER_LEN {
+                break;
+            }
+            // Last dirent's offset field is the next starting point.
+            let mut pos = OUT_HEADER_LEN;
+            let mut last = offset;
+            while pos + 152 <= out.len() {
+                last = get_u64(&out, pos + 128 + 8).unwrap();
+                let namelen = get_u32(&out, pos + 128 + 16).unwrap() as usize;
+                pos += align8(128 + 24 + namelen);
+            }
+            if last == offset {
+                break;
+            }
+            offset = last;
+        }
+        let listing = spent() - start;
+
+        // Then stat every entry, which is what a build actually does.
+        let lookups_start = spent();
+        for i in 0..files {
+            let mut name = format!("file-{i:04}").into_bytes();
+            name.push(0);
+            let out = dev.handle_fuse(&request(LOOKUP, tree_node, &name), 4096);
+            let node = get_u64(&out, OUT_HEADER_LEN).unwrap();
+            dev.handle_fuse(&request(GETATTR, node, &[0u8; 16]), 4096);
+        }
+        let lookups = spent() - lookups_start;
+        if files == 0 {
+            return RoundCost {
+                listing,
+                per_file: 0,
+            };
+        }
+        // A phase whose cost is not uniform per file would make `per_file` a
+        // lie, so say so rather than rounding it away.
+        assert_eq!(
+            lookups % files as u64,
+            0,
+            "the LOOKUP/GETATTR phase spent {lookups} operations over {files} files, \
+             which is not a whole number each; per-file cost is no longer uniform"
+        );
+        RoundCost {
+            listing,
+            per_file: lookups / files as u64,
+        }
+    }
+
+    pub(super) fn init_payload_offering_everything() -> Vec<u8> {
+        let mut payload = Vec::new();
+        put_u32(&mut payload, 7);
+        put_u32(&mut payload, 39);
+        put_u32(&mut payload, 0);
+        put_u32(&mut payload, u32::MAX);
+        payload
+    }
+
+    /// Looks `etc/issue` up, opens it read-write, and unlinks it: the orphan
+    /// every test below asks a different question of.
+    ///
+    /// The share is writable because the unlink that makes the orphan is
+    /// itself a mutation, which a read-only share answers with EROFS.
+    pub(super) fn orphan_fixture() -> (PathBuf, Server, u64, u64) {
+        orphan_fixture_with_cache(CachePolicy::Auto)
+    }
+
+    /// Builds the orphan fixture on a share with `policy`.
+    pub(super) fn orphan_fixture_with_cache(policy: CachePolicy) -> (PathBuf, Server, u64, u64) {
+        let (dir, mut dev) = fixture_with_cache(true, policy);
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        let issue = lookup_node(&mut dev, etc, b"issue");
+        let fh = open_rw(&mut dev, issue);
+        let out = dev.handle_fuse(&request(UNLINK, etc, b"issue\0"), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0));
+        assert!(
+            dev.is_orphan(issue),
+            "the unlink left the node without a path"
+        );
+        (dir, dev, issue, fh)
+    }
+
+    /// A path outside any export, for the escape tests below.
+    pub(super) fn outside_path(what: &str) -> PathBuf {
+        let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "hvi-virtiofs-outside-{what}-{}-{id}",
+            std::process::id()
+        ))
+    }
+
+    /// Lays out `req` as one chain at descriptor triple `slot`, the way Linux
+    /// sends a request: the in header, its arguments, and a reply descriptor
+    /// for a bare out header at `out`. Publishes it on the avail ring and
+    /// returns the head.
+    pub(super) fn queue_chain(
+        mem: &GuestRam,
+        desc: u64,
+        avail: u64,
+        slot: u16,
+        in_buf: u64,
+        out: u64,
+        req: &[u8],
+    ) -> u16 {
+        let head = slot * 3;
+        let (header, args) = req.split_at(IN_HEADER_LEN);
+        mem.write(in_buf, header).unwrap();
+        mem.write(in_buf + 0x40, args).unwrap();
+        write_desc(
+            mem,
+            desc,
+            head,
+            in_buf,
+            IN_HEADER_LEN as u32,
+            VIRTQ_DESC_F_NEXT,
+            head + 1,
+        );
+        write_desc(
+            mem,
+            desc,
+            head + 1,
+            in_buf + 0x40,
+            args.len() as u32,
+            VIRTQ_DESC_F_NEXT,
+            head + 2,
+        );
+        write_desc(
+            mem,
+            desc,
+            head + 2,
+            out,
+            OUT_HEADER_LEN as u32,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        );
+        let idx = mem.read_u16(avail + 2).unwrap();
+        mem.write_u16(avail + 4 + u64::from(idx) * 2, head).unwrap();
+        mem.write_u16(avail + 2, idx.wrapping_add(1)).unwrap();
+        head
+    }
+
+    /// A `fuse_lk_in` for a whole-file lock of `lock_type` through `fh`:
+    /// flock when `flock` is set, an OFD lock otherwise.
+    pub(super) fn whole_file_lock(fh: u64, lock_type: u32, flock: bool) -> Vec<u8> {
+        let mut lock = vec![0u8; 48];
+        lock[0..8].copy_from_slice(&fh.to_le_bytes());
+        lock[24..32].copy_from_slice(&(i64::MAX as u64).to_le_bytes());
+        lock[32..36].copy_from_slice(&lock_type.to_le_bytes());
+        if flock {
+            lock[40..44].copy_from_slice(&FUSE_LK_FLOCK.to_le_bytes());
+        }
+        lock
+    }
+
+    pub(super) fn whole_file_write_lock(fh: u64, flock: bool) -> Vec<u8> {
+        whole_file_lock(fh, LINUX_F_WRLCK, flock)
+    }
+
+    /// Runs one unbounded drain on another thread and waits up to five
+    /// seconds for it. The drain this guards used to block for as long as
+    /// the lock was held, which with a guest holder was forever, so a drain
+    /// that does not come back is the defect and not a slow machine.
+    pub(super) fn drain_or_hang(dev: VirtioFs, mem: &Arc<GuestRam>) -> (VirtioFs, bool) {
+        let mem = Arc::clone(mem);
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let remaining = dev.drain_notified(&mem);
+            let _ = send.send((dev, remaining));
+        });
+        recv.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the drain blocked on a held lock instead of parking the request")
+    }
+
+    /// A request ring with one SETLKW chain on it, waiting for the lock
+    /// `holder` has on `node`. Returns the device after the first drain, the
+    /// guest RAM, the ring addresses and the reply address.
+    pub(super) fn park_a_setlkw(
+        dev: Server,
+        waiter: u64,
+        node: u64,
+        flock: bool,
+    ) -> (VirtioFs, Arc<GuestRam>, (u64, u64, u64), u64) {
+        let base = 0x4000_0000u64;
+        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
+        // A ring of 16: its waiters may hold four entries, one chain of
+        // three.
+        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+        let out = base + 0x8000;
+        let mut req = fuse_in_header(88, SETLKW, 0x77, node);
+        req.extend_from_slice(&whole_file_write_lock(waiter, flock));
+        queue_chain(&mem, desc, avail, 0, base + 0x1000, out, &req);
+
+        let (dev, remaining) = drain_or_hang(dev, &mem);
+        assert!(
+            remaining,
+            "a parked waiter is work the worker has to keep retrying"
+        );
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            0,
+            "the waiter has no reply yet"
+        );
+        assert!(dev.lock().has_lock_waiters());
+        assert!(!dev.is_raised(), "nothing completed, so nothing to raise");
+        (dev, mem, (desc, avail, used), out)
+    }
+
+    pub(super) const REQ_QUEUE: u16 = 0;
+
+    /// Puts the request queue into `dev`, ready at the given rings and `size`
+    /// entries deep.
+    ///
+    /// Each call activates `dev` again, with an interrupt the tests read
+    /// through `VirtioFs::is_raised`, and serves the queues once, so the server
+    /// begins the session of that activation.
+    pub(super) fn set_ready_queue(
+        dev: &mut VirtioFs,
+        mem: &GuestRam,
+        size: u32,
+        desc: u64,
+        avail: u64,
+        used: u64,
+    ) {
+        let rings = Rings {
+            size,
+            desc_table: desc,
+            avail_ring: avail,
+            used_ring: used,
+        };
+        let queue = testing::ready_queue(QUEUE_MAX_SIZE, rings, mem);
+        dev.activate(
+            mem,
+            0,
+            vec![Some(queue), None],
+            testing::enabled_interrupt().0,
+        )
+        .unwrap();
+        // The worker begins the session of the activation.
+        dev.drain_notified(mem);
+    }
+
+    pub(super) fn write_desc(
+        mem: &GuestRam,
+        table: u64,
+        idx: u16,
+        addr: u64,
+        len: u32,
+        flags: u16,
+        next: u16,
+    ) {
+        let da = table + u64::from(idx) * 16;
+        mem.write_u64(da, addr).unwrap();
+        mem.write_u32(da + 8, len).unwrap();
+        mem.write_u16(da + 12, flags).unwrap();
+        mem.write_u16(da + 14, next).unwrap();
+    }
+
+    /// Publishes `head` as the one available buffer and serves the queue as the
+    /// worker does.
+    pub(super) fn notify_head(dev: &mut VirtioFs, mem: &GuestRam, avail: u64, head: u16) {
+        mem.write_u16(avail + 2, 1).unwrap(); // avail.idx
+        mem.write_u16(avail + 4, head).unwrap(); // avail.ring[0]
+        dev.drain_notified(mem);
+    }
+
+    /// The `len` the device reported for the one chain `notify_head` submits.
+    pub(super) fn used_len(mem: &GuestRam, used: u64) -> u32 {
+        mem.read_u32(used + 4 + 4).unwrap()
+    }
+
+    pub(super) fn fuse_in_header(len: u32, opcode: u32, unique: u64, nodeid: u64) -> Vec<u8> {
+        let mut h = vec![0u8; IN_HEADER_LEN];
+        h[0..4].copy_from_slice(&len.to_le_bytes());
+        h[4..8].copy_from_slice(&opcode.to_le_bytes());
+        h[8..16].copy_from_slice(&unique.to_le_bytes());
+        h[16..24].copy_from_slice(&nodeid.to_le_bytes());
+        h
+    }
+
+    pub(super) fn release_handle(dev: &mut Server, node: u64, fh: u64) {
+        let mut input = vec![0u8; 24];
+        input[0..8].copy_from_slice(&fh.to_le_bytes());
+        let out = dev.handle_fuse(&request(RELEASE, node, &input), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "RELEASE failed");
+    }
+
+    /// Returns `req` as a request laid out in `mem` at `at`, with its reply at
+    /// `at + 0x1000`.
+    pub(super) fn request_at(mem: &GuestRam, at: u64, req: &[u8]) -> Request {
+        mem.write(at, req).unwrap();
+        Request {
+            input: vec![(at, req.len() as u32)],
+            output: vec![(at + 0x1000, 0x1000)],
+            opcode: get_u32(req, 4).unwrap(),
+            unique: get_u64(req, 8).unwrap(),
+            nodeid: get_u64(req, 16).unwrap(),
+            listing: (get_u32(req, 4) == Some(READDIRPLUS)).then(|| {
+                (
+                    get_u64(req, IN_HEADER_LEN).unwrap(),
+                    get_u64(req, IN_HEADER_LEN + 8).unwrap(),
+                )
+            }),
+            slow: SlowKind::of(get_u32(req, 4).unwrap(), get_u32(req, IN_HEADER_LEN + 24)),
+        }
+    }
+
+    /// Returns the errno of the reply at `at + 0x1000`, 0 for none.
+    pub(super) fn reply_errno(mem: &GuestRam, at: u64) -> i32 {
+        let mut header = [0u8; OUT_HEADER_LEN];
+        mem.read(at + 0x1000, &mut header).unwrap();
+        -(get_u32(&header, 4).unwrap() as i32)
+    }
+
+    /// Runs the host work of `slow` to its reply, as the worker does.
+    ///
+    /// Returns the number of steps the work took.
+    pub(super) fn finish(dev: &mut Server, mem: &GuestRam, mut slow: SlowRequest) -> usize {
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            match dev.resume(mem, slow.run()) {
+                Outcome::Slow(next) => slow = next,
+                Outcome::Reply(_) => return steps,
+                Outcome::Parked => panic!("slow work should not park its request"),
+                Outcome::Deferred(_) => panic!("slow work should not leave its request"),
+            }
+        }
+    }
+
+    /// Returns a device with `f` open and two chains on its request queue, an
+    /// FSYNC of `f` and a FLUSH of it behind the FSYNC.
+    ///
+    /// The tuple holds the export's directory, the device, guest RAM, the
+    /// address of the used ring and the addresses of the two replies.
+    pub(super) fn device_with_a_sync_queued() -> (PathBuf, VirtioFs, Arc<GuestRam>, u64, [u64; 2]) {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+        let base = 0x4000_0000u64;
+        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
+        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
+        dev.take_wake();
+
+        let replies = [base + 0x8000, base + 0x9000];
+        let mut sync = fuse_in_header(56, FSYNC, 0x77, node);
+        let mut payload = vec![0u8; 16];
+        payload[0..8].copy_from_slice(&fh.to_le_bytes());
+        sync.extend_from_slice(&payload);
+        queue_chain(&mem, desc, avail, 0, base + 0x1000, replies[0], &sync);
+        let mut flush = fuse_in_header(64, FLUSH, 0x78, node);
+        let mut payload = vec![0u8; 24];
+        payload[0..8].copy_from_slice(&fh.to_le_bytes());
+        flush.extend_from_slice(&payload);
+        queue_chain(&mem, desc, avail, 1, base + 0x2000, replies[1], &flush);
+        (dir, dev, mem, used, replies)
+    }
+}
+
 #[cfg(test)]
 // Test fixtures resolve their own temporary directories, which is setup
 // rather than the per-request path the ban in clippy.toml is about.
@@ -8621,13 +9093,14 @@ mod tests {
         assert_eq!(io_errno(io::Error::from_raw_os_error(libc::EPROTO)), EIO);
     }
 
+    use super::testing::*;
     use super::*;
     // The device no longer reads std's Metadata -- Stat replaced it (#30) --
     // but the tests still assert against the host filesystem directly, which
     // is exactly where std's accessors belong.
     use std::os::unix::fs::MetadataExt as _;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use std::time::{Duration, Instant};
@@ -8638,44 +9111,14 @@ mod tests {
     use crate::devices::virtio::fs::builtin::worker::ServeContext;
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
-        Device as _, QUEUE_MAX_SIZE, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+        Device as _, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
     };
-
-    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
-
-    fn request(opcode: u32, node: u64, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        put_u32(&mut out, (IN_HEADER_LEN + payload.len()) as u32);
-        put_u32(&mut out, opcode);
-        put_u64(&mut out, 0x1234);
-        put_u64(&mut out, node);
-        out.resize(IN_HEADER_LEN, 0);
-        out.extend_from_slice(payload);
-        out
-    }
 
     fn request_as(opcode: u32, node: u64, payload: &[u8], uid: u32, gid: u32) -> Vec<u8> {
         let mut out = request(opcode, node, payload);
         out[24..28].copy_from_slice(&uid.to_le_bytes());
         out[28..32].copy_from_slice(&gid.to_le_bytes());
         out
-    }
-
-    /// Returns a fresh export directory holding `etc/issue`.
-    fn fixture_dir() -> PathBuf {
-        let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("hvi-virtiofs-test-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("etc")).unwrap();
-        fs::write(dir.join("etc/issue"), b"hello\n").unwrap();
-        dir
-    }
-
-    fn fixture_with_cache(writable: bool, cache: CachePolicy) -> (PathBuf, Server) {
-        let dir = fixture_dir();
-        let fs = Server::new(fs::canonicalize(&dir).unwrap(), writable, cache).unwrap();
-        (dir, fs)
     }
 
     /// Returns a writable export that draws on `budget`, one of the VM's
@@ -8685,14 +9128,6 @@ mod tests {
         let root = fs::canonicalize(&dir).unwrap();
         let fs = Server::with_budget(root, true, CachePolicy::Auto, budget, exports).unwrap();
         (dir, fs)
-    }
-
-    fn fixture_with_access(writable: bool) -> (PathBuf, Server) {
-        fixture_with_cache(writable, CachePolicy::Auto)
-    }
-
-    fn fixture() -> (PathBuf, Server) {
-        fixture_with_access(false)
     }
 
     /// Creates `name` under the root and writes `bytes` into it, leaving the
@@ -8973,111 +9408,6 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
-    }
-
-    fn lookup_node(dev: &mut Server, parent: u64, name: &[u8]) -> u64 {
-        let mut payload = name.to_vec();
-        payload.push(0);
-        let out = dev.handle_fuse(&request(LOOKUP, parent, &payload), 4096);
-        assert_eq!(get_u32(&out, 4), Some(0));
-        get_u64(&out, OUT_HEADER_LEN).unwrap()
-    }
-
-    fn open_rw(dev: &mut Server, node: u64) -> u64 {
-        let mut input = vec![0u8; 8];
-        input[0..4].copy_from_slice(&LINUX_O_RDWR.to_le_bytes());
-        let out = dev.handle_fuse(&request(OPEN, node, &input), 4096);
-        assert_eq!(get_u32(&out, 4), Some(0));
-        get_u64(&out, OUT_HEADER_LEN).unwrap()
-    }
-
-    /// What one round of the metadata workload spent, per phase.
-    ///
-    /// Keep the two numbers apart. They answer different questions, and
-    /// their sum answers neither.
-    ///
-    /// `per_file` is the cost of one LOOKUP and one GETATTR. Only the code
-    /// that serves those two requests changes it.
-    ///
-    /// `listing` also follows the shape of the directory. OPENDIR spends one
-    /// listing of it, each READDIRPLUS page spends a stat for every entry on
-    /// that page, and the number of pages is the number of entries divided by
-    /// the number of dirents that fit in one reply. The entry count, the
-    /// length of the names and the reply budget therefore all change this
-    /// number.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct RoundCost {
-        /// Host operations spent on OPENDIR, the READDIRPLUS pages and
-        /// RELEASEDIR.
-        listing: u64,
-        /// Host operations spent per file on the LOOKUP/GETATTR pair.
-        per_file: u64,
-    }
-
-    /// Runs one round of the metadata workload: list the tree the way the
-    /// guest does, then look up and stat every file. Returns what each phase
-    /// spent, so a caller can pin the budget or take the time of the round
-    /// without holding a copy of the loop.
-    fn metadata_round_cost(dev: &mut Server, tree_node: u64, files: usize) -> RoundCost {
-        let spent = || HOST_META_OPS.with(std::cell::Cell::get);
-        let start = spent();
-        // A caching share sends no OPENDIR or RELEASEDIR in steady state:
-        // the kernel reads with fh 0 after the first ENOSYS. Each page then
-        // reads the directory itself, which is what `listing` counts.
-        let fh = 0u64;
-        let mut offset = 0u64;
-        loop {
-            let mut input = vec![0u8; 40];
-            input[0..8].copy_from_slice(&fh.to_le_bytes());
-            input[8..16].copy_from_slice(&offset.to_le_bytes());
-            input[16..20].copy_from_slice(&4096u32.to_le_bytes());
-            let out = dev.handle_fuse(&request(READDIRPLUS, tree_node, &input), 4096 + 16);
-            if out.len() <= OUT_HEADER_LEN {
-                break;
-            }
-            // Last dirent's offset field is the next starting point.
-            let mut pos = OUT_HEADER_LEN;
-            let mut last = offset;
-            while pos + 152 <= out.len() {
-                last = get_u64(&out, pos + 128 + 8).unwrap();
-                let namelen = get_u32(&out, pos + 128 + 16).unwrap() as usize;
-                pos += align8(128 + 24 + namelen);
-            }
-            if last == offset {
-                break;
-            }
-            offset = last;
-        }
-        let listing = spent() - start;
-
-        // Then stat every entry, which is what a build actually does.
-        let lookups_start = spent();
-        for i in 0..files {
-            let mut name = format!("file-{i:04}").into_bytes();
-            name.push(0);
-            let out = dev.handle_fuse(&request(LOOKUP, tree_node, &name), 4096);
-            let node = get_u64(&out, OUT_HEADER_LEN).unwrap();
-            dev.handle_fuse(&request(GETATTR, node, &[0u8; 16]), 4096);
-        }
-        let lookups = spent() - lookups_start;
-        if files == 0 {
-            return RoundCost {
-                listing,
-                per_file: 0,
-            };
-        }
-        // A phase whose cost is not uniform per file would make `per_file` a
-        // lie, so say so rather than rounding it away.
-        assert_eq!(
-            lookups % files as u64,
-            0,
-            "the LOOKUP/GETATTR phase spent {lookups} operations over {files} files, \
-             which is not a whole number each; per-file cost is no longer uniform"
-        );
-        RoundCost {
-            listing,
-            per_file: lookups / files as u64,
-        }
     }
 
     /// Returns the names in the first READDIRPLUS page of `node`, read with
@@ -10020,15 +10350,6 @@ mod tests {
         assert_eq!(get_u32(&out, 20), Some(39));
         assert_eq!(get_u32(&out, 40), Some(1)); // time_gran
         let _ = fs::remove_dir_all(dir);
-    }
-
-    fn init_payload_offering_everything() -> Vec<u8> {
-        let mut payload = Vec::new();
-        put_u32(&mut payload, 7);
-        put_u32(&mut payload, 39);
-        put_u32(&mut payload, 0);
-        put_u32(&mut payload, u32::MAX);
-        payload
     }
 
     #[test]
@@ -11265,30 +11586,6 @@ mod tests {
         get_u64(&out, OUT_HEADER_LEN).unwrap()
     }
 
-    /// Looks `etc/issue` up, opens it read-write, and unlinks it: the orphan
-    /// every test below asks a different question of.
-    ///
-    /// The share is writable because the unlink that makes the orphan is
-    /// itself a mutation, which a read-only share answers with EROFS.
-    fn orphan_fixture() -> (PathBuf, Server, u64, u64) {
-        orphan_fixture_with_cache(CachePolicy::Auto)
-    }
-
-    /// Builds the orphan fixture on a share with `policy`.
-    fn orphan_fixture_with_cache(policy: CachePolicy) -> (PathBuf, Server, u64, u64) {
-        let (dir, mut dev) = fixture_with_cache(true, policy);
-        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
-        let issue = lookup_node(&mut dev, etc, b"issue");
-        let fh = open_rw(&mut dev, issue);
-        let out = dev.handle_fuse(&request(UNLINK, etc, b"issue\0"), 4096);
-        assert_eq!(get_u32(&out, 4), Some(0));
-        assert!(
-            dev.is_orphan(issue),
-            "the unlink left the node without a path"
-        );
-        (dir, dev, issue, fh)
-    }
-
     // READDIRPLUS reports `.` and `..` but takes no reference to them.
     //
     // The guest kernel returns from `fuse_direntplus_link` before
@@ -11779,15 +12076,6 @@ mod tests {
         let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
         let _ = writer.join();
         let _ = fs::remove_dir_all(dir);
-    }
-
-    /// A path outside any export, for the escape tests below.
-    fn outside_path(what: &str) -> PathBuf {
-        let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "hvi-virtiofs-outside-{what}-{}-{id}",
-            std::process::id()
-        ))
     }
 
     /// The two-path operations resolve both ends through descriptors, so a
@@ -13124,124 +13412,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Lays out `req` as one chain at descriptor triple `slot`, the way Linux
-    /// sends a request: the in header, its arguments, and a reply descriptor
-    /// for a bare out header at `out`. Publishes it on the avail ring and
-    /// returns the head.
-    fn queue_chain(
-        mem: &GuestRam,
-        desc: u64,
-        avail: u64,
-        slot: u16,
-        in_buf: u64,
-        out: u64,
-        req: &[u8],
-    ) -> u16 {
-        let head = slot * 3;
-        let (header, args) = req.split_at(IN_HEADER_LEN);
-        mem.write(in_buf, header).unwrap();
-        mem.write(in_buf + 0x40, args).unwrap();
-        write_desc(
-            mem,
-            desc,
-            head,
-            in_buf,
-            IN_HEADER_LEN as u32,
-            VIRTQ_DESC_F_NEXT,
-            head + 1,
-        );
-        write_desc(
-            mem,
-            desc,
-            head + 1,
-            in_buf + 0x40,
-            args.len() as u32,
-            VIRTQ_DESC_F_NEXT,
-            head + 2,
-        );
-        write_desc(
-            mem,
-            desc,
-            head + 2,
-            out,
-            OUT_HEADER_LEN as u32,
-            VIRTQ_DESC_F_WRITE,
-            0,
-        );
-        let idx = mem.read_u16(avail + 2).unwrap();
-        mem.write_u16(avail + 4 + u64::from(idx) * 2, head).unwrap();
-        mem.write_u16(avail + 2, idx.wrapping_add(1)).unwrap();
-        head
-    }
-
-    /// A `fuse_lk_in` for a whole-file lock of `lock_type` through `fh`:
-    /// flock when `flock` is set, an OFD lock otherwise.
-    fn whole_file_lock(fh: u64, lock_type: u32, flock: bool) -> Vec<u8> {
-        let mut lock = vec![0u8; 48];
-        lock[0..8].copy_from_slice(&fh.to_le_bytes());
-        lock[24..32].copy_from_slice(&(i64::MAX as u64).to_le_bytes());
-        lock[32..36].copy_from_slice(&lock_type.to_le_bytes());
-        if flock {
-            lock[40..44].copy_from_slice(&FUSE_LK_FLOCK.to_le_bytes());
-        }
-        lock
-    }
-
-    fn whole_file_write_lock(fh: u64, flock: bool) -> Vec<u8> {
-        whole_file_lock(fh, LINUX_F_WRLCK, flock)
-    }
-
-    /// Runs one unbounded drain on another thread and waits up to five
-    /// seconds for it. The drain this guards used to block for as long as
-    /// the lock was held, which with a guest holder was forever, so a drain
-    /// that does not come back is the defect and not a slow machine.
-    fn drain_or_hang(dev: VirtioFs, mem: &Arc<GuestRam>) -> (VirtioFs, bool) {
-        let mem = Arc::clone(mem);
-        let (send, recv) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let remaining = dev.drain_notified(&mem);
-            let _ = send.send((dev, remaining));
-        });
-        recv.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the drain blocked on a held lock instead of parking the request")
-    }
-
-    /// A request ring with one SETLKW chain on it, waiting for the lock
-    /// `holder` has on `node`. Returns the device after the first drain, the
-    /// guest RAM, the ring addresses and the reply address.
-    fn park_a_setlkw(
-        dev: Server,
-        waiter: u64,
-        node: u64,
-        flock: bool,
-    ) -> (VirtioFs, Arc<GuestRam>, (u64, u64, u64), u64) {
-        let base = 0x4000_0000u64;
-        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
-        // A ring of 16: its waiters may hold four entries, one chain of
-        // three.
-        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
-        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
-        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
-        let out = base + 0x8000;
-        let mut req = fuse_in_header(88, SETLKW, 0x77, node);
-        req.extend_from_slice(&whole_file_write_lock(waiter, flock));
-        queue_chain(&mem, desc, avail, 0, base + 0x1000, out, &req);
-
-        let (dev, remaining) = drain_or_hang(dev, &mem);
-        assert!(
-            remaining,
-            "a parked waiter is work the worker has to keep retrying"
-        );
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            0,
-            "the waiter has no reply yet"
-        );
-        assert!(dev.lock().has_lock_waiters());
-        assert!(!dev.is_raised(), "nothing completed, so nothing to raise");
-        (dev, mem, (desc, avail, used), out)
-    }
-
     fn get_u16(input: &[u8], offset: usize) -> Option<u16> {
         let bytes = input.get(offset..offset + 2)?;
         Some(u16::from_le_bytes(bytes.try_into().unwrap()))
@@ -13802,78 +13972,6 @@ mod tests {
     // and the worker's serving instead, so the READ/WRITE direct path in
     // `handle_fuse_desc` is what runs.
 
-    const REQ_QUEUE: u16 = 0;
-
-    /// Puts the request queue into `dev`, ready at the given rings and `size`
-    /// entries deep.
-    ///
-    /// Each call activates `dev` again, with an interrupt the tests read
-    /// through `VirtioFs::is_raised`, and serves the queues once, so the server
-    /// begins the session of that activation.
-    fn set_ready_queue(
-        dev: &mut VirtioFs,
-        mem: &GuestRam,
-        size: u32,
-        desc: u64,
-        avail: u64,
-        used: u64,
-    ) {
-        let rings = Rings {
-            size,
-            desc_table: desc,
-            avail_ring: avail,
-            used_ring: used,
-        };
-        let queue = testing::ready_queue(QUEUE_MAX_SIZE, rings, mem);
-        dev.activate(
-            mem,
-            0,
-            vec![Some(queue), None],
-            testing::enabled_interrupt().0,
-        )
-        .unwrap();
-        // The worker begins the session of the activation.
-        dev.drain_notified(mem);
-    }
-
-    fn write_desc(
-        mem: &GuestRam,
-        table: u64,
-        idx: u16,
-        addr: u64,
-        len: u32,
-        flags: u16,
-        next: u16,
-    ) {
-        let da = table + u64::from(idx) * 16;
-        mem.write_u64(da, addr).unwrap();
-        mem.write_u32(da + 8, len).unwrap();
-        mem.write_u16(da + 12, flags).unwrap();
-        mem.write_u16(da + 14, next).unwrap();
-    }
-
-    /// Publishes `head` as the one available buffer and serves the queue as the
-    /// worker does.
-    fn notify_head(dev: &mut VirtioFs, mem: &GuestRam, avail: u64, head: u16) {
-        mem.write_u16(avail + 2, 1).unwrap(); // avail.idx
-        mem.write_u16(avail + 4, head).unwrap(); // avail.ring[0]
-        dev.drain_notified(mem);
-    }
-
-    /// The `len` the device reported for the one chain `notify_head` submits.
-    fn used_len(mem: &GuestRam, used: u64) -> u32 {
-        mem.read_u32(used + 4 + 4).unwrap()
-    }
-
-    fn fuse_in_header(len: u32, opcode: u32, unique: u64, nodeid: u64) -> Vec<u8> {
-        let mut h = vec![0u8; IN_HEADER_LEN];
-        h[0..4].copy_from_slice(&len.to_le_bytes());
-        h[4..8].copy_from_slice(&opcode.to_le_bytes());
-        h[8..16].copy_from_slice(&unique.to_le_bytes());
-        h[16..24].copy_from_slice(&nodeid.to_le_bytes());
-        h
-    }
-
     // The test above this one calls `handle_fuse` directly, so it never reaches
     // the check in `Request::parse` that refuses a chain with nowhere to put a
     // reply. This one goes through the queue. The device serves every queue
@@ -13975,13 +14073,6 @@ mod tests {
             Some(e) => Err(-e),
             None => panic!("no status"),
         }
-    }
-
-    fn release_handle(dev: &mut Server, node: u64, fh: u64) {
-        let mut input = vec![0u8; 24];
-        input[0..8].copy_from_slice(&fh.to_le_bytes());
-        let out = dev.handle_fuse(&request(RELEASE, node, &input), 4096);
-        assert_eq!(get_u32(&out, 4), Some(0), "RELEASE failed");
     }
 
     fn read_handle(dev: &mut Server, node: u64, fh: u64, len: u32) -> Vec<u8> {
@@ -16486,49 +16577,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Returns `req` as a request laid out in `mem` at `at`, with its reply at
-    /// `at + 0x1000`.
-    fn request_at(mem: &GuestRam, at: u64, req: &[u8]) -> Request {
-        mem.write(at, req).unwrap();
-        Request {
-            input: vec![(at, req.len() as u32)],
-            output: vec![(at + 0x1000, 0x1000)],
-            opcode: get_u32(req, 4).unwrap(),
-            unique: get_u64(req, 8).unwrap(),
-            nodeid: get_u64(req, 16).unwrap(),
-            listing: (get_u32(req, 4) == Some(READDIRPLUS)).then(|| {
-                (
-                    get_u64(req, IN_HEADER_LEN).unwrap(),
-                    get_u64(req, IN_HEADER_LEN + 8).unwrap(),
-                )
-            }),
-            slow: SlowKind::of(get_u32(req, 4).unwrap(), get_u32(req, IN_HEADER_LEN + 24)),
-        }
-    }
-
-    /// Returns the errno of the reply at `at + 0x1000`, 0 for none.
-    fn reply_errno(mem: &GuestRam, at: u64) -> i32 {
-        let mut header = [0u8; OUT_HEADER_LEN];
-        mem.read(at + 0x1000, &mut header).unwrap();
-        -(get_u32(&header, 4).unwrap() as i32)
-    }
-
-    /// Runs the host work of `slow` to its reply, as the worker does.
-    ///
-    /// Returns the number of steps the work took.
-    fn finish(dev: &mut Server, mem: &GuestRam, mut slow: SlowRequest) -> usize {
-        let mut steps = 0;
-        loop {
-            steps += 1;
-            match dev.resume(mem, slow.run()) {
-                Outcome::Slow(next) => slow = next,
-                Outcome::Reply(_) => return steps,
-                Outcome::Parked => panic!("slow work should not park its request"),
-                Outcome::Deferred(_) => panic!("slow work should not leave its request"),
-            }
-        }
-    }
-
     // The sync keeps the handle's file open itself, so the guest can release
     // the handle before the sync runs.
     #[test]
@@ -16777,37 +16825,6 @@ mod tests {
         assert_eq!(reply_errno(&mem, base), 0);
         assert_eq!(dev.readahead_stats().1, 1, "the wait was not counted");
         let _ = fs::remove_dir_all(dir);
-    }
-
-    /// Returns a device with `f` open and two chains on its request queue, an
-    /// FSYNC of `f` and a FLUSH of it behind the FSYNC.
-    ///
-    /// The tuple holds the export's directory, the device, guest RAM, the
-    /// address of the used ring and the addresses of the two replies.
-    fn device_with_a_sync_queued() -> (PathBuf, VirtioFs, Arc<GuestRam>, u64, [u64; 2]) {
-        let (dir, mut dev) = fixture_with_access(true);
-        fs::write(dir.join("f"), b"hello").unwrap();
-        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
-        let fh = open_rw(&mut dev, node);
-        let base = 0x4000_0000u64;
-        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
-        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
-        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
-        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
-        dev.take_wake();
-
-        let replies = [base + 0x8000, base + 0x9000];
-        let mut sync = fuse_in_header(56, FSYNC, 0x77, node);
-        let mut payload = vec![0u8; 16];
-        payload[0..8].copy_from_slice(&fh.to_le_bytes());
-        sync.extend_from_slice(&payload);
-        queue_chain(&mem, desc, avail, 0, base + 0x1000, replies[0], &sync);
-        let mut flush = fuse_in_header(64, FLUSH, 0x78, node);
-        let mut payload = vec![0u8; 24];
-        payload[0..8].copy_from_slice(&fh.to_le_bytes());
-        flush.extend_from_slice(&payload);
-        queue_chain(&mem, desc, avail, 1, base + 0x2000, replies[1], &flush);
-        (dir, dev, mem, used, replies)
     }
 
     // A readahead worker marks a directory in flight under its own lock, so it
