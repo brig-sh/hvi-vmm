@@ -214,7 +214,7 @@ impl Server {
             attr::initialize_guest_metadata(dirfd, &name, mode, context)?;
         }
         if open_flags & FUSE_OPEN_KILL_SUIDGID != 0 {
-            attr::clear_suid_sgid(&path, &file, self.ids)?;
+            attr::clear_suid_sgid(&file, self.ids)?;
         }
         let meta = Stat::of_file(&file)?;
         let node = self.node_for(path.clone(), &meta);
@@ -341,7 +341,7 @@ impl Server {
                 }
             };
             if open_flags & FUSE_OPEN_KILL_SUIDGID != 0 {
-                attr::clear_suid_sgid(&path, &file, self.ids)?;
+                attr::clear_suid_sgid(&file, self.ids)?;
                 self.invalidate_guest_attr(node);
             }
             // Writable by the access mode alone, as in CREATE above and
@@ -409,7 +409,7 @@ impl Server {
             file.set_len(0).map_err(host::guest_errno)?;
         }
         if open_flags & FUSE_OPEN_KILL_SUIDGID != 0 {
-            attr::clear_suid_sgid(&path, &file, self.ids)?;
+            attr::clear_suid_sgid(&file, self.ids)?;
             self.invalidate_guest_attr(node);
         }
         // The attributes come from the descriptor, after any bits the open
@@ -495,7 +495,7 @@ impl Server {
             .map_err(host::guest_errno)?;
         if write_flags & FUSE_WRITE_KILL_SUIDGID != 0 {
             let handle = self.handles.get(&fh).ok_or(EBADF)?;
-            attr::clear_suid_sgid(&handle.path, &handle.file, self.ids)?;
+            attr::clear_suid_sgid(&handle.file, self.ids)?;
             self.invalidate_guest_attr(node);
         }
         let mut out = Vec::with_capacity(8);
@@ -627,7 +627,7 @@ impl Server {
         self.record_zero_copy_write();
         if write_flags & FUSE_WRITE_KILL_SUIDGID != 0 {
             if let Some(handle) = self.handles.get(&fh) {
-                if let Err(errno) = attr::clear_suid_sgid(&handle.path, &handle.file, self.ids) {
+                if let Err(errno) = attr::clear_suid_sgid(&handle.file, self.ids) {
                     return Some(Reply::Buffered(error_response(unique, errno)));
                 }
             }

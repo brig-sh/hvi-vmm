@@ -196,9 +196,6 @@ impl DirCache {
         let mut expansions = 0usize;
 
         while let Some(name) = pending.pop_front() {
-            if name == "." {
-                continue;
-            }
             if name == ".." {
                 // At the root this stays at the root, as `..` does at the
                 // guest's `/`.
@@ -345,7 +342,7 @@ impl DirCache {
         let doomed: Vec<PathBuf> = self
             .open
             .keys()
-            .filter(|cached| cached.as_path() == relative || cached.starts_with(relative))
+            .filter(|cached| cached.starts_with(relative))
             .cloned()
             .collect();
         for path in doomed {
@@ -375,11 +372,6 @@ impl DirCache {
 
     pub(super) fn root_fd(&self) -> BorrowedFd<'_> {
         self.root.as_fd()
-    }
-
-    #[cfg(test)]
-    fn resident(&self) -> usize {
-        self.open.len()
     }
 
     /// Returns how many host descriptors this cache is holding.
@@ -440,7 +432,7 @@ mod tests {
         let (dir, mut cache) = dircache_fixture();
         let fd = cache.dir_fd(Path::new(""), || true).unwrap();
         assert!(fd.as_raw_fd() >= 0);
-        assert_eq!(cache.resident(), 0, "the root is pinned, not cached");
+        assert_eq!(cache.held_count(), 0, "the root is pinned, not cached");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -451,7 +443,7 @@ mod tests {
             .dir_fd(Path::new("usr/lib/ssl"), || true)
             .unwrap()
             .as_raw_fd();
-        assert_eq!(cache.resident(), 1);
+        assert_eq!(cache.held_count(), 1);
         let second = cache
             .dir_fd(Path::new("usr/lib/ssl"), || true)
             .unwrap()
@@ -460,7 +452,7 @@ mod tests {
             first, second,
             "a hit must hand back the descriptor already open, not walk again"
         );
-        assert_eq!(cache.resident(), 1);
+        assert_eq!(cache.held_count(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -481,7 +473,7 @@ mod tests {
             err, ENOENT,
             "an absolute target must resolve inside the export, where it is absent"
         );
-        assert_eq!(cache.resident(), 0, "nothing may be admitted on failure");
+        assert_eq!(cache.held_count(), 0, "nothing may be admitted on failure");
 
         // And it stays absent for a component in the middle of a path.
         fs::create_dir_all(outside.join("deeper")).unwrap();
@@ -516,7 +508,7 @@ mod tests {
             cache.dir_fd(Path::new("/etc"), || true).unwrap_err(),
             EINVAL
         );
-        assert_eq!(cache.resident(), 0);
+        assert_eq!(cache.held_count(), 0);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -559,12 +551,12 @@ mod tests {
         for i in 0..8u64 {
             cache.dir_fd(Path::new(&format!("d{i}")), || true).unwrap();
             assert!(
-                cache.resident() <= 3,
+                cache.held_count() <= 3,
                 "cache grew past its limit at {i}: {}",
-                cache.resident()
+                cache.held_count()
             );
         }
-        assert_eq!(cache.resident(), 3);
+        assert_eq!(cache.held_count(), 3);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -591,11 +583,11 @@ mod tests {
     fn dircache_forget_releases_the_descriptor() {
         let (dir, mut cache) = dircache_fixture();
         cache.dir_fd(Path::new("etc"), || true).unwrap();
-        assert_eq!(cache.resident(), 1);
+        assert_eq!(cache.held_count(), 1);
         cache.forget(Path::new("etc"));
-        assert_eq!(cache.resident(), 0);
+        assert_eq!(cache.held_count(), 0);
         cache.forget(Path::new("etc")); // idempotent
-        assert_eq!(cache.resident(), 0);
+        assert_eq!(cache.held_count(), 0);
         let _ = fs::remove_dir_all(dir);
     }
 }

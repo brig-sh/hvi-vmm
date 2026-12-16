@@ -541,7 +541,7 @@ impl VirtioFs {
         if bytes.is_empty() || bytes.len() > TAG_LEN || bytes.contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "virtio-fs tag must be 1..=36 bytes and contain no NUL",
+                format!("virtio-fs tag must be 1..={TAG_LEN} bytes and contain no NUL"),
             ));
         }
         Ok(Self {

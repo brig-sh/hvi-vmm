@@ -705,7 +705,7 @@ pub(super) fn initialize_guest_metadata(
 }
 
 /// Clears the set-user-ID and set-group-ID bits the guest sees on `file`.
-pub(super) fn clear_suid_sgid(_path: &Path, file: &File, ids: GuestIds) -> Result<(), i32> {
+pub(super) fn clear_suid_sgid(file: &File, ids: GuestIds) -> Result<(), i32> {
     // The open file is the entry, so its own descriptor answers this without
     // naming anything.
     let meta = Stat::of_file(file)?;
