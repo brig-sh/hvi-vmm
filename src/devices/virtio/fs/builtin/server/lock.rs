@@ -286,9 +286,8 @@ mod tests {
     use super::super::testing::*;
     use super::super::MAX_WRITE;
     use super::*;
-    use crate::devices::virtio::fs::builtin::device::{
-        run_slow_request, serve_next, Step, VirtioFs,
-    };
+    use crate::devices::virtio::fs::builtin::device::VirtioFs;
+    use crate::devices::virtio::fs::builtin::queues::{run_slow_request, serve_next, Step};
     use crate::devices::virtio::Device as _;
 
     #[test]

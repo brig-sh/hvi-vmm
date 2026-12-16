@@ -1004,8 +1004,9 @@ mod tests {
     use super::testing::*;
     use super::wire::{get_u32, get_u64, put_u64};
     use super::*;
-    use crate::devices::virtio::fs::builtin::device::{wait_for_last_pass, VirtioFs};
-    use crate::devices::virtio::fs::builtin::worker::ServeContext;
+    use crate::devices::virtio::fs::builtin::device::VirtioFs;
+    use crate::devices::virtio::fs::builtin::queues::wait_for_last_pass;
+    use crate::devices::virtio::fs::builtin::queues::ServeContext;
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
         Device as _, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
