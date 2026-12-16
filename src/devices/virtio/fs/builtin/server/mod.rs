@@ -50,10 +50,15 @@ use crate::memory::{read_vectored_at_volatile, write_vectored_at_volatile, Guest
 use crate::LOG_PREFIX;
 
 mod fuse;
+mod wire;
 
 // The modules of the server import each other through this one.
 pub use fuse::opcode_name;
 use fuse::*;
+use wire::{
+    align8, error_response, get_u32, get_u64, put_i32, put_i64, put_u16, put_u32, put_u64,
+    success_response, write_direct_out_header,
+};
 
 const MAX_REQUEST: usize = 2 << 20;
 const MAX_WRITE: u32 = 1 << 20;
@@ -8206,32 +8211,6 @@ fn direct_buffers<'a>(
     Ok((buffers, total))
 }
 
-/// Writes a success `fuse_out_header` (`total_len`, error 0, `unique`)
-/// scattered across `output`'s leading `OUT_HEADER_LEN` bytes.
-///
-/// `direct_buffers(..., OUT_HEADER_LEN, ...)` excludes those bytes, so this
-/// never overlaps the direct-path payload it is called after.
-fn write_direct_out_header(
-    mem: &GuestRam,
-    output: &[(u64, u32)],
-    unique: u64,
-    total_len: u32,
-) -> io::Result<()> {
-    let mut header = [0u8; OUT_HEADER_LEN];
-    header[0..4].copy_from_slice(&total_len.to_le_bytes());
-    header[8..16].copy_from_slice(&unique.to_le_bytes());
-    let mut copied = 0usize;
-    for &(addr, len) in output {
-        if copied == header.len() {
-            break;
-        }
-        let n = (len as usize).min(header.len() - copied);
-        mem.write(addr, &header[copied..copied + n])?;
-        copied += n;
-    }
-    Ok(())
-}
-
 /// Gives up every POSIX lock made through `file`.
 fn unlock_posix(file: &File) {
     // SAFETY: all zeros is a valid `flock`, and names the whole file.
@@ -8279,59 +8258,6 @@ fn retry_on_interrupt(mut call: impl FnMut() -> libc::c_int) -> libc::c_int {
         }
         return result;
     }
-}
-
-fn success_response(unique: u64, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(OUT_HEADER_LEN + payload.len());
-    put_u32(&mut out, (OUT_HEADER_LEN + payload.len()) as u32);
-    put_i32(&mut out, 0);
-    put_u64(&mut out, unique);
-    out.extend_from_slice(payload);
-    out
-}
-
-fn error_response(unique: u64, errno: i32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(OUT_HEADER_LEN);
-    put_u32(&mut out, OUT_HEADER_LEN as u32);
-    put_i32(&mut out, -errno.abs());
-    put_u64(&mut out, unique);
-    out
-}
-
-fn align8(value: usize) -> usize {
-    (value + 7) & !7
-}
-
-fn get_u32(input: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        input.get(offset..offset + 4)?.try_into().ok()?,
-    ))
-}
-
-fn get_u64(input: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(
-        input.get(offset..offset + 8)?.try_into().ok()?,
-    ))
-}
-
-fn put_u16(out: &mut Vec<u8>, value: u16) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_i32(out: &mut Vec<u8>, value: i32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_i64(out: &mut Vec<u8>, value: i64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
 }
 
 /// The fixtures and request builders that the tests of the server share.
