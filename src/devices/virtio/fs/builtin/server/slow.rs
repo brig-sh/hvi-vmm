@@ -24,7 +24,7 @@ use super::dispatch::{self, Outcome};
 use super::fuse::*;
 use super::host::{self, sync_volume, Stat};
 use super::readahead::ListingWait;
-use super::wire::{error_response, get_u32, get_u64, success_response};
+use super::wire::{error_response, get_u32, get_u64, put_u32, success_response};
 use super::Server;
 use crate::memory::GuestRam;
 
@@ -213,13 +213,10 @@ impl Request {
                 source_offset,
                 target_offset,
                 len,
-            } => StepOutput::Finished(host::copy_range(
-                &source,
-                &target,
-                source_offset,
-                target_offset,
-                len,
-            )),
+            } => {
+                let copied = host::copy_range(&source, &target, source_offset, target_offset, len);
+                StepOutput::Finished(copied.map(copy_out))
+            }
             Work::Zero { file, start, end } => {
                 let step_end = end.min(start.saturating_add(ZERO_STEP_LEN));
                 match host::zero_range(&file, start, step_end) {
@@ -685,6 +682,14 @@ impl Server {
         }
         syncfs.failed.map_or(Ok(Err(Vec::new())), Err)
     }
+}
+
+/// Returns the reply of a COPY_FILE_RANGE that copied `copied` bytes.
+fn copy_out(copied: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    put_u32(&mut out, copied as u32);
+    put_u32(&mut out, 0);
+    out
 }
 
 /// Returns whether the ranges of `length` bytes at `left` and at `right`

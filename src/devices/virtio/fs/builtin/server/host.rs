@@ -24,7 +24,6 @@ use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd
 use std::path::Path;
 
 use super::fuse::*;
-use super::wire::put_u32;
 use super::MAX_WRITE;
 
 /// `fsctl` command behind `fsync_volume_np(3)`, `_IOW('A', 1, uint32_t)` in
@@ -182,13 +181,6 @@ impl Stat {
     pub(super) fn blksize(&self) -> u64 {
         nonnegative(i64::from(self.raw.st_blksize))
     }
-    /// Returns the device number of a device node.
-    ///
-    /// No caller reads it. It is kept so the type covers all of a `stat`.
-    #[allow(dead_code)]
-    fn rdev(&self) -> u64 {
-        self.raw.st_rdev as u64
-    }
     pub(super) fn atime(&self) -> i64 {
         self.raw.st_atime
     }
@@ -252,15 +244,15 @@ impl Stat {
 /// Copies up to `len` bytes from `source` at `source_offset` to `target` at
 /// `target_offset`.
 ///
-/// Returns the reply of a COPY_FILE_RANGE with the count of bytes copied, or
-/// the errno of the read or write that failed.
+/// Returns the count of bytes copied, or the errno of the read or write that
+/// failed.
 pub(super) fn copy_range(
     source: &File,
     target: &File,
     source_offset: u64,
     target_offset: u64,
     len: u64,
-) -> Result<Vec<u8>, i32> {
+) -> Result<u64, i32> {
     let mut copied = 0u64;
     let mut buffer = vec![0u8; MAX_WRITE as usize];
     while copied < len {
@@ -291,10 +283,7 @@ pub(super) fn copy_range(
             break;
         }
     }
-    let mut out = Vec::with_capacity(8);
-    put_u32(&mut out, copied as u32);
-    put_u32(&mut out, 0);
-    Ok(out)
+    Ok(copied)
 }
 
 /// Returns the current time as `(seconds, nanoseconds)` since the epoch.
@@ -575,13 +564,10 @@ pub(super) fn fchmodat(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<
 }
 
 /// Creates a FIFO relative to a directory descriptor.
-///
-/// macOS has no `mkfifoat`, so this calls `mknodat` with `S_IFIFO`.
 pub(super) fn mkfifoat(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
-    let kind = libc::S_IFIFO | (mode & 0o7777) as libc::mode_t;
-    // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated. The
-    // device number is unused for a FIFO and passed as zero.
-    let result = unsafe { libc::mknodat(dirfd.as_raw_fd(), name.as_ptr(), kind, 0) };
+    let mode = (mode & 0o7777) as libc::mode_t;
+    // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
+    let result = unsafe { libc::mkfifoat(dirfd.as_raw_fd(), name.as_ptr(), mode) };
     if result != 0 {
         return Err(guest_errno(io::Error::last_os_error()));
     }
@@ -747,7 +733,6 @@ pub(super) fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntry>, i32> {
 /// `parent` selects the form: `Some(fd)` resolves `name` relative to that
 /// descriptor, `None` treats it as a path from the host's root, which is only
 /// used for the export root itself.
-#[allow(dead_code)]
 pub(super) fn open_dir_nofollow_at(parent: Option<RawFd>, name: &[u8]) -> Result<OwnedFd, i32> {
     let name = CString::new(name).map_err(|_| EINVAL)?;
     record_host_op();
@@ -991,9 +976,9 @@ pub(super) fn rename(
         };
     }
     let host_flags = if flags & RENAME_EXCHANGE != 0 {
-        0x2
+        libc::RENAME_SWAP
     } else {
-        0x4
+        libc::RENAME_EXCL
     };
     // SAFETY: as above; renameatx_np takes the same pair of descriptors.
     let result = unsafe {
