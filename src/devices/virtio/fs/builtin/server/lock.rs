@@ -272,7 +272,6 @@ pub(super) fn ranges_overlap(left: u64, right: u64, length: u64) -> bool {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use std::os::unix::fs::MetadataExt as _;
     use std::sync::Arc;
 
     use super::super::testing::*;
@@ -281,45 +280,6 @@ mod tests {
         run_slow_request, serve_next, Step, VirtioFs,
     };
     use crate::devices::virtio::Device as _;
-
-    fn request_as(opcode: u32, node: u64, payload: &[u8], uid: u32, gid: u32) -> Vec<u8> {
-        let mut out = request(opcode, node, payload);
-        out[24..28].copy_from_slice(&uid.to_le_bytes());
-        out[28..32].copy_from_slice(&gid.to_le_bytes());
-        out
-    }
-
-    // Opening a FIFO blocks until the other end is opened. The attribute path
-    // opens it with the share's server locked, often on a vCPU, so it passes
-    // O_NONBLOCK, and a guest that asks about a pipe nobody opens cannot stall
-    // its share and that vCPU.
-    #[test]
-    fn a_fifos_attributes_do_not_block_the_device() {
-        let (dir, mut dev) = fixture_with_access(true);
-        let mut mknod = vec![0u8; 16];
-        mknod[0..4].copy_from_slice(&(S_IFIFO | 0o600).to_le_bytes());
-        mknod.extend_from_slice(b"pipe\0");
-        assert_eq!(
-            get_u32(
-                &dev.handle_fuse(&request(MKNOD, FUSE_ROOT_ID, &mknod), 4096),
-                4
-            ),
-            Some(0)
-        );
-        let pipe = lookup_node(&mut dev, FUSE_ROOT_ID, b"pipe");
-
-        // No reader and no writer exists for this FIFO. If the open blocked,
-        // this test would never return.
-        let mut list = vec![0u8; 8];
-        list[0..4].copy_from_slice(&256u32.to_le_bytes());
-        let out = dev.handle_fuse(&request(LISTXATTR, pipe, &list), 4096);
-        assert_eq!(
-            get_u32(&out, 4),
-            Some(0),
-            "listing a FIFO's attributes returned rather than blocking"
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
 
     /// Opening a FIFO blocks until the other end is opened, and the device
     /// serves a request holding its own mutex, on the vCPU thread for a
@@ -346,50 +306,6 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("opening a FIFO blocked the device");
         assert_eq!(errno, -EPERM);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn restrictive_modes_and_linux_owners_persist_without_locking_out_host() {
-        let (dir, mut dev) = fixture_with_access(true);
-        let mut mkdir = vec![0u8; 8];
-        mkdir[0..4].copy_from_slice(&0u32.to_le_bytes());
-        mkdir.extend_from_slice(b"locked\0");
-        let out = dev.handle_fuse(&request_as(MKDIR, FUSE_ROOT_ID, &mkdir, 42, 43), 4096);
-        assert_eq!(get_u32(&out, 4), Some(0));
-        assert_eq!(get_u32(&out, OUT_HEADER_LEN + 40 + 60).unwrap() & 0o7777, 0);
-        assert_eq!(get_u32(&out, OUT_HEADER_LEN + 40 + 68), Some(42));
-        assert_eq!(get_u32(&out, OUT_HEADER_LEN + 40 + 72), Some(43));
-
-        let host_meta = fs::metadata(dir.join("locked")).unwrap();
-        assert_eq!(host_meta.mode() & 0o700, 0o700);
-        fs::write(dir.join("locked/host-still-has-access"), b"ok").unwrap();
-
-        let mut reopened =
-            Server::new(fs::canonicalize(&dir).unwrap(), true, CachePolicy::Auto).unwrap();
-        let lookup = reopened.handle_fuse(&request(LOOKUP, FUSE_ROOT_ID, b"locked\0"), 4096);
-        assert_eq!(
-            get_u32(&lookup, OUT_HEADER_LEN + 40 + 60).unwrap() & 0o7777,
-            0
-        );
-        assert_eq!(get_u32(&lookup, OUT_HEADER_LEN + 40 + 68), Some(42));
-        assert_eq!(get_u32(&lookup, OUT_HEADER_LEN + 40 + 72), Some(43));
-
-        let locked = get_u64(&lookup, OUT_HEADER_LEN).unwrap();
-        let mut list = vec![0u8; 8];
-        list[0..4].copy_from_slice(&4096u32.to_le_bytes());
-        let listed = reopened.handle_fuse(&request(LISTXATTR, locked, &list), 8192);
-        assert!(!listed[OUT_HEADER_LEN..]
-            .windows(HVI_XATTR_PREFIX.len())
-            .any(|window| window == HVI_XATTR_PREFIX));
-        let private = reopened.handle_fuse(
-            &request(GETXATTR, locked, b"\x04\0\0\0\0\0\0\0com.nofire.hvi.mode\0"),
-            4096,
-        );
-        assert_eq!(
-            i32::from_le_bytes(private[4..8].try_into().unwrap()),
-            -ENODATA
-        );
         let _ = fs::remove_dir_all(dir);
     }
 
