@@ -28,6 +28,7 @@ use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::config::FsConfig;
+use crate::devices::virtio::fs::config_space;
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, Queue};
 use crate::io_threads::HostWork;
@@ -36,7 +37,19 @@ use crate::sandbox::Thread;
 use crate::teardown::StopToken;
 use crate::LOG_PREFIX;
 
-use super::{config_space, queue_count, GUEST_FEATURES};
+/// The feature bits the guest may negotiate, before intersecting with what the
+/// daemon offers.
+///
+/// Bit 28 is `VIRTIO_RING_F_INDIRECT_DESC` and bit 29
+/// `VIRTIO_RING_F_EVENT_IDX`, which the daemon serves, since it walks the
+/// rings.
+const GUEST_FEATURES: u64 = (1 << 28) | (1 << 29);
+
+/// Returns the virtqueue count for a device with `request_queues` request
+/// queues, counting the hiprio queue the spec puts first.
+fn queue_count(request_queues: usize) -> usize {
+    request_queues + 1
+}
 
 /// What a shutdown needs from a device, taken once while it is being built.
 ///
@@ -192,7 +205,7 @@ pub struct VhostUserFs {
     kick: Vec<EventFd>,
     /// The eventfd per queue the daemon writes once it has used a buffer.
     call: Vec<EventFd>,
-    /// The device config space, which [`config_space`] builds.
+    /// The configuration space, which [`config_space::encode`] builds.
     config: Vec<u8>,
     /// What the daemon offers, already intersected with [`GUEST_FEATURES`].
     device_features: u64,
@@ -325,7 +338,7 @@ impl VhostUserFs {
             handed_over: vec![false; queues],
             kick,
             call,
-            config: config_space(tag, request_queues as u32),
+            config: config_space::encode(tag, request_queues as u32),
             device_features: offered & GUEST_FEATURES,
             queue_max_sizes: vec![queue_size; queues],
             protocol_features_offered,
@@ -1448,5 +1461,11 @@ mod tests {
                 FrontendReq::GET_VRING_BASE,
             ]
         );
+    }
+
+    #[test]
+    fn hiprio_queue_is_counted() {
+        assert_eq!(super::queue_count(1), 2);
+        assert_eq!(super::queue_count(4), 5);
     }
 }
