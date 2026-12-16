@@ -518,6 +518,7 @@ pub(super) mod testing {
     use super::wire::{get_u32, get_u64, put_u32, put_u64};
     use super::*;
     use crate::devices::virtio::fs::builtin::device::VirtioFs;
+    use crate::devices::virtio::fs::builtin::queues::{ChainOutcome, ServeContext, SlowChain};
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
         Device as _, QUEUE_MAX_SIZE, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
@@ -528,7 +529,7 @@ pub(super) mod testing {
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
     /// Returns a FUSE request of `opcode` on `node` that carries `payload`.
-    pub(super) fn request(opcode: u32, node: u64, payload: &[u8]) -> Vec<u8> {
+    pub(in super::super) fn request(opcode: u32, node: u64, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         put_u32(&mut out, (IN_HEADER_LEN + payload.len()) as u32);
         put_u32(&mut out, opcode);
@@ -556,15 +557,15 @@ pub(super) mod testing {
         (dir, fs)
     }
 
-    pub(super) fn fixture_with_access(writable: bool) -> (PathBuf, Server) {
+    pub(in super::super) fn fixture_with_access(writable: bool) -> (PathBuf, Server) {
         fixture_with_cache(writable, CachePolicy::Auto)
     }
 
-    pub(super) fn fixture() -> (PathBuf, Server) {
+    pub(in super::super) fn fixture() -> (PathBuf, Server) {
         fixture_with_access(false)
     }
 
-    pub(super) fn lookup_node(dev: &mut Server, parent: u64, name: &[u8]) -> u64 {
+    pub(in super::super) fn lookup_node(dev: &mut Server, parent: u64, name: &[u8]) -> u64 {
         let mut payload = name.to_vec();
         payload.push(0);
         let out = dev.handle_fuse(&request(LOOKUP, parent, &payload), 4096);
@@ -572,7 +573,7 @@ pub(super) mod testing {
         get_u64(&out, OUT_HEADER_LEN).unwrap()
     }
 
-    pub(super) fn open_rw(dev: &mut Server, node: u64) -> u64 {
+    pub(in super::super) fn open_rw(dev: &mut Server, node: u64) -> u64 {
         let mut input = vec![0u8; 8];
         input[0..4].copy_from_slice(&LINUX_O_RDWR.to_le_bytes());
         let out = dev.handle_fuse(&request(OPEN, node, &input), 4096);
@@ -724,7 +725,7 @@ pub(super) mod testing {
     ///
     /// The chain is laid out the way Linux sends a request: the in header, its
     /// arguments, and a reply descriptor at `out` for a bare out header.
-    pub(super) fn queue_chain(
+    pub(in super::super) fn queue_chain(
         mem: &GuestRam,
         desc: u64,
         avail: u64,
@@ -783,7 +784,7 @@ pub(super) mod testing {
         lock
     }
 
-    pub(super) fn whole_file_write_lock(fh: u64, flock: bool) -> Vec<u8> {
+    pub(in super::super) fn whole_file_write_lock(fh: u64, flock: bool) -> Vec<u8> {
         whole_file_lock(fh, LINUX_F_WRLCK, flock)
     }
 
@@ -803,12 +804,21 @@ pub(super) mod testing {
             .expect("the drain should park the request rather than block on the lock")
     }
 
+    /// Takes the request at the head of the request queue, as the worker does,
+    /// and returns its chain with the slow work left to run.
+    pub(super) fn take_slow_chain(context: &ServeContext<'_>) -> SlowChain {
+        match context.lock_server().serve_next(usize::from(REQ_QUEUE)) {
+            ChainOutcome::Slow(chain) => *chain,
+            _ => panic!("the request should have slow work left"),
+        }
+    }
+
     /// Queues a SETLKW through handle `waiter` on `node`, whose lock another
     /// handle holds, and drains it once so that it parks.
     ///
     /// Returns the device, the guest RAM, the ring addresses and the reply
     /// address.
-    pub(super) fn park_a_setlkw(
+    pub(in super::super) fn park_a_setlkw(
         dev: Server,
         waiter: u64,
         node: u64,
@@ -840,7 +850,7 @@ pub(super) mod testing {
         (dev, mem, (desc, avail, used), out)
     }
 
-    pub(super) const REQ_QUEUE: u16 = 0;
+    pub(in super::super) const REQ_QUEUE: u16 = 0;
 
     /// Puts the request queue into `dev`, ready at the given rings and `size`
     /// entries deep.
@@ -848,7 +858,7 @@ pub(super) mod testing {
     /// Each call activates `dev` again, with an interrupt the tests read
     /// through `VirtioFs::is_raised`, and serves the queues once, so the server
     /// begins the session of that activation.
-    pub(super) fn set_ready_queue(
+    pub(in super::super) fn set_ready_queue(
         dev: &mut VirtioFs,
         mem: &GuestRam,
         size: u32,
@@ -873,7 +883,7 @@ pub(super) mod testing {
         dev.drain_notified(mem);
     }
 
-    pub(super) fn write_desc(
+    pub(in super::super) fn write_desc(
         mem: &GuestRam,
         table: u64,
         idx: u16,
@@ -891,7 +901,7 @@ pub(super) mod testing {
 
     /// Publishes `head` as the one available buffer and serves the queue as the
     /// worker does.
-    pub(super) fn notify_head(dev: &mut VirtioFs, mem: &GuestRam, avail: u64, head: u16) {
+    pub(in super::super) fn notify_head(dev: &mut VirtioFs, mem: &GuestRam, avail: u64, head: u16) {
         mem.write_u16(avail + 2, 1).unwrap(); // avail.idx
         mem.write_u16(avail + 4, head).unwrap(); // avail.ring[0]
         dev.drain_notified(mem);
@@ -902,7 +912,12 @@ pub(super) mod testing {
         mem.read_u32(used + 4 + 4).unwrap()
     }
 
-    pub(super) fn fuse_in_header(len: u32, opcode: u32, unique: u64, nodeid: u64) -> Vec<u8> {
+    pub(in super::super) fn fuse_in_header(
+        len: u32,
+        opcode: u32,
+        unique: u64,
+        nodeid: u64,
+    ) -> Vec<u8> {
         let mut h = vec![0u8; IN_HEADER_LEN];
         h[0..4].copy_from_slice(&len.to_le_bytes());
         h[4..8].copy_from_slice(&opcode.to_le_bytes());
@@ -966,7 +981,8 @@ pub(super) mod testing {
     ///
     /// The tuple holds the export's directory, the device, guest RAM, the
     /// address of the used ring and the addresses of the two replies.
-    pub(super) fn device_with_a_sync_queued() -> (PathBuf, VirtioFs, Arc<GuestRam>, u64, [u64; 2]) {
+    pub(in super::super) fn device_with_a_sync_queued(
+    ) -> (PathBuf, VirtioFs, Arc<GuestRam>, u64, [u64; 2]) {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("f"), b"hello").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
@@ -991,6 +1007,23 @@ pub(super) mod testing {
         queue_chain(&mem, desc, avail, 1, base + 0x2000, replies[1], &flush);
         (dir, dev, mem, used, replies)
     }
+
+    /// Returns the number of handles the guest has open on `server`.
+    pub(in super::super) fn open_handle_count(server: &Server) -> usize {
+        server.open_handle_count()
+    }
+
+    /// The numbers of the FUSE protocol that the tests outside the server use.
+    pub(in super::super) mod numbers {
+        use crate::devices::virtio::fs::builtin::server::fuse;
+
+        pub(in super::super::super) const FUSE_ROOT_ID: u64 = fuse::FUSE_ROOT_ID;
+        pub(in super::super::super) const GETATTR: u32 = fuse::GETATTR;
+        pub(in super::super::super) const OUT_HEADER_LEN: usize = fuse::OUT_HEADER_LEN;
+        pub(in super::super::super) const READ: u32 = fuse::READ;
+        pub(in super::super::super) const SETLK: u32 = fuse::SETLK;
+        pub(in super::super::super) const SYNCFS: u32 = fuse::SYNCFS;
+    }
 }
 
 #[cfg(test)]
@@ -998,19 +1031,10 @@ pub(super) mod testing {
 // than the per-request path the ban in clippy.toml is about.
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
 
     use super::testing::*;
     use super::wire::{get_u32, get_u64, put_u64};
     use super::*;
-    use crate::devices::virtio::fs::builtin::device::VirtioFs;
-    use crate::devices::virtio::fs::builtin::queues::ServeContext;
-    use crate::devices::virtio::mmio::testing::{self, Rings};
-    use crate::devices::virtio::{
-        Device as _, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
-    };
-    use crate::memory::GuestRam;
 
     // Takes the time of the metadata path, where a build tree, an `ls -R` or a
     // source checkout spends most of its requests.
@@ -1271,398 +1295,6 @@ mod tests {
         let opened = dev.handle_fuse(&request(OPEN, issue, &open), 4096);
         // No FOPEN_KEEP_CACHE on a writable share.
         assert_eq!(get_u32(&opened, OUT_HEADER_LEN + 8), Some(0));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn common_registers_follow_virtio_1_2() {
-        let (dir, dev) = fixture();
-        let base = 0x4000_0000u64;
-        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x4000)]));
-        let rings = Rings {
-            size: 8,
-            desc_table: base,
-            avail_ring: base + 0x1000,
-            used_ring: base + 0x2000,
-        };
-        let dev = VirtioFs::new(dev, "rootfs").unwrap();
-        testing::assert_common_registers(dev, &mem, rings);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    // The worker can find the device activated again before it has looked at
-    // the reset in between. It still ends the session first, so a request
-    // parked in the old one reaches no ring of the new one.
-    #[test]
-    fn activation_right_after_a_reset_begins_a_new_session() {
-        let (dir, mut dev) = fixture_with_access(true);
-        fs::write(dir.join("f"), b"").unwrap();
-        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
-        let holder = open_rw(&mut dev, node);
-        let waiter = open_rw(&mut dev, node);
-        let out = dev.handle_fuse(
-            &request(SETLK, node, &whole_file_write_lock(holder, true)),
-            4096,
-        );
-        assert_eq!(get_u32(&out, 4), Some(0));
-
-        let (mut dev, mem, (desc, avail, used), _) = park_a_setlkw(dev, waiter, node, true);
-        dev.reset();
-        mem.write_u16(avail + 2, 0).unwrap();
-        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
-        assert!(!dev.lock().has_lock_waiters());
-        assert_eq!(dev.lock().open_handle_count(), 0);
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    // The direct-path tests below drive a real virtqueue over a `GuestRam`
-    // backed by a plain `Vec<u8>`, the same pattern `virtio::net` uses.
-    // Everything above this point exercises `handle_fuse` with no guest memory,
-    // which is the buffered path. These tests go through the device's `notify`
-    // and the worker's serving instead, so the READ/WRITE direct path in
-    // `dispatch` is what runs.
-
-    #[test]
-    fn published_chain_is_served_by_the_worker_and_raises_the_interrupt() {
-        let (dir, mut dev) = fixture_with_access(true);
-        fs::write(dir.join("f"), b"hello").unwrap();
-        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
-        let fh = open_rw(&mut dev, node);
-
-        let base = 0x4000_0000u64;
-        let mem = GuestRam::from_ranges(&[(base, 0x10000)]);
-        let (desc, avail, used, in_buf, out) = (
-            base,
-            base + 0x100,
-            base + 0x200,
-            base + 0x1000,
-            base + 0x2000,
-        );
-        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
-        set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
-
-        let mut req = fuse_in_header(80, READ, 0x1234, node);
-        let mut args = vec![0u8; 40];
-        args[0..8].copy_from_slice(&fh.to_le_bytes());
-        args[16..20].copy_from_slice(&5u32.to_le_bytes());
-        req.extend_from_slice(&args);
-        mem.write(in_buf, &req).unwrap();
-        write_desc(
-            &mem,
-            desc,
-            0,
-            in_buf,
-            req.len() as u32,
-            VIRTQ_DESC_F_NEXT,
-            1,
-        );
-        write_desc(
-            &mem,
-            desc,
-            1,
-            out,
-            OUT_HEADER_LEN as u32 + 5,
-            VIRTQ_DESC_F_WRITE,
-            0,
-        );
-        mem.write_u16(avail + 2, 1).unwrap(); // avail.idx
-        mem.write_u16(avail + 4, 0).unwrap(); // avail.ring[0] = head 0
-
-        dev.drain_notified(&mem);
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
-        let mut got = [0u8; 5];
-        mem.read(out + OUT_HEADER_LEN as u64, &mut got).unwrap();
-        assert_eq!(&got, b"hello");
-        assert!(dev.is_raised());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    // Linux lays a request out in an indirect table when the device offers
-    // `VIRTIO_RING_F_INDIRECT_DESC`.
-    #[test]
-    fn request_in_an_indirect_table_is_served() {
-        let (dir, mut dev) = fixture_with_access(true);
-        fs::write(dir.join("f"), b"hello").unwrap();
-        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
-        let fh = open_rw(&mut dev, node);
-
-        let base = 0x4000_0000u64;
-        let mem = GuestRam::from_ranges(&[(base, 0x10000)]);
-        let (desc, avail, used) = (base, base + 0x100, base + 0x200);
-        let (in_buf, out, table) = (base + 0x1000, base + 0x2000, base + 0x3000);
-        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
-        assert_ne!(
-            dev.features() & (1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_INDIRECT_DESC),
-            0
-        );
-        set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
-
-        let mut req = fuse_in_header(80, READ, 0x1234, node);
-        let mut args = vec![0u8; 40];
-        args[0..8].copy_from_slice(&fh.to_le_bytes());
-        args[16..20].copy_from_slice(&5u32.to_le_bytes());
-        req.extend_from_slice(&args);
-        mem.write(in_buf, &req).unwrap();
-        write_desc(
-            &mem,
-            table,
-            0,
-            in_buf,
-            req.len() as u32,
-            VIRTQ_DESC_F_NEXT,
-            1,
-        );
-        write_desc(
-            &mem,
-            table,
-            1,
-            out,
-            OUT_HEADER_LEN as u32 + 5,
-            VIRTQ_DESC_F_WRITE,
-            0,
-        );
-        write_desc(&mem, desc, 0, table, 2 * 16, VIRTQ_DESC_F_INDIRECT, 0);
-        notify_head(&mut dev, &mem, avail, 0);
-
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
-        let mut got = [0u8; 5];
-        mem.read(out + OUT_HEADER_LEN as u64, &mut got).unwrap();
-        assert_eq!(&got, b"hello");
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn concurrent_notifies_during_a_drain_leave_nothing_stranded() {
-        const REQS: u16 = 64;
-        const QUEUE_SIZE: u32 = 128;
-        // Spaced generously so a GETATTR response (well under 0x200 bytes) can
-        // never reach into the next request's input buffer.
-        const STRIDE: u64 = 0x400;
-
-        let (dir, dev) = fixture();
-        let dev = Arc::new(Mutex::new(VirtioFs::new(dev, "rootfs").unwrap()));
-
-        let base = 0x4000_0000u64;
-        let mem = Arc::new(GuestRam::from_ranges(&[(base, 0x20000)]));
-        let (desc, avail, used) = (base, base + 0x1000, base + 0x2000);
-        let bufs = base + 0x4000;
-
-        {
-            let mut d = dev.lock().unwrap();
-            set_ready_queue(&mut d, &mem, QUEUE_SIZE, desc, avail, used);
-        }
-
-        // Lay out REQS independent 2-descriptor chains up front -- guest
-        // descriptor tables are static, only avail/used move as requests are
-        // published and serviced.
-        for i in 0..REQS {
-            let head = i * 2;
-            let in_buf = bufs + u64::from(i) * STRIDE;
-            let out_buf = in_buf + STRIDE / 2;
-            let req = request(GETATTR, FUSE_ROOT_ID, &[]);
-            mem.write(in_buf, &req).unwrap();
-            write_desc(
-                &mem,
-                desc,
-                head,
-                in_buf,
-                req.len() as u32,
-                VIRTQ_DESC_F_NEXT,
-                head + 1,
-            );
-            write_desc(
-                &mem,
-                desc,
-                head + 1,
-                out_buf,
-                (STRIDE / 2) as u32,
-                VIRTQ_DESC_F_WRITE,
-                0,
-            );
-        }
-
-        let stop = Arc::new(AtomicBool::new(false));
-
-        // Stands in for the vCPU thread. It publishes one request at a time and
-        // notifies the queue after each, and the notify serves the request when
-        // the worker does not have the server.
-        let producer = {
-            let dev = Arc::clone(&dev);
-            let mem = Arc::clone(&mem);
-            std::thread::spawn(move || {
-                for i in 0..REQS {
-                    mem.write_u16(avail + 4 + u64::from(i) * 2, i * 2).unwrap();
-                    mem.write_u16(avail + 2, i + 1).unwrap(); // avail.idx
-                    dev.lock().unwrap().notify(&mem, REQ_QUEUE);
-                    std::thread::yield_now();
-                }
-            })
-        };
-
-        // Stands in for the worker thread, which serves without the device's
-        // lock.
-        let drainer = {
-            let (server, shared) = dev.lock().unwrap().serving_parts();
-            let mem = Arc::clone(&mem);
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let serving = ServeContext::new(&server, &shared, &mem);
-                while !stop.load(Ordering::Relaxed) {
-                    serving.serve();
-                    std::thread::yield_now();
-                }
-                // Stands in for the pass that the wake of the last notify
-                // starts. It sees every notify the producer made, since
-                // `producer.join()` happens before `stop.store` below.
-                serving.serve();
-            })
-        };
-
-        producer.join().unwrap();
-        stop.store(true, Ordering::Relaxed);
-        drainer.join().unwrap();
-
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            REQS,
-            "every published request must be serviced exactly once -- none \
-             stranded, none double-serviced"
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    // The requests a vCPU handed to the worker hold chains of the queues the
-    // reset takes back. One that outlived the reset would be answered into the
-    // ring the driver lays out next.
-    #[test]
-    fn reset_drops_the_requests_deferred_to_the_worker() {
-        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
-        dev.notify(&mem, REQ_QUEUE);
-        assert!(dev.lock().has_deferred(), "the sync waits for the worker");
-
-        dev.reset();
-        let base = 0x4000_0000u64;
-        let (desc, avail) = (base, base + 0x100);
-        mem.write_u16(avail + 2, 0).unwrap();
-        mem.write_u16(used + 2, 0).unwrap();
-        set_ready_queue(&mut dev, &mem, 16, desc, avail, used);
-        assert!(!dev.lock().has_deferred());
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    // A driver that makes one chain available again and again gets no request
-    // kept for each time. What the server does not keep stays on the queue, and
-    // the worker serves it there.
-    #[test]
-    fn vcpu_leaves_no_more_requests_than_the_queue_has_entries() {
-        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
-        let avail = 0x4000_0000u64 + 0x100;
-        // The ring of 16 entries names the sync's chain 16 times, and then 16
-        // times more.
-        for slot in 0..16u64 {
-            mem.write_u16(avail + 4 + slot * 2, 0).unwrap();
-        }
-        mem.write_u16(avail + 2, 16).unwrap();
-        dev.notify(&mem, REQ_QUEUE);
-        dev.notify(&mem, REQ_QUEUE);
-        assert!(!dev.lock().can_defer(16), "the vCPU kept 16 for the worker");
-        mem.write_u16(avail + 2, 32).unwrap();
-        dev.notify(&mem, REQ_QUEUE);
-        assert!(
-            dev.lock().can_defer(17),
-            "more were kept than a queue holds"
-        );
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
-
-        dev.drain_notified(&mem);
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            32,
-            "each chain made available is answered once"
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    // The worker sets a slow request aside while it is in another. The last
-    // pass before the stop is not over until that one is served too.
-    #[test]
-    fn last_pass_before_the_stop_serves_a_request_it_set_aside() {
-        let (dir, dev, mem, used, _) = device_with_a_sync_queued();
-        let base = 0x4000_0000u64;
-        let mut syncfs = fuse_in_header(48, SYNCFS, 0x79, FUSE_ROOT_ID);
-        syncfs.extend_from_slice(&[0u8; 8]);
-        queue_chain(
-            &mem,
-            base,
-            base + 0x100,
-            2,
-            base + 0x3000,
-            base + 0xa000,
-            &syncfs,
-        );
-        let (server, shared) = dev.serving_parts();
-
-        let worker = {
-            let (server, shared, mem) =
-                (Arc::clone(&server), Arc::clone(&shared), Arc::clone(&mem));
-            std::thread::spawn(move || {
-                while shared.pending_last_pass().is_none() {
-                    std::thread::yield_now();
-                }
-                ServeContext::new(&server, &shared, &mem).serve();
-            })
-        };
-        shared.wait_for_last_requests(&server, &mem);
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            3,
-            "the SYNCFS was left out"
-        );
-        worker.join().unwrap();
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    // The vCPUs' stop gives the worker a bounded time to serve what the guest
-    // left on the queue, and what the vCPUs handed to it.
-    #[test]
-    fn last_pass_before_the_stop_serves_the_requests_left() {
-        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
-        // The vCPU serves the flush and hands the sync to the worker.
-        dev.notify(&mem, REQ_QUEUE);
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
-        let (server, shared) = dev.serving_parts();
-
-        let worker = {
-            let (server, shared, mem) =
-                (Arc::clone(&server), Arc::clone(&shared), Arc::clone(&mem));
-            std::thread::spawn(move || {
-                while shared.pending_last_pass().is_none() {
-                    std::thread::yield_now();
-                }
-                ServeContext::new(&server, &shared, &mem).serve();
-            })
-        };
-        shared.wait_for_last_requests(&server, &mem);
-        assert_eq!(
-            mem.read_u16(used + 2).unwrap(),
-            2,
-            "the sync was not served"
-        );
-        worker.join().unwrap();
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn driver_failure_ends_the_session() {
-        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
-        dev.driver_failed();
-        assert!(dev.take_wake(), "the worker ends the session");
-        dev.notify(&mem, REQ_QUEUE);
-        dev.drain_notified(&mem);
-        assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
-        assert_eq!(dev.lock().open_handle_count(), 0);
         let _ = fs::remove_dir_all(dir);
     }
 

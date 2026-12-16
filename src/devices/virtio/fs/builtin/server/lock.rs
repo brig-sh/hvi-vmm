@@ -287,7 +287,7 @@ mod tests {
     use super::super::MAX_WRITE;
     use super::*;
     use crate::devices::virtio::fs::builtin::device::VirtioFs;
-    use crate::devices::virtio::fs::builtin::queues::{ChainOutcome, ServeContext};
+    use crate::devices::virtio::fs::builtin::queues::ServeContext;
     use crate::devices::virtio::Device as _;
 
     #[test]
@@ -888,13 +888,8 @@ mod tests {
         queue_chain(&mem, desc, avail, 2, base + 0x3000, base + 0xa000, &unlock);
 
         let (server, shared) = dev.serving_parts();
-        let outcome = ServeContext::new(&server, &shared, &mem)
-            .lock_server()
-            .serve_next(0);
-        let ChainOutcome::Slow(chain) = outcome else {
-            panic!("the worker should get the sync's work back");
-        };
-        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
+        let chain = take_slow_chain(&ServeContext::new(&server, &shared, &mem));
+        ServeContext::new(&server, &shared, &mem).run_slow_request(chain);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 3);
         assert_eq!(mem.read_u16(used + 4).unwrap(), 6, "the unlock is first");
         assert_eq!(mem.read_u16(used + 12).unwrap(), 0, "then the waiter");
@@ -960,13 +955,8 @@ mod tests {
         sync.extend_from_slice(&payload);
         queue_chain(&mem, desc, avail, 1, base + 0x2000, base + 0x9000, &sync);
         let (server, shared) = dev.serving_parts();
-        let outcome = ServeContext::new(&server, &shared, &mem)
-            .lock_server()
-            .serve_next(0);
-        let ChainOutcome::Slow(chain) = outcome else {
-            panic!("the worker should get the sync's work back");
-        };
-        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
+        let chain = take_slow_chain(&ServeContext::new(&server, &shared, &mem));
+        ServeContext::new(&server, &shared, &mem).run_slow_request(chain);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
         assert_eq!(mem.read_u16(used + 4).unwrap(), 0, "the waiter is first");
         assert!(!dev.lock().has_lock_waiters());
