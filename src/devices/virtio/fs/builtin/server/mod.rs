@@ -1005,7 +1005,6 @@ mod tests {
     use super::wire::{get_u32, get_u64, put_u64};
     use super::*;
     use crate::devices::virtio::fs::builtin::device::VirtioFs;
-    use crate::devices::virtio::fs::builtin::queues::wait_for_last_pass;
     use crate::devices::virtio::fs::builtin::queues::ServeContext;
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
@@ -1508,11 +1507,7 @@ mod tests {
             let mem = Arc::clone(&mem);
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
-                let serving = ServeContext {
-                    server: &server,
-                    shared: &shared,
-                    ram: &mem,
-                };
+                let serving = ServeContext::new(&server, &shared, &mem);
                 while !stop.load(Ordering::Relaxed) {
                     serving.serve();
                     std::thread::yield_now();
@@ -1616,15 +1611,10 @@ mod tests {
                 while shared.pending_last_pass().is_none() {
                     std::thread::yield_now();
                 }
-                ServeContext {
-                    server: &server,
-                    shared: &shared,
-                    ram: &mem,
-                }
-                .serve();
+                ServeContext::new(&server, &shared, &mem).serve();
             })
         };
-        wait_for_last_pass(&shared, &server, &mem);
+        shared.wait_for_last_requests(&server, &mem);
         assert_eq!(
             mem.read_u16(used + 2).unwrap(),
             3,
@@ -1651,15 +1641,10 @@ mod tests {
                 while shared.pending_last_pass().is_none() {
                     std::thread::yield_now();
                 }
-                ServeContext {
-                    server: &server,
-                    shared: &shared,
-                    ram: &mem,
-                }
-                .serve();
+                ServeContext::new(&server, &shared, &mem).serve();
             })
         };
-        wait_for_last_pass(&shared, &server, &mem);
+        shared.wait_for_last_requests(&server, &mem);
         assert_eq!(
             mem.read_u16(used + 2).unwrap(),
             2,

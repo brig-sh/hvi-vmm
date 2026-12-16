@@ -715,7 +715,7 @@ mod tests {
     use super::super::testing::*;
     use super::*;
     use crate::devices::virtio::fs::builtin::device::VirtioFs;
-    use crate::devices::virtio::fs::builtin::queues::{run_slow_request, serve_next, Step};
+    use crate::devices::virtio::fs::builtin::queues::{ChainOutcome, ServeContext};
     use crate::devices::virtio::Device as _;
 
     /// Creates `name` under the root and writes `bytes` into it, leaving the
@@ -1041,11 +1041,13 @@ mod tests {
     fn worker_serves_a_waiting_quick_request_before_a_slow_step() {
         let (dir, dev, mem, used, _) = device_with_a_sync_queued();
         let (server, shared) = dev.serving_parts();
-        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
-        let Step::Slow(pending) = step else {
+        let outcome = ServeContext::new(&server, &shared, &mem)
+            .lock_server()
+            .serve_next(0);
+        let ChainOutcome::Slow(chain) = outcome else {
             panic!("the worker should get the sync's work back");
         };
-        run_slow_request(&shared, &server, &mem, *pending);
+        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
         assert_eq!(mem.read_u16(used + 4).unwrap(), 3, "the flush is first");
         assert_eq!(mem.read_u16(used + 12).unwrap(), 0, "the sync follows");
@@ -1071,12 +1073,14 @@ mod tests {
             &syncfs,
         );
         let (server, shared) = dev.serving_parts();
-        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
-        let Step::Slow(pending) = step else {
+        let outcome = ServeContext::new(&server, &shared, &mem)
+            .lock_server()
+            .serve_next(0);
+        let ChainOutcome::Slow(chain) = outcome else {
             panic!("the worker should get the sync's work back");
         };
 
-        run_slow_request(&shared, &server, &mem, *pending);
+        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 2, "the flush and the sync");
         assert!(dev.lock().has_deferred(), "the SYNCFS is kept");
         dev.drain_notified(&mem);
@@ -1230,8 +1234,10 @@ mod tests {
         let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
         queue_chain(&mem, desc, avail, 0, base + 0x1000, base + 0x8000, &zero);
         let (server, shared) = dev.serving_parts();
-        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
-        let Step::Slow(pending) = step else {
+        let outcome = ServeContext::new(&server, &shared, &mem)
+            .lock_server()
+            .serve_next(0);
+        let ChainOutcome::Slow(chain) = outcome else {
             panic!("the worker should get the zeroing back");
         };
 
@@ -1257,7 +1263,7 @@ mod tests {
             "only the zeroing should be in flight"
         );
 
-        run_slow_request(&shared, &server, &mem, *pending);
+        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
         assert_eq!(fs::read(dir.join("f")).unwrap(), vec![0u8; 8192]);
         dev.drain_notified(&mem);
@@ -1293,8 +1299,10 @@ mod tests {
         let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
         queue_chain(&mem, desc, avail, 0, base + 0x1000, base + 0x8000, &zero);
         let (server, shared) = dev.serving_parts();
-        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
-        let Step::Slow(pending) = step else {
+        let outcome = ServeContext::new(&server, &shared, &mem)
+            .lock_server()
+            .serve_next(0);
+        let ChainOutcome::Slow(chain) = outcome else {
             panic!("the worker should get the zeroing back");
         };
 
@@ -1316,7 +1324,7 @@ mod tests {
             "only the zeroing should be in flight"
         );
 
-        run_slow_request(&shared, &server, &mem, *pending);
+        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 2);
         assert_eq!(fs::read(dir.join("a")).unwrap(), vec![0u8; 8192]);
         dev.drain_notified(&mem);
@@ -1726,15 +1734,17 @@ mod tests {
         let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
         queue_chain(&mem, desc, avail, 0, base + 0x1000, base + 0x8000, &zero);
         let (server, shared) = dev.serving_parts();
-        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
-        let Step::Slow(pending) = step else {
+        let outcome = ServeContext::new(&server, &shared, &mem)
+            .lock_server()
+            .serve_next(0);
+        let ChainOutcome::Slow(chain) = outcome else {
             panic!("the worker should get the zeroing back");
         };
 
         // No vCPU notifies: the chain waits on the queue.
         let open = truncating_open(node);
         queue_chain(&mem, desc, avail, 1, base + 0x2000, base + 0x9000, &open);
-        run_slow_request(&shared, &server, &mem, *pending);
+        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
         assert_eq!(
             mem.read_u16(used + 2).unwrap(),
             1,
@@ -1829,8 +1839,10 @@ mod tests {
         for _ in 0..20 {
             let (dir, dev, mem, used, reply) = device_with_a_zeroing_queued(ZERO_STEP_LEN, &marks);
             let (server, shared) = dev.serving_parts();
-            let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
-            let Step::Slow(pending) = step else {
+            let outcome = ServeContext::new(&server, &shared, &mem)
+                .lock_server()
+                .serve_next(0);
+            let ChainOutcome::Slow(chain) = outcome else {
                 panic!("the worker should get the zeroing back");
             };
 
@@ -1838,7 +1850,7 @@ mod tests {
                 let shared = Arc::clone(&shared);
                 let server = Arc::clone(&server);
                 let mem = Arc::clone(&mem);
-                move || run_slow_request(&shared, &server, &mem, *pending)
+                move || ServeContext::new(&server, &shared, &mem).run_slow_request(*chain)
             });
             // The step writes from the front of the range.
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1883,8 +1895,10 @@ mod tests {
         let marks = [0, 8191];
         let (dir, mut dev, mem, used, reply) = device_with_a_zeroing_queued(8192, &marks);
         let (server, shared) = dev.serving_parts();
-        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
-        let Step::Slow(pending) = step else {
+        let outcome = ServeContext::new(&server, &shared, &mem)
+            .lock_server()
+            .serve_next(0);
+        let ChainOutcome::Slow(chain) = outcome else {
             panic!("the worker should get the zeroing back");
         };
 
@@ -1899,7 +1913,7 @@ mod tests {
             !reset.is_finished(),
             "the reset should wait for the request"
         );
-        run_slow_request(&shared, &server, &mem, *pending);
+        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
         let dev = reset.join().unwrap();
         let mut written = [0u8; 16];
         mem.read(reply, &mut written).unwrap();
@@ -2051,8 +2065,10 @@ mod tests {
     fn reset_waits_for_a_slow_request_in_flight() {
         let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
         let (server, shared) = dev.serving_parts();
-        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
-        let Step::Slow(pending) = step else {
+        let outcome = ServeContext::new(&server, &shared, &mem)
+            .lock_server()
+            .serve_next(0);
+        let ChainOutcome::Slow(chain) = outcome else {
             panic!("the worker should get the sync's work back");
         };
 
@@ -2062,7 +2078,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(50));
         assert!(!reset.is_finished(), "the reset overtook the sync");
-        run_slow_request(&shared, &server, &mem, *pending);
+        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
         let dev = reset.join().unwrap();
         assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
         drop(dev);
@@ -2075,8 +2091,10 @@ mod tests {
     fn vcpu_stop_frees_a_reset_that_waits_for_a_slow_request() {
         let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
         let (server, shared) = dev.serving_parts();
-        let step = serve_next(&shared, &mut server.lock().unwrap(), &mem, 0, false);
-        let Step::Slow(pending) = step else {
+        let outcome = ServeContext::new(&server, &shared, &mem)
+            .lock_server()
+            .serve_next(0);
+        let ChainOutcome::Slow(chain) = outcome else {
             panic!("the worker should get the sync's work back");
         };
 
@@ -2087,7 +2105,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         shared.stop();
         let dev = reset.join().unwrap();
-        run_slow_request(&shared, &server, &mem, *pending);
+        ServeContext::new(&server, &shared, &mem).run_slow_request(*chain);
         assert_eq!(mem.read_u16(used + 2).unwrap(), 0);
         drop(dev);
         let _ = fs::remove_dir_all(dir);
