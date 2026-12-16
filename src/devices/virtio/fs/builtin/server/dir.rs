@@ -490,11 +490,11 @@ impl Server {
                     self.node_for(path, &meta)
                 };
                 if let Some((_, guest)) = prepared {
-                    // A value this device wrote since is already cached on the
-                    // node and stays.
+                    // A record already cached for this file stays.
+                    let key = (meta.dev(), meta.ino());
                     if let Some(n) = self.nodes.get_mut(&entry_node) {
-                        if n.guest_attr.is_none() {
-                            n.guest_attr = Some(guest);
+                        if n.guest_attr.is_none_or(|(cached, _)| cached != key) {
+                            n.guest_attr = Some((key, guest));
                         }
                     }
                 }

@@ -700,9 +700,9 @@ impl Server {
 
     pub(super) fn insert_handle(&mut self, handle: file::Handle) -> u64 {
         let fh = self.next_handle();
-        let node = handle.node;
+        let (node, key) = (handle.node, handle.key());
         self.handles.insert(fh, handle);
-        self.hold_node(node);
+        self.hold_node(node, key);
         self.record_handle_peak();
         fh
     }

@@ -111,6 +111,11 @@ pub(super) struct Handle {
 }
 
 impl Handle {
+    /// Returns the `(dev, ino)` the file had when this handle was opened.
+    pub(super) fn key(&self) -> (u64, u64) {
+        self.attrs.key
+    }
+
     /// Returns a handle on `file` for `node`, with no tmpfile to remove and no
     /// lock made through it.
     fn new(file: File, writable: bool, open_flags: u32, attrs: HandleAttrs, node: u64) -> Self {
@@ -636,7 +641,7 @@ impl Server {
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let flags = get_u32(input, 12).unwrap_or(0);
         let handle = self.handles.remove(&fh).ok_or(EBADF)?;
-        self.release_node(handle.node);
+        self.release_node(handle.node, handle.key());
         // A POSIX lock is unlocked here, because a slow request in progress can
         // keep the file open past this release, and the lock with it. The POSIX
         // locks of handles that share a description are unlocked when the last
