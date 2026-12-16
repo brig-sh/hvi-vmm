@@ -14,7 +14,15 @@
 
 //! The cache of the directories of an export that the server has open.
 
-use super::*;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{CString, OsString};
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::path::{Component, Path, PathBuf};
+
+use super::fuse::{EINVAL, ELOOP, ENOTDIR};
+use super::{host, Server};
 
 /// Directory descriptors for the export, keyed by path below the export root.
 ///
@@ -403,10 +411,14 @@ impl Server {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt as _;
+
+    use super::super::descriptor;
+    use super::super::fuse::ENOENT;
+    use super::super::host::Stat;
     use super::super::testing::*;
     use super::*;
-
-    use std::os::unix::fs::MetadataExt as _;
 
     /// A tree to walk, returned with its own resolved root so the assertions
     /// compare like with like on a macOS `/var` -> `/private/var` temp dir.

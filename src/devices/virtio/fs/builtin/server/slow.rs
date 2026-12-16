@@ -15,7 +15,18 @@
 //! The requests of the FUSE server with slow host work, which its worker runs
 //! in steps.
 
-use super::*;
+use std::fs::File;
+use std::os::unix::io::{AsFd, OwnedFd};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use super::dispatch::{self, Outcome};
+use super::fuse::*;
+use super::host::{self, sync_volume, Stat};
+use super::readahead::ListingWait;
+use super::wire::{error_response, get_u32, get_u64, success_response};
+use super::Server;
+use crate::memory::GuestRam;
 
 /// The most bytes one COPY_FILE_RANGE copies.
 ///
@@ -687,16 +698,20 @@ fn ranges_overlap(left: u64, right: u64, length: u64) -> bool {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::FileExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::super::file;
     use super::super::testing::*;
     use super::*;
     use crate::devices::virtio::fs::builtin::device::{
         run_slow_request, serve_next, Step, VirtioFs,
     };
-
     use crate::devices::virtio::Device as _;
-    use std::sync::atomic::Ordering;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     /// Creates `name` under the root and writes `bytes` into it, leaving the
     /// handle closed -- the case SYNCFS exists to cover.

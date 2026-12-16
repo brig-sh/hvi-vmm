@@ -15,7 +15,17 @@
 //! The calls the server makes on the host's file system, with their errors as
 //! the errno values the guest reads.
 
-use super::*;
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::FileExt;
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::path::Path;
+
+use super::fuse::*;
+use super::wire::put_u32;
+use super::MAX_WRITE;
 
 /// `fsctl` command behind `fsync_volume_np(3)`, `_IOW('A', 1, uint32_t)` in
 /// XNU's `sys/fsctl.h`, which the SDK does not ship.
@@ -286,6 +296,18 @@ pub(super) fn copy_range(
     put_u32(&mut out, copied as u32);
     put_u32(&mut out, 0);
     Ok(out)
+}
+
+/// Now, as a `(seconds, nanoseconds)` pair since the epoch.
+///
+/// A clock that is somehow before the epoch reports zero rather than
+/// panicking: a socket with a strange timestamp is not worth failing a
+/// `bind` over.
+pub(super) fn now_parts() -> (u64, u32) {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs(), d.subsec_nanos()),
+        Err(_) => (0, 0),
+    }
 }
 
 /// Returns the time since an arbitrary point, counting the time the host
@@ -1235,10 +1257,12 @@ pub(super) fn retry_on_interrupt(mut call: impl FnMut() -> libc::c_int) -> libc:
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
+
+    use super::super::dir_cache::DirCache;
     use super::super::testing::*;
     use super::*;
-
-    use std::os::unix::fs::MetadataExt as _;
 
     /// Descriptor exhaustion must reach the guest as EMFILE, not EIO.
     ///

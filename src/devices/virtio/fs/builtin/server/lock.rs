@@ -15,7 +15,15 @@
 //! The lock requests of the FUSE server, and the SETLKW requests that wait for
 //! a lock.
 
-use super::*;
+use std::io;
+use std::os::unix::io::AsRawFd;
+
+use super::fuse::*;
+use super::host::{self, LockCall};
+use super::wire::{error_response, get_u32, get_u64, put_u32, put_u64, success_response};
+use super::Server;
+use crate::devices::virtio::fs::builtin::device::NUM_QUEUES;
+use crate::memory::GuestRam;
 
 /// A SETLKW `lock` could not answer because another holder has the lock,
 /// carried from `lock` to `serve_ready`, which parks it with its chain.
@@ -264,9 +272,12 @@ impl Server {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::fs::{self, File};
     use std::sync::Arc;
 
+    use super::super::dispatch::Outcome;
     use super::super::testing::*;
+    use super::super::MAX_WRITE;
     use super::*;
     use crate::devices::virtio::fs::builtin::device::{
         run_slow_request, serve_next, Step, VirtioFs,

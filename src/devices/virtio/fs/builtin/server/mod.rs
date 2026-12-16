@@ -38,29 +38,19 @@
 //!   FUSE protocol, and `wire` reads and writes its fields.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{CStr, CString, OsStr, OsString};
-use std::fmt;
-use std::fs::{self, File, Permissions};
+use std::fs;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-
-use vm_memory::VolatileSlice;
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::config::CachePolicy;
-use crate::devices::virtio::fs::builtin::budget::Bound;
 #[cfg(test)]
-use crate::devices::virtio::fs::builtin::budget::{vmm_reserve, VmOpenFiles};
-use crate::devices::virtio::fs::builtin::device::NUM_QUEUES;
-use crate::devices::virtio::DescriptorChain;
+use crate::devices::virtio::fs::builtin::budget::{vmm_reserve, Bound, VmOpenFiles};
 #[cfg(test)]
 use crate::limits;
-use crate::memory::{read_vectored_at_volatile, write_vectored_at_volatile, GuestRam, IOV_MAX};
-use crate::LOG_PREFIX;
 
 mod attr;
 pub(super) mod descriptor;
@@ -76,42 +66,20 @@ mod readahead;
 pub(super) mod slow;
 mod wire;
 
-// The modules of the server import each other through this one.
-use attr::GuestAttr;
 pub use attr::GuestIds;
 use descriptor::Usage;
 pub(crate) use descriptor::UNBUDGETED_DESCRIPTORS;
 use dir::Fh0Listing;
 use dir_cache::DirCache;
 pub(super) use dispatch::{Deferred, Outcome};
-use dispatch::{Reply, RequestContext};
-use file::HandleAttrs;
 pub use fuse::opcode_name;
 use fuse::*;
+use host::Stat;
 pub(crate) use host::{sync_volume, FSIOC_SYNC_VOLUME};
-use host::{DirEntry, LockCall, Stat};
 use node::{Node, SocketNode};
-use readahead::{ListingWait, Readahead};
-use slow::Truncation;
-use wire::{
-    error_response, get_u32, get_u64, put_i32, put_i64, put_u16, put_u32, put_u64,
-    success_response, write_direct_out_header,
-};
+use readahead::Readahead;
 
-const MAX_REQUEST: usize = 2 << 20;
 const MAX_WRITE: u32 = 1 << 20;
-
-/// Now, as a `(seconds, nanoseconds)` pair since the epoch.
-///
-/// A clock that is somehow before the epoch reports zero rather than
-/// panicking: a socket with a strange timestamp is not worth failing a
-/// `bind` over.
-fn now_parts() -> (u64, u32) {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => (d.as_secs(), d.subsec_nanos()),
-        Err(_) => (0, 0),
-    }
-}
 
 /// The FUSE server of a virtio-fs device, which exports exactly one canonical
 /// host directory.
@@ -568,16 +536,17 @@ impl Server {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 pub(super) mod testing {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use super::wire::{get_u32, get_u64, put_u32, put_u64};
     use super::*;
     use crate::devices::virtio::fs::builtin::device::VirtioFs;
-
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
         Device as _, QUEUE_MAX_SIZE, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
     };
-
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use crate::memory::GuestRam;
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
@@ -1048,22 +1017,19 @@ pub(super) mod testing {
 // rather than the per-request path the ban in clippy.toml is about.
 #[allow(clippy::disallowed_methods)]
 mod tests {
-
-    use super::testing::*;
-    use super::*;
-    // The device no longer reads std's Metadata -- Stat replaced it (#30) --
-    // but the tests still assert against the host filesystem directly, which
-    // is exactly where std's accessors belong.
-
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use super::testing::*;
+    use super::wire::{get_u32, get_u64, put_u64};
+    use super::*;
     use crate::devices::virtio::fs::builtin::device::{wait_for_last_pass, VirtioFs};
     use crate::devices::virtio::fs::builtin::worker::ServeContext;
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
         Device as _, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
     };
+    use crate::memory::GuestRam;
 
     /// Takes the time of the metadata path, where a build tree, an `ls -R`
     /// or a source checkout spends most of its requests.

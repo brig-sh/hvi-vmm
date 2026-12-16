@@ -15,7 +15,21 @@
 //! The attribute requests of the FUSE server, and the attributes the guest
 //! sees for a host file.
 
-use super::*;
+use std::ffi::{CStr, CString};
+use std::fs::{File, Permissions};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::path::Path;
+
+use super::dispatch::{self, RequestContext};
+use super::fuse::*;
+use super::host::{self, Stat};
+use super::node::SocketNode;
+use super::wire::{get_u32, get_u64, put_i32, put_i64, put_u16, put_u32, put_u64};
+use super::Server;
+use crate::config::CachePolicy;
 
 // macOS cannot apply arbitrary Linux owners from an unprivileged VMM, and
 // applying a guest mode such as 0000 to the host inode would prevent the VMM
@@ -176,7 +190,7 @@ impl Server {
             // explicit time is taken and a "now" request is answered with the
             // clock rather than ignored.
             if valid & (FATTR_MTIME_NOW | FATTR_ATIME_NOW) != 0 {
-                socket.time = now_parts();
+                socket.time = host::now_parts();
             } else if valid & FATTR_MTIME != 0 {
                 socket.time = (
                     get_u64(input, 40).ok_or(EINVAL)?,
@@ -950,10 +964,11 @@ pub(super) fn put_attr(out: &mut Vec<u8>, node: u64, meta: &Stat, guest: GuestAt
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt as _;
+
     use super::super::testing::*;
     use super::*;
-
-    use std::os::unix::fs::MetadataExt as _;
 
     #[test]
     fn writable_auto_cache_returns_nonzero_timeouts_and_none_returns_zero() {
