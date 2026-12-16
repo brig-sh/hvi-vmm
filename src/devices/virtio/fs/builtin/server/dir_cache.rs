@@ -415,7 +415,7 @@ mod tests {
         fs::create_dir_all(dir.join("usr/lib/ssl")).unwrap();
         fs::create_dir_all(dir.join("etc")).unwrap();
         let dir = fs::canonicalize(&dir).unwrap();
-        let cache = DirCache::new(&dir, dir_cache_limit(16_384), true).unwrap();
+        let cache = DirCache::new(&dir, descriptor::dir_cache_limit(16_384), true).unwrap();
         (dir, cache)
     }
 
