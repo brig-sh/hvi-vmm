@@ -15,7 +15,20 @@
 //! The directory requests of the FUSE server, and the listings it keeps for
 //! them.
 
-use super::*;
+use std::ffi::{CString, OsString};
+use std::fs::File;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::io::{AsFd, OwnedFd};
+use std::path::Path;
+use std::sync::Arc;
+
+use super::attr::{self, GuestAttr};
+use super::fuse::*;
+use super::host::{self, DirEntry, Stat};
+use super::readahead::ListingWait;
+use super::wire::{get_u32, get_u64, put_u32, put_u64};
+use super::Server;
+use crate::config::CachePolicy;
 
 /// Listings paged through with fh 0 that the device keeps at once.
 pub(super) const FH0_LISTINGS_MAX: usize = 64;
@@ -33,8 +46,8 @@ pub(super) struct Handle {
 /// worker prepared for its entries.
 pub(super) struct Fh0Listing {
     entries: Vec<DirEntry>,
-    /// Stat and stored guest attribute of `entries[i + 2]`, when the
-    /// listing came from [`Readahead`]. Empty otherwise.
+    /// Stat and stored guest attribute of `entries[i + 2]`, when the listing
+    /// came from [`Readahead`](super::readahead::Readahead). Empty otherwise.
     prepared: Vec<(Stat, Option<GuestAttr>)>,
     /// When a worker read `prepared`, on [`host::continuous_time`]. Past the
     /// share's attribute timeout the entries are stat'd afresh.
@@ -633,6 +646,8 @@ fn dirent_type_ft_from_mode(kind: u32) -> u32 {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::fs;
+
     use super::super::testing::*;
     use super::*;
 

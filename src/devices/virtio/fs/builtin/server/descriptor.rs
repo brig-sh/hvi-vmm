@@ -15,7 +15,19 @@
 //! The file handles of the guest, and the host descriptors the server holds
 //! for them.
 
-use super::*;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::fs::File;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::file::{self, HandleAttrs};
+use super::fuse::*;
+use super::host::{self, Stat};
+use super::{readahead, Server};
+use crate::config::CachePolicy;
+use crate::devices::virtio::fs::builtin::budget::Bound;
+use crate::LOG_PREFIX;
 
 /// The most descriptors one export holds outside the descriptor budget.
 ///
@@ -711,8 +723,9 @@ impl Server {
     }
 }
 
-/// Returns how many directory descriptors [`DirCache`] keeps open under a
-/// descriptor budget of `budget`.
+/// Returns how many directory descriptors
+/// [`DirCache`](super::dir_cache::DirCache) keeps open under a descriptor
+/// budget of `budget`.
 ///
 /// A cache that grows with the guest's directory count would take the whole
 /// budget for lookups. What the cache holds counts against the budget, so the
@@ -720,8 +733,9 @@ impl Server {
 /// budget on a 256-descriptor soft limit, which would let the cache meet the
 /// budget with no guest handle open at all.
 ///
-/// The bound is at least one, as [`DirCache::new`] keeps it: an export's share
-/// of a budget split between many exports can be smaller than four.
+/// The bound is at least one, as
+/// [`DirCache::new`](super::dir_cache::DirCache::new) keeps it: an export's
+/// share of a budget split between many exports can be smaller than four.
 pub(super) fn dir_cache_limit(budget: usize) -> usize {
     (budget / 16).clamp(128, 4096).min(budget / 4).max(1)
 }
@@ -739,15 +753,19 @@ pub(super) fn parked_limit(budget: usize) -> usize {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::super::testing::*;
+    use super::super::wire::{get_u32, get_u64, put_u64};
     use super::*;
     use crate::devices::virtio::fs::builtin::device::{VirtioFs, INLINE_BUDGET};
     use crate::devices::virtio::{Device as _, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+    use crate::memory::GuestRam;
 
     /// Returns a writable export that draws on `budget`, one of the VM's
     /// `exports` exports.

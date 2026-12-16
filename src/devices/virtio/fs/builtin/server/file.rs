@@ -14,7 +14,24 @@
 
 //! The requests of the FUSE server on an open file.
 
-use super::*;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::os::unix::io::{AsFd, AsRawFd};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use super::dispatch::{self, Reply, RequestContext};
+use super::fuse::*;
+use super::host::{self, Stat};
+use super::slow::Truncation;
+use super::wire::{
+    error_response, get_u32, get_u64, put_u32, put_u64, success_response, write_direct_out_header,
+};
+use super::{attr, Server, MAX_WRITE};
+use crate::config::CachePolicy;
+use crate::memory::{read_vectored_at_volatile, write_vectored_at_volatile, GuestRam};
 
 /// The offset of the name in the arguments of a CREATE, after its two flag
 /// words, its mode and its umask.
@@ -830,10 +847,14 @@ fn put_open_out(out: &mut Vec<u8>, fh: u64, cache: bool) {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+
     use super::super::testing::*;
     use super::*;
-
-    use std::os::unix::fs::MetadataExt as _;
 
     /// Creates `path` on the host and returns the node for it, looking up
     /// each component from the export root the way a guest does.

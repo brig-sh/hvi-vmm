@@ -17,7 +17,17 @@
 //! The methods here map a node to its host path and directory, serve LOOKUP
 //! and FORGET, and serve the requests that add, remove and rename entries.
 
-use super::*;
+use std::ffi::{CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use super::attr::{self, GuestAttr};
+use super::dispatch::{self, RequestContext};
+use super::fuse::*;
+use super::host::{self, Stat};
+use super::wire::{get_u32, get_u64};
+use super::{file, Server};
 
 /// The `st_dev` synthetic inodes are numbered under.
 ///
@@ -222,7 +232,7 @@ impl Server {
             uid: context.uid,
             gid: context.gid,
             ino,
-            time: now_parts(),
+            time: host::now_parts(),
         };
         self.sockets.insert(path.clone(), socket);
         let node = self.socket_node_id(&path, ino);
@@ -872,11 +882,18 @@ impl Server {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use super::super::testing::*;
-    use super::*;
-    use crate::devices::virtio::fs::builtin::device::VirtioFs;
-
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::io::RawFd;
+
+    use super::super::testing::*;
+    use super::super::wire::{put_u32, put_u64};
+    use super::*;
+    use crate::config::CachePolicy;
+    use crate::devices::virtio::fs::builtin::device::VirtioFs;
+    use crate::memory::GuestRam;
 
     /// The root node's key comes from the descriptor the walks start from,
     /// not from a second look at the path.

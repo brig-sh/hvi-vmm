@@ -15,7 +15,16 @@
 //! The path of a request through the FUSE server, from its descriptor chain to
 //! its reply.
 
-use super::*;
+use vm_memory::VolatileSlice;
+
+use super::fuse::*;
+use super::wire::{error_response, get_u32, get_u64, put_u16, put_u32, success_response};
+use super::{file, lock, slow, Server, MAX_WRITE};
+use crate::config::CachePolicy;
+use crate::devices::virtio::DescriptorChain;
+use crate::memory::{GuestRam, IOV_MAX};
+
+const MAX_REQUEST: usize = 2 << 20;
 
 /// A request as its chain lays it out in guest RAM.
 pub(in super::super) struct Request {
@@ -852,10 +861,13 @@ pub(super) fn direct_buffers<'a>(
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use std::fs;
+
+    use super::super::fuse::opcode_name;
     use super::super::testing::*;
+    use super::super::wire::put_u64;
     use super::*;
     use crate::devices::virtio::fs::builtin::device::VirtioFs;
-
     use crate::devices::virtio::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
 
     #[test]

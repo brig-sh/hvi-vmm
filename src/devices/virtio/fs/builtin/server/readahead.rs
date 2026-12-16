@@ -15,7 +15,19 @@
 //! The listings of directories that worker threads prepare before the guest
 //! asks for them.
 
-use super::*;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::CString;
+
+#[cfg(test)]
+use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::attr::{self, GuestAttr};
+use super::host::{self, DirEntry, Stat};
 
 /// Prepared listings a readahead holds unconsumed. Past this, the oldest
 /// goes.
@@ -26,7 +38,8 @@ const READAHEAD_MAX_DIRS: usize = 256;
 ///
 /// A queued directory holds its parent's descriptor, shared with its siblings,
 /// so this also bounds the descriptors the queue holds. They are not in the
-/// descriptor budget; see [`UNBUDGETED_DESCRIPTORS`].
+/// descriptor budget; see
+/// [`UNBUDGETED_DESCRIPTORS`](super::descriptor::UNBUDGETED_DESCRIPTORS).
 pub(super) const READAHEAD_MAX_QUEUED: usize = 64;
 
 /// Subdirectories a worker queues from one directory it prepared, the first
@@ -289,9 +302,10 @@ impl State {
 /// prepared listing is used once, and only when the directory's change time
 /// still matches, so a host-side create, unlink or rename in between discards
 /// it. Its stats are served only while they are younger than the share's
-/// attribute timeout; see [`Server::is_prepared_fresh`]. Every request that
-/// changes the share clears the cache and bumps the generation, and a worker
-/// drops a listing it began under an older generation.
+/// attribute timeout; see
+/// [`Server::is_prepared_fresh`](super::Server::is_prepared_fresh). Every
+/// request that changes the share clears the cache and bumps the generation,
+/// and a worker drops a listing it began under an older generation.
 pub(super) struct Readahead {
     state: Arc<Shared>,
     hits: AtomicU64,
@@ -573,12 +587,19 @@ fn prepare_dir(dir_fd: BorrowedFd<'_>, stopping: &AtomicBool) -> Option<Prepared
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
-    use super::super::testing::*;
-    use super::*;
-
+    use std::fs::{self, File};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
+
+    use super::super::dispatch::{Outcome, Reply};
+    use super::super::fuse::*;
+    use super::super::testing::*;
+    use super::super::wire::{get_u32, get_u64};
+    use super::super::Server;
+    use super::*;
+    use crate::config::CachePolicy;
+    use crate::memory::GuestRam;
 
     /// Returns the names in the first READDIRPLUS page of `node`, read with
     /// fh 0.
