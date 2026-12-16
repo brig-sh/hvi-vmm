@@ -312,7 +312,7 @@ impl ExportDescriptors {
 /// host's limit could not make the other close anything. So every export counts
 /// against one limit, and an export that needs room can close what another
 /// keeps only for speed.
-pub(crate) struct DescriptorBudget {
+pub(crate) struct Budget {
     /// The most descriptors the exports may hold together, fixed when the VM
     /// starts.
     limit: usize,
@@ -327,7 +327,7 @@ pub(crate) struct DescriptorBudget {
     bound: Bound,
 }
 
-impl DescriptorBudget {
+impl Budget {
     /// Returns a budget of `limit` descriptors that no export draws on yet, and
     /// that the process's open-file limit bounds.
     #[cfg(test)]
@@ -577,7 +577,7 @@ impl Server {
     }
 
     /// Returns the most descriptors the VM's exports may hold together; see
-    /// `DescriptorBudget`.
+    /// `Budget`.
     #[must_use]
     pub(crate) fn descriptor_budget(&self) -> usize {
         self.budget.limit()
@@ -705,7 +705,7 @@ impl Server {
         })
     }
 
-    pub(super) fn insert_handle(&mut self, handle: FileHandle) -> u64 {
+    pub(super) fn insert_handle(&mut self, handle: file::Handle) -> u64 {
         let fh = self.next_handle();
         let node = handle.node;
         self.handles.insert(fh, handle);
@@ -755,7 +755,7 @@ mod tests {
 
     /// Returns a writable export that draws on `budget`, one of the VM's
     /// `exports` exports.
-    fn fixture_with_budget(budget: &Arc<DescriptorBudget>, exports: usize) -> (PathBuf, Server) {
+    fn fixture_with_budget(budget: &Arc<Budget>, exports: usize) -> (PathBuf, Server) {
         let dir = fixture_dir();
         let root = fs::canonicalize(&dir).unwrap();
         let fs = Server::with_budget(root, true, CachePolicy::Auto, budget, exports).unwrap();
@@ -1155,7 +1155,7 @@ mod tests {
 
         // What the two caches hold together once they are full, so every open
         // below finds the budget spent.
-        let budget = Arc::new(DescriptorBudget::new(FILES + 2));
+        let budget = Arc::new(Budget::new(FILES + 2));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         for d in 0..FILES {
             let sub = dir.join(format!("d{d}"));
@@ -1212,7 +1212,7 @@ mod tests {
     // the handle limit no sooner than it did before they existed.
     #[test]
     fn parked_descriptors_are_given_back_before_the_guest_is_refused() {
-        let budget = Arc::new(DescriptorBudget::new(4));
+        let budget = Arc::new(Budget::new(4));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         for i in 0..8 {
             fs::write(dir.join(format!("f{i}")), b"x").unwrap();
@@ -1239,13 +1239,13 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The exports of one VM draw on one budget; see `DescriptorBudget` for why.
+    // The exports of one VM draw on one budget; see `Budget` for why.
     // An export that needs room takes it from what another keeps only for
     // speed, and the VM as a whole never holds more than the budget.
     #[test]
     fn exports_draw_on_one_budget() {
         const LIMIT: usize = 8;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let (dir_a, mut a) = fixture_with_budget(&budget, 2);
         let (dir_b, mut b) = fixture_with_budget(&budget, 2);
         for i in 0..LIMIT + 1 {
@@ -1309,7 +1309,7 @@ mod tests {
     // created.
     #[test]
     fn creates_stop_at_the_handle_limit() {
-        let budget = Arc::new(DescriptorBudget::new(4));
+        let budget = Arc::new(Budget::new(4));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         let mut created = 0;
         for i in 0..8 {
@@ -1334,7 +1334,7 @@ mod tests {
     // TMPFILE holds a descriptor as CREATE does, and is counted the same way.
     #[test]
     fn tmpfiles_stop_at_the_handle_limit() {
-        let budget = Arc::new(DescriptorBudget::new(4));
+        let budget = Arc::new(Budget::new(4));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         let mut made = 0;
         for _ in 0..8 {
@@ -1362,7 +1362,7 @@ mod tests {
     #[test]
     fn budget_sizes_the_caches() {
         let caches = |limit, exports| {
-            let (dir, dev) = fixture_with_budget(&Arc::new(DescriptorBudget::new(limit)), exports);
+            let (dir, dev) = fixture_with_budget(&Arc::new(Budget::new(limit)), exports);
             let _ = fs::remove_dir_all(dir);
             let parked = dev.own.lock_parked().limit;
             (parked, dev.dirs.limit)
@@ -1382,7 +1382,7 @@ mod tests {
         const EXPORTS: usize = 5;
         const DIRS: usize = 32;
 
-        let budget = Arc::new(DescriptorBudget::new(64));
+        let budget = Arc::new(Budget::new(64));
         let mut exports: Vec<(PathBuf, Server)> = (0..EXPORTS)
             .map(|_| fixture_with_budget(&budget, EXPORTS))
             .collect();
@@ -1424,7 +1424,7 @@ mod tests {
     #[test]
     fn spent_budget_stops_the_directory_cache_growing() {
         const LIMIT: usize = 4;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         for d in 0..3 {
             let sub = dir.join(format!("d{d}"));
@@ -1478,7 +1478,7 @@ mod tests {
     #[test]
     fn other_exports_parked_descriptors_go_before_cached_directories() {
         const LIMIT: usize = 6;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let mut exports: Vec<(PathBuf, Server)> = (0..3)
             .map(|_| {
                 let (dir, mut dev) = fixture_with_budget(&budget, 3);
@@ -1548,7 +1548,7 @@ mod tests {
     #[test]
     fn parked_stats_count_evictions_for_either_bound() {
         const LIMIT: usize = 4;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let (dir_a, mut a) = fixture_with_budget(&budget, 2);
         let (dir_b, mut b) = fixture_with_budget(&budget, 2);
         a.own.lock_parked().limit = 2;
@@ -1601,7 +1601,7 @@ mod tests {
     /// budget has room, then dropped from the cache, so the open resolves it
     /// again.
     fn refused_open_fixture(limit: usize, parked: usize) -> (PathBuf, Server, u64) {
-        let budget = Arc::new(DescriptorBudget::new(limit));
+        let budget = Arc::new(Budget::new(limit));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         fs::create_dir_all(dir.join("sub/inner")).unwrap();
         for i in 0..=limit {
@@ -1665,7 +1665,7 @@ mod tests {
     #[test]
     fn parked_descriptor_of_a_replaced_file_closes_only_itself() {
         const LIMIT: usize = 4;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         dev.own.lock_parked().limit = LIMIT;
         fs::create_dir(dir.join("sub")).unwrap();
@@ -1710,7 +1710,7 @@ mod tests {
     #[test]
     fn directory_without_room_replaces_the_least_recently_used() {
         const LIMIT: usize = 3;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         // The cache's bound is the whole budget, so only the budget stops it.
         dev.dirs.limit = LIMIT;
@@ -1753,7 +1753,7 @@ mod tests {
     #[test]
     fn tmpfile_removal_takes_no_room_in_the_budget() {
         const LIMIT: usize = 3;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let (dir, mut dev) = fixture_with_budget(&budget, 2);
         let (other_dir, mut other) = fixture_with_budget(&budget, 2);
         fs::create_dir(dir.join("d")).unwrap();
@@ -1799,7 +1799,7 @@ mod tests {
     #[test]
     fn host_refusal_closes_directories_once_nothing_is_parked() {
         const LIMIT: usize = 16;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         dev.dirs.limit = LIMIT;
         dev.own.lock_parked().limit = LIMIT;
@@ -1833,7 +1833,7 @@ mod tests {
     #[test]
     fn uncached_walk_is_not_reused_by_a_later_request() {
         const LIMIT: usize = 2;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         fs::create_dir(dir.join("d")).unwrap();
         fs::write(dir.join("d/f"), b"x").unwrap();
@@ -1878,7 +1878,7 @@ mod tests {
     #[test]
     fn oldest_parked_descriptor_is_reused_at_a_spent_budget() {
         const LIMIT: usize = 2;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         fs::create_dir(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/f"), b"x").unwrap();
@@ -1911,7 +1911,7 @@ mod tests {
     // export's thread.
     #[test]
     fn released_descriptor_is_counted_once_when_parked() {
-        let budget = Arc::new(DescriptorBudget::new(8));
+        let budget = Arc::new(Budget::new(8));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         fs::write(dir.join("f"), b"x").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
@@ -1964,7 +1964,7 @@ mod tests {
         const LIMIT: usize = 16;
         const FILES: usize = 32;
         const ROUNDS: usize = 3000;
-        let budget = Arc::new(DescriptorBudget::new(LIMIT));
+        let budget = Arc::new(Budget::new(LIMIT));
         let mut dirs = Vec::new();
         let mut workers = Vec::new();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -2082,7 +2082,7 @@ mod tests {
         // A budget far above what the host will give, so the host refuses
         // before the budget does. Two exports of one VM, as a root filesystem
         // and a project share are.
-        let budget = Arc::new(DescriptorBudget::new(1_000_000));
+        let budget = Arc::new(Budget::new(1_000_000));
         let (dir, mut dev) = fixture_with_budget(&budget, 2);
         let (other_dir, mut other) = fixture_with_budget(&budget, 2);
         for i in 0..FILES {
@@ -2179,7 +2179,7 @@ mod tests {
     // a small one rather than opening thousands of files.
     #[test]
     fn opens_stop_at_the_handle_limit() {
-        let budget = Arc::new(DescriptorBudget::new(4));
+        let budget = Arc::new(Budget::new(4));
         let (dir, mut dev) = fixture_with_budget(&budget, 1);
         for i in 0..8 {
             fs::write(dir.join(format!("f{i}")), b"x").unwrap();

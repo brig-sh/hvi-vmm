@@ -857,7 +857,7 @@ impl Server {
     /// inode-scoped and works on any of them. Hash-map order is otherwise
     /// arbitrary, so without this the same request would succeed or fail
     /// depending on which handle came out first.
-    pub(super) fn handle_of_node(&self, node: u64) -> Option<(u64, &FileHandle)> {
+    pub(super) fn handle_of_node(&self, node: u64) -> Option<(u64, &file::Handle)> {
         let mut any = None;
         for (fh, handle) in &self.handles {
             if handle.node != node {
@@ -2047,10 +2047,10 @@ mod tests {
     }
 
     // The test above this one calls `handle_fuse` directly, so it never reaches
-    // the check in `Request::parse` that refuses a chain with nowhere to put a
-    // reply. This one goes through the queue. The device serves every queue
-    // through `serve`, so this is the same path a FORGET takes on the hiprio
-    // queue Linux sends it on.
+    // the check in `dispatch::Request::parse` that refuses a chain with nowhere
+    // to put a reply. This one goes through the queue. The device serves every
+    // queue through `serve`, so this is the same path a FORGET takes on the
+    // hiprio queue Linux sends it on.
     #[test]
     fn forget_arrives_without_a_writable_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);

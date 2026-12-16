@@ -20,7 +20,7 @@ use super::*;
 /// A SETLKW `lock` could not answer because another holder has the lock,
 /// carried from `lock` to `serve_ready`, which parks it with its chain.
 #[derive(Clone, Copy)]
-pub(super) struct PendingLock {
+pub(super) struct Pending {
     pub(super) unique: u64,
     pub(super) fh: u64,
     pub(super) call: LockCall,
@@ -37,11 +37,11 @@ pub(super) struct PendingLock {
 ///
 /// Each one keeps its descriptor chain until it is answered, and a ring with no
 /// room for the holder's own unlock stops the guest the same way. So waiters
-/// hold at most [`LockWaiter::cap`] descriptors of a queue, and `serve_ready`
+/// hold at most [`Waiter::cap`] descriptors of a queue, and `serve_ready`
 /// answers the next with `ENOLCK`, the error fcntl(2) gives for too many locks,
 /// which a program can report where a hang cannot be. `init` sizes the largest
 /// request to fit beside them.
-pub(super) struct LockWaiter {
+pub(super) struct Waiter {
     pub(super) queue_idx: usize,
     pub(super) head: u16,
     /// The number of descriptors the chain has, which the cap counts. Linux
@@ -55,7 +55,7 @@ pub(super) struct LockWaiter {
 }
 
 /// A parked SETLKW that [`Server::retry_lock_waiters`] answered.
-pub(in super::super) struct LockAnswer {
+pub(in super::super) struct Answer {
     /// The index of the request's queue.
     pub(in super::super) queue_idx: usize,
     /// The head of its chain.
@@ -64,7 +64,7 @@ pub(in super::super) struct LockAnswer {
     pub(in super::super) len: u32,
 }
 
-impl LockWaiter {
+impl Waiter {
     /// How many entries of a queue of `size` the waiters may hold between them:
     /// a quarter of the ring. A chain counts as many entries as it has buffers,
     /// in an indirect table too, because the driver uses the descriptor table
@@ -91,7 +91,7 @@ impl Server {
         &mut self,
         mem: &GuestRam,
         ready: [bool; NUM_QUEUES],
-    ) -> (Vec<LockAnswer>, bool) {
+    ) -> (Vec<Answer>, bool) {
         let mut answers = Vec::new();
         let waiters = std::mem::take(&mut self.lock_waiters);
         for waiter in waiters {
@@ -116,7 +116,7 @@ impl Server {
                 Ok(()) => success_response(waiter.unique, &[]),
                 Err(errno) => error_response(waiter.unique, errno),
             };
-            answers.push(LockAnswer {
+            answers.push(Answer {
                 queue_idx: waiter.queue_idx,
                 head: waiter.head,
                 len: Self::write_reply(mem, &waiter.output, &response),
@@ -128,7 +128,7 @@ impl Server {
     /// Serves GETLK, SETLK and SETLKW, for POSIX locks and for flock.
     ///
     /// No host call blocks. A SETLKW on a held lock is parked; see
-    /// [`LockWaiter`].
+    /// [`Waiter`].
     pub(super) fn lock(&mut self, input: &[u8], opcode: u32, unique: u64) -> Result<Vec<u8>, i32> {
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let start = get_u64(input, 16).ok_or(EINVAL)?;
@@ -154,7 +154,7 @@ impl Server {
                 _ => return Err(EINVAL),
             };
             // Non-blocking for SETLKW too: a held lock parks the request
-            // rather than the thread. See `LockWaiter`.
+            // rather than the thread. See `Waiter`.
             let call = LockCall::Flock(operation | libc::LOCK_NB);
             return self.settle_lock(fh, unique, call, opcode == SETLKW);
         }
@@ -236,7 +236,7 @@ impl Server {
                     // SAFETY: flock on a file the handle owns.
                     unsafe { libc::flock(handle.file.as_raw_fd(), libc::LOCK_UN) };
                 }
-                self.lock_to_park = Some(PendingLock { unique, fh, call });
+                self.lock_to_park = Some(Pending { unique, fh, call });
                 return Ok(Vec::new());
             }
             Err(None) => return Err(EAGAIN),
@@ -461,7 +461,7 @@ mod tests {
         let (desc, avail, used) = (base, base + 0x400, base + 0x800);
         let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
         set_ready_queue(&mut dev, &mem, 32, desc, avail, used);
-        assert_eq!(LockWaiter::cap(32), 8);
+        assert_eq!(Waiter::cap(32), 8);
         let outs: Vec<u64> = (0..3).map(|i| base + 0x8000 + i * 0x200).collect();
         for (i, (waiter, out)) in waiters.iter().zip(&outs).enumerate() {
             let mut req = fuse_in_header(88, SETLKW, 0x70 + i as u64, node);

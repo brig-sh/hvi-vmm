@@ -57,7 +57,7 @@ impl SharedDescription {
 }
 
 /// An open file of the guest, made by an OPEN or a CREATE.
-pub(super) struct FileHandle {
+pub(super) struct Handle {
     /// The open file, which a slow request in progress can keep open after the
     /// handle is released.
     pub(super) file: Arc<File>,
@@ -91,7 +91,7 @@ pub(super) struct FileHandle {
     pub(super) shared_description: Option<Arc<SharedDescription>>,
 }
 
-impl FileHandle {
+impl Handle {
     /// Returns a handle on `file` for `node`, with no tmpfile to remove and no
     /// lock made through it.
     fn new(
@@ -199,7 +199,7 @@ impl Server {
         let mut out = self.entry_out(node, &path, &meta);
         let attrs = HandleAttrs::of(&meta);
         let writable = flags & LINUX_O_ACCMODE != 0;
-        let fh = self.insert_handle(FileHandle::new(file, writable, flags, attrs, path, node));
+        let fh = self.insert_handle(Handle::new(file, writable, flags, attrs, path, node));
         put_open_out(&mut out, fh, self.cache_policy != CachePolicy::None);
         Ok(out)
     }
@@ -330,7 +330,7 @@ impl Server {
             // flagged writable -- so a read-only handle marked this way is
             // chosen over a genuinely writable one and then fails at the host
             // descriptor.
-            self.insert_handle(FileHandle::new(
+            self.insert_handle(Handle::new(
                 file,
                 flags & LINUX_O_ACCMODE != 0,
                 flags,
@@ -404,7 +404,7 @@ impl Server {
         // requested, so the handle's own flag is the only thing standing
         // between an O_RDONLY open and a later FUSE_WRITE. O_TRUNC and
         // KILL_SUIDGID need write access to proceed without granting it.
-        let mut duplicate = FileHandle::new(file, writable, flags, attrs, path, node);
+        let mut duplicate = Handle::new(file, writable, flags, attrs, path, node);
         if let Some(original) = self.handles.get_mut(&fh) {
             let locked = original.locked;
             let shared = original
@@ -698,7 +698,7 @@ impl Server {
     /// The directory is resolved without taking room in the budget, because the
     /// handle's own descriptor is about to close. Making room would close a
     /// descriptor kept for speed, possibly another export's.
-    pub(super) fn remove_temporary(&mut self, handle: FileHandle) -> Result<(), i32> {
+    pub(super) fn remove_temporary(&mut self, handle: Handle) -> Result<(), i32> {
         let Some(path) = handle.temporary() else {
             return Ok(());
         };
@@ -796,9 +796,9 @@ impl Server {
         self.remember_lookup(node);
         let mut out = self.entry_out(node, &path, &meta);
         let attrs = HandleAttrs::of(&meta);
-        let handle = FileHandle {
+        let handle = Handle {
             temporary_path: Some(path.clone()),
-            ..FileHandle::new(file, true, flags, attrs, path, node)
+            ..Handle::new(file, true, flags, attrs, path, node)
         };
         let fh = self.insert_handle(handle);
         put_open_out(&mut out, fh, false);

@@ -32,7 +32,7 @@ pub(in super::super) struct Request {
     /// The handle and the offset of a READDIRPLUS.
     pub(super) listing: Option<(u64, u64)>,
     /// The kind of slow host work the request has, if any.
-    pub(super) slow: Option<SlowKind>,
+    pub(super) slow: Option<slow::Kind>,
 }
 
 /// A request taken off its queue and deferred to the worker.
@@ -93,7 +93,7 @@ impl Request {
                 Some(u32::from_le_bytes(mode))
             })
             .flatten();
-        let slow = SlowKind::of(opcode, fallocate_mode);
+        let slow = slow::Kind::of(opcode, fallocate_mode);
         // A chain with nothing device-writable is not necessarily malformed.
         // FORGET and BATCH_FORGET carry no reply, and Linux sends them with
         // `virtqueue_add_outbuf` -- one out-only descriptor and nothing
@@ -125,8 +125,8 @@ pub(in super::super) enum Outcome {
     Reply(u32),
     /// A SETLKW that waits for its lock, completed later.
     Parked,
-    /// Slow host work; see [`SlowRequest`].
-    Slow(SlowRequest),
+    /// Slow host work; see [`slow::Request`].
+    Slow(slow::Request),
     /// A request deferred to the worker, with nothing of it served.
     Deferred(Request),
 }
@@ -142,7 +142,7 @@ pub(super) enum Reply {
     Slow {
         unique: u64,
         started: std::time::Instant,
-        work: SlowWork,
+        work: slow::Work,
     },
     /// No reply, because the handler left the request to the worker.
     Deferred,
@@ -194,9 +194,9 @@ impl Server {
     ///
     /// The queue has `queue_size` entries. A request with slow host work
     /// returns as [`Outcome::Slow`] once the work is prepared; see
-    /// [`SlowRequest`]. With `wait_for_listing`, the wait for a listing that a
-    /// readahead worker is preparing is slow work too. Without it, the handler
-    /// reads the directory itself when its listing is not ready.
+    /// [`slow::Request`]. With `wait_for_listing`, the wait for a listing that
+    /// a readahead worker is preparing is slow work too. Without it, the
+    /// handler reads the directory itself when its listing is not ready.
     pub(in super::super) fn serve(
         &mut self,
         mem: &GuestRam,
@@ -210,12 +210,12 @@ impl Server {
             .then(|| self.listing_in_flight(request.nodeid, request.listing))
             .flatten();
         if let Some(wait) = wait {
-            return Outcome::Slow(SlowRequest {
+            return Outcome::Slow(slow::Request {
                 unique: request.unique,
                 opcode: request.opcode,
                 started: std::time::Instant::now(),
                 output: Vec::new(),
-                work: SlowWork::Listing {
+                work: slow::Work::Listing {
                     wait,
                     request,
                     queue_idx,
@@ -254,7 +254,7 @@ impl Server {
                 started,
                 work,
             } => {
-                return Outcome::Slow(SlowRequest {
+                return Outcome::Slow(slow::Request {
                     unique,
                     opcode: request.opcode,
                     started,
@@ -266,7 +266,7 @@ impl Server {
         };
         let Request { input, output, .. } = request;
         if let Some(pending) = self.lock_to_park.take() {
-            let cap = LockWaiter::cap(queue_size);
+            let cap = lock::Waiter::cap(queue_size);
             let held: usize = self
                 .lock_waiters
                 .iter()
@@ -278,7 +278,7 @@ impl Server {
                 let response = error_response(pending.unique, ENOLCK);
                 return Outcome::Reply(Self::write_reply(mem, &output, &response));
             }
-            self.lock_waiters.push(LockWaiter {
+            self.lock_waiters.push(lock::Waiter {
                 queue_idx,
                 head,
                 descriptors,
@@ -331,7 +331,7 @@ impl Server {
         output: &[(u64, u32)],
         max_out: usize,
         opcode: u32,
-        slow: Option<SlowKind>,
+        slow: Option<slow::Kind>,
     ) -> Reply {
         let mut header = [0u8; IN_HEADER_LEN];
         if gather(mem, input, 0, &mut header).is_err() {
@@ -391,7 +391,7 @@ impl Server {
             self.readahead.count_wait();
             wait.wait();
         }
-        let slow = SlowKind::of(opcode, get_u32(raw, IN_HEADER_LEN + 24));
+        let slow = slow::Kind::of(opcode, get_u32(raw, IN_HEADER_LEN + 24));
         match self.handle(raw, max_out, opcode, slow) {
             Reply::Buffered(reply) => reply,
             Reply::Direct(_) => unreachable!("a request in a buffer gets its reply in a buffer"),
@@ -404,7 +404,7 @@ impl Server {
                 mut work,
             } => {
                 let result = loop {
-                    let slow = SlowRequest {
+                    let slow = slow::Request {
                         unique,
                         opcode,
                         started,
@@ -432,7 +432,13 @@ impl Server {
     /// it has. A request with slow work is prepared and returns as
     /// [`Reply::Slow`], and one that its handler deferred returns as
     /// [`Reply::Deferred`]. `max_out` is the room the guest left for the reply.
-    fn handle(&mut self, raw: &[u8], max_out: usize, opcode: u32, kind: Option<SlowKind>) -> Reply {
+    fn handle(
+        &mut self,
+        raw: &[u8],
+        max_out: usize,
+        opcode: u32,
+        kind: Option<slow::Kind>,
+    ) -> Reply {
         let declared = get_u32(raw, 0).unwrap_or(0) as usize;
         let unique = get_u64(raw, 8).unwrap_or(0);
         let nodeid = get_u64(raw, 16).unwrap_or(0);
@@ -665,7 +671,7 @@ impl Server {
             MAX_WRITE / 4096
         } else {
             let beside_waiters = u32::from(ring)
-                .saturating_sub(LockWaiter::cap(ring) as u32)
+                .saturating_sub(lock::Waiter::cap(ring) as u32)
                 .saturating_sub(FUSE_HEADER_OVERHEAD)
                 .max(1);
             (MAX_WRITE / 4096).min(beside_waiters)

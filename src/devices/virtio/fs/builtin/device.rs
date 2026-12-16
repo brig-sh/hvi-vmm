@@ -23,15 +23,16 @@
 //! lock, and does not wait for the worker. The vCPU takes a slow request off
 //! the queue too and defers it to the worker, so the chains behind it are
 //! served. The worker runs a slow request's host work with no lock held; see
-//! [`SlowRequest`]. The request stays in flight meanwhile. A reset waits for it
-//! until the step in progress ends, and the worker abandons the request there.
+//! [`slow::Request`]. The request stays in flight meanwhile. A reset waits for
+//! it until the step in progress ends, and the worker abandons the request
+//! there.
 
 use std::io;
 #[cfg(test)]
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
-use super::server::{Deferred, LockAnswer, Outcome, Request, Server, SlowRequest};
+use super::server::{dispatch, lock, slow, Deferred, Outcome, Server};
 use super::worker::Worker;
 use crate::devices::virtio::fs::config_space::{self, TAG_LEN};
 use crate::devices::virtio::mmio::Interrupt;
@@ -113,7 +114,7 @@ pub(super) enum Step {
 /// A chain in flight whose request has slow host work left.
 pub(super) struct Pending {
     /// The request.
-    slow: SlowRequest,
+    slow: slow::Request,
     /// The activation the chain came in.
     session: Option<u64>,
     /// The chain's queue.
@@ -198,7 +199,7 @@ pub(super) fn serve_next(
         return Step::Idle;
     };
     let head = chain.head_index();
-    let request = Request::parse(ram, chain);
+    let request = dispatch::Request::parse(ram, chain);
     shared.begin_call(&mut state);
     drop(state);
     let request = match request {
@@ -219,7 +220,7 @@ fn defer_request(
     queue_idx: usize,
     queue_size: u16,
     head: u16,
-    request: Request,
+    request: dispatch::Request,
 ) -> Step {
     server.defer(Deferred {
         request,
@@ -281,7 +282,7 @@ fn serve_request(
     queue_idx: usize,
     queue_size: u16,
     head: u16,
-    request: Option<Request>,
+    request: Option<dispatch::Request>,
     inline: bool,
 ) -> Step {
     let session = server.session();
@@ -497,7 +498,7 @@ pub(super) fn complete_answers(
     shared: &Shared,
     ram: &GuestRam,
     session: Option<u64>,
-    answers: &[LockAnswer],
+    answers: &[lock::Answer],
 ) {
     let mut state = shared.lock();
     if let Some(active) = session_activation(&mut state, session) {

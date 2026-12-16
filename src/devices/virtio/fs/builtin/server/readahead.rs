@@ -56,7 +56,7 @@ const READAHEAD_WAIT: std::time::Duration = std::time::Duration::from_millis(20)
 /// The wait for a listing that a readahead worker is preparing.
 pub(super) struct ListingWait {
     /// The readahead's state.
-    state: Arc<ReadaheadShared>,
+    state: Arc<Shared>,
     /// The directory being listed.
     path: PathBuf,
 }
@@ -91,18 +91,18 @@ pub(super) struct PreparedDir {
 /// on a change without taking the lock: `posted` moves when a request is
 /// queued or a cache slot frees, `completed` when a worker finishes a
 /// directory.
-pub(super) struct ReadaheadShared {
-    lock: Mutex<ReadaheadState>,
+pub(super) struct Shared {
+    lock: Mutex<State>,
     work: std::sync::Condvar,
     done: std::sync::Condvar,
     posted: AtomicU64,
     completed: AtomicU64,
-    /// Set with `ReadaheadState::stopped`, for a worker in the middle of a
+    /// Set with `State::stopped`, for a worker in the middle of a
     /// directory to read without the lock.
     stopping: AtomicBool,
 }
 
-impl ReadaheadShared {
+impl Shared {
     /// Waits up to [`READAHEAD_WAIT`] for the workers to finish the listing of
     /// `path`.
     ///
@@ -110,9 +110,9 @@ impl ReadaheadShared {
     /// since a listing is often ready within that.
     fn wait_for<'a>(
         &'a self,
-        mut guard: MutexGuard<'a, ReadaheadState>,
+        mut guard: MutexGuard<'a, State>,
         path: &Path,
-    ) -> MutexGuard<'a, ReadaheadState> {
+    ) -> MutexGuard<'a, State> {
         let started = std::time::Instant::now();
         let deadline = started + READAHEAD_WAIT;
         while guard.in_flight.contains(path) {
@@ -158,9 +158,9 @@ impl ReadaheadShared {
 /// worker may still hold the server then, stuck in a host call. Stopping
 /// through the server would wait for it and never reach the deadline that
 /// reports it.
-pub struct ReadaheadStop(Arc<ReadaheadShared>);
+pub struct Stop(Arc<Shared>);
 
-impl ReadaheadStop {
+impl Stop {
     /// Tells the workers to exit. It returns at once; `boot` joins them.
     pub fn stop(&self) {
         self.0.stop();
@@ -181,7 +181,7 @@ struct QueuedDir {
     depth: u8,
 }
 
-pub(super) struct ReadaheadState {
+pub(super) struct State {
     /// Directories to prepare, most recent last, at most
     /// [`READAHEAD_MAX_QUEUED`]. Workers take from the end: a walk descends
     /// into the directory it listed last, so the most recent request is the
@@ -199,7 +199,7 @@ pub(super) struct ReadaheadState {
     stopped: bool,
 }
 
-impl ReadaheadState {
+impl State {
     /// Queues `dir` as the next to prepare.
     ///
     /// A directory already queued moves to the top and keeps the shallower
@@ -294,7 +294,7 @@ impl ReadaheadState {
 /// the cache and bumps the generation, and a worker drops a listing it began
 /// under an older generation.
 pub(super) struct Readahead {
-    state: Arc<ReadaheadShared>,
+    state: Arc<Shared>,
     hits: AtomicU64,
     waits: AtomicU64,
     misses: AtomicU64,
@@ -302,8 +302,8 @@ pub(super) struct Readahead {
 
 impl Readahead {
     pub(super) fn new() -> Self {
-        let state = Arc::new(ReadaheadShared {
-            lock: Mutex::new(ReadaheadState {
+        let state = Arc::new(Shared {
+            lock: Mutex::new(State {
                 queue: VecDeque::new(),
                 order: VecDeque::new(),
                 in_flight: std::collections::HashSet::new(),
@@ -337,12 +337,12 @@ impl Readahead {
     }
 
     /// Returns a handle that stops the workers.
-    pub(super) fn stopper(&self) -> ReadaheadStop {
-        ReadaheadStop(Arc::clone(&self.state))
+    pub(super) fn stopper(&self) -> Stop {
+        Stop(Arc::clone(&self.state))
     }
 
-    fn worker(state: &ReadaheadShared) {
-        let ReadaheadShared {
+    fn worker(state: &Shared) {
+        let Shared {
             lock,
             work,
             done,
