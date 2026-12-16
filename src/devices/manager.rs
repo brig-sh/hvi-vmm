@@ -44,10 +44,10 @@ use crate::devices::irq;
 use crate::devices::legacy::{pl011::Pl011, rtc_pl031::Pl031};
 use crate::devices::virtio;
 use crate::devices::virtio::block::{self, VirtioBlk};
+#[cfg(target_os = "macos")]
+use crate::devices::virtio::fs::builtin::worker;
 #[cfg(target_os = "linux")]
 use crate::devices::virtio::fs::vhost_user;
-#[cfg(target_os = "macos")]
-use crate::devices::virtio::fs::worker;
 use crate::devices::virtio::mmio::{self, Interrupt, RANGE_SIZE};
 use crate::devices::virtio::net::{self, VirtioNet};
 use crate::devices::virtio::vsock;

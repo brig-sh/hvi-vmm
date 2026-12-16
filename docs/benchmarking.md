@@ -1,6 +1,6 @@
 # Measuring performance
 
-The unit tests in `src/devices/virtio/fs/server.rs` drive the FUSE handlers
+The unit tests in `src/devices/virtio/fs/builtin/server.rs` drive the FUSE handlers
 directly: no guest, no virtqueue, no VM exits. That is the right shape for
 correctness, and it is blind to everything that decides how fast the filesystem
 feels. A change that made small writes 2.6 times slower passed every one of
@@ -118,7 +118,7 @@ of the dispatch path. Its cause is still open.
 Take at least five samples of that line and compare the **fast** mode, or you
 will attribute a mode flip to whatever you happened to change. A sweep of
 `INLINE_BUDGET`, the number of chains a vCPU serves in one exit and a constant
-in `src/devices/virtio/fs/device.rs`, over 1, 4 and 8 looked like a clear win
+in `src/devices/virtio/fs/builtin/device.rs`, over 1, 4 and 8 looked like a clear win
 for 4 until the sixth sample of 4 came back at 2.03 s.
 
 That record is why this page does not compare two numbers and call it a

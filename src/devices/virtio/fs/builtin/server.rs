@@ -39,10 +39,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use vm_memory::VolatileSlice;
 
 use crate::config::CachePolicy;
-use crate::devices::virtio::fs::budget::Bound;
+use crate::devices::virtio::fs::builtin::budget::Bound;
 #[cfg(test)]
-use crate::devices::virtio::fs::budget::{vmm_reserve, VmOpenFiles};
-use crate::devices::virtio::fs::device::NUM_QUEUES;
+use crate::devices::virtio::fs::builtin::budget::{vmm_reserve, VmOpenFiles};
+use crate::devices::virtio::fs::builtin::device::NUM_QUEUES;
 use crate::devices::virtio::DescriptorChain;
 #[cfg(test)]
 use crate::limits;
@@ -8632,10 +8632,10 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    use crate::devices::virtio::fs::device::{
+    use crate::devices::virtio::fs::builtin::device::{
         run_slow_request, serve_next, wait_for_last_pass, Step, VirtioFs, INLINE_BUDGET,
     };
-    use crate::devices::virtio::fs::worker::ServeContext;
+    use crate::devices::virtio::fs::builtin::worker::ServeContext;
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
         Device as _, QUEUE_MAX_SIZE, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
@@ -15286,7 +15286,7 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "devices::virtio::fs::server::tests::host_refusal_child",
+                "devices::virtio::fs::builtin::server::tests::host_refusal_child",
                 "--nocapture",
                 "--test-threads=1",
             ])
