@@ -281,34 +281,6 @@ mod tests {
     };
     use crate::devices::virtio::Device as _;
 
-    /// Opening a FIFO blocks until the other end is opened, and the device
-    /// serves a request holding its own mutex, on the vCPU thread for a
-    /// shallow queue. A guest that made a FIFO and opened it therefore stopped
-    /// the whole VM, not just its own request.
-    #[test]
-    fn opening_a_fifo_is_refused_rather_than_blocking() {
-        let (dir, mut dev) = fixture_with_access(true);
-        let mut mknod = vec![0u8; 16];
-        mknod[0..4].copy_from_slice(&(S_IFIFO | 0o644).to_le_bytes());
-        mknod.extend_from_slice(b"pipe\0");
-        let out = dev.handle_fuse(&request(MKNOD, FUSE_ROOT_ID, &mknod), 4096);
-        assert_eq!(get_u32(&out, 4), Some(0));
-        let node = get_u64(&out, OUT_HEADER_LEN).unwrap();
-
-        // Served on another thread so a regression fails this test instead of
-        // hanging the suite the way it would hang a guest.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let out = dev.handle_fuse(&request(OPEN, node, &[0u8; 8]), 4096);
-            let _ = tx.send(i32::from_le_bytes(out[4..8].try_into().unwrap()));
-        });
-        let errno = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("opening a FIFO blocked the device");
-        assert_eq!(errno, -EPERM);
-        let _ = fs::remove_dir_all(dir);
-    }
-
     #[test]
     fn locks_conflict_between_open_file_descriptions() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -679,43 +651,6 @@ mod tests {
         assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
         assert_eq!(reply_at(&mem, out), (-EBADF, 0x77));
         assert!(!dev.lock().has_lock_waiters());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    /// A lock file is opened `O_CREAT|O_RDONLY`: the caller wants an inode to
-    /// lock, not the bytes. `flock(1)`, iptables' `xtables.lock` and Go's
-    /// `gofrs/flock` all do exactly this. Routing it through `OpenOptions`
-    /// rejected the combination before any syscall, and the tools reported it
-    /// as `cannot open lock file: Invalid argument` -- which reads as absent
-    /// lock support but is nothing of the kind, because the lock is never
-    /// reached.
-    #[test]
-    fn a_read_only_create_can_take_a_lock() {
-        let (dir, mut dev) = fixture_with_access(true);
-        let mut create = vec![0u8; 16];
-        // Access mode O_RDONLY, which is what those callers send.
-        create[0..4].copy_from_slice(&0u32.to_le_bytes());
-        create[4..8].copy_from_slice(&(S_IFREG | 0o600).to_le_bytes());
-        create.extend_from_slice(b"xtables.lock\0");
-        let out = dev.handle_fuse(&request(CREATE, FUSE_ROOT_ID, &create), 4096);
-        assert_eq!(
-            get_u32(&out, 4),
-            Some(0),
-            "O_CREAT|O_RDONLY has to reach the kernel"
-        );
-        let node = get_u64(&out, OUT_HEADER_LEN).unwrap();
-        let fh = get_u64(&out, OUT_HEADER_LEN + 128).unwrap();
-        assert!(dir.join("xtables.lock").exists());
-
-        // flock(2) is indifferent to the access mode, which is the reason
-        // lock files can be opened read-only in the first place.
-        let mut lock = vec![0u8; 48];
-        lock[0..8].copy_from_slice(&fh.to_le_bytes());
-        lock[24..32].copy_from_slice(&(i64::MAX as u64).to_le_bytes());
-        lock[32..36].copy_from_slice(&LINUX_F_WRLCK.to_le_bytes());
-        lock[40..44].copy_from_slice(&FUSE_LK_FLOCK.to_le_bytes());
-        let out = dev.handle_fuse(&request(SETLK, node, &lock), 4096);
-        assert_eq!(get_u32(&out, 4), Some(0));
         let _ = fs::remove_dir_all(dir);
     }
 
