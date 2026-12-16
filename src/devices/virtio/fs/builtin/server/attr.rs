@@ -447,7 +447,7 @@ impl Server {
         {
             return Err(EINVAL);
         }
-        let (name, value_at) = nul_name_with_end(input, 16)?;
+        let (name, value_at) = dispatch::nul_name_with_end(input, 16)?;
         if is_private_xattr(name) {
             return Err(EPERM);
         }
@@ -464,7 +464,7 @@ impl Server {
 
     pub(super) fn getxattr(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
         let size = get_u32(input, 0).ok_or(EINVAL)? as usize;
-        let name = nul_name(input, 8)?;
+        let name = dispatch::nul_name(input, 8)?;
         if is_private_xattr(name) {
             return Err(ENODATA);
         }
@@ -485,7 +485,7 @@ impl Server {
 
     pub(super) fn removexattr(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
         self.require_writable()?;
-        let name = nul_name(input, 0)?;
+        let name = dispatch::nul_name(input, 0)?;
         if is_private_xattr(name) {
             return Err(EPERM);
         }
