@@ -50,11 +50,14 @@ use crate::memory::{read_vectored_at_volatile, write_vectored_at_volatile, Guest
 use crate::LOG_PREFIX;
 
 mod fuse;
+mod host;
 mod wire;
 
 // The modules of the server import each other through this one.
 pub use fuse::opcode_name;
 use fuse::*;
+pub(crate) use host::{sync_volume, FSIOC_SYNC_VOLUME};
+use host::{DirEntryInfo, LockCall, Stat};
 use wire::{
     align8, error_response, get_u32, get_u64, put_i32, put_i64, put_u16, put_u32, put_u64,
     success_response, write_direct_out_header,
@@ -76,15 +79,6 @@ const HOST_XATTR_PREFIX: &[u8] = b"com.apple.";
 /// Length of the `HVI_XATTR_LINUX_ATTR` value: mode, uid and gid, each a
 /// little-endian `u32`.
 const GUEST_ATTR_LEN: usize = 12;
-
-/// The host call that settles a lock request, always non-blocking.
-#[derive(Clone, Copy)]
-enum LockCall {
-    /// `flock(2)` with this operation, `LOCK_NB` included.
-    Flock(libc::c_int),
-    /// `fcntl(2)` `F_OFD_SETLK` with this range and type.
-    Posix(libc::flock),
-}
 
 /// A SETLKW `lock` could not answer because another holder has the lock,
 /// carried from `lock` to `serve_ready`, which parks it with its chain.
@@ -385,11 +379,11 @@ impl SlowRequest {
         } = self;
         let step = match work {
             SlowWork::Sync { file, flags } => {
-                WorkOutput::Finished(sync_file(&file, flags).map(|()| Vec::new()))
+                WorkOutput::Finished(host::sync_file(&file, flags).map(|()| Vec::new()))
             }
             SlowWork::SyncHandle { file, mut syncfs } => {
                 if let Err(err) = file.sync_all() {
-                    syncfs.failed.get_or_insert(io_errno(err));
+                    syncfs.failed.get_or_insert(host::io_errno(err));
                 }
                 WorkOutput::HandleSynced(syncfs)
             }
@@ -397,7 +391,7 @@ impl SlowRequest {
                 let synced = match sync_volume(root.as_fd()) {
                     Ok(()) => true,
                     Err(err) => {
-                        syncfs.failed.get_or_insert(io_errno(err));
+                        syncfs.failed.get_or_insert(host::io_errno(err));
                         false
                     }
                 };
@@ -409,7 +403,7 @@ impl SlowRequest {
                 source_offset,
                 target_offset,
                 len,
-            } => WorkOutput::Finished(copy_range(
+            } => WorkOutput::Finished(host::copy_range(
                 &source,
                 &target,
                 source_offset,
@@ -418,7 +412,7 @@ impl SlowRequest {
             )),
             SlowWork::Zero { file, start, end } => {
                 let step_end = end.min(start.saturating_add(ZERO_STEP_LEN));
-                match zero_range(&file, start, step_end) {
+                match host::zero_range(&file, start, step_end) {
                     Ok(()) if step_end < end => WorkOutput::Zeroed {
                         file,
                         start: step_end,
@@ -481,54 +475,6 @@ impl SlowKind {
             _ => None,
         }
     }
-}
-
-/// Copies up to `len` bytes from `source` at `source_offset` to `target` at
-/// `target_offset`.
-///
-/// Returns the reply of a COPY_FILE_RANGE with the count of bytes copied, or
-/// the errno of the read or write that failed.
-fn copy_range(
-    source: &File,
-    target: &File,
-    source_offset: u64,
-    target_offset: u64,
-    len: u64,
-) -> Result<Vec<u8>, i32> {
-    let mut copied = 0u64;
-    let mut buffer = vec![0u8; MAX_WRITE as usize];
-    while copied < len {
-        let want = (len - copied).min(buffer.len() as u64) as usize;
-        let read = source
-            .read_at(&mut buffer[..want], source_offset.saturating_add(copied))
-            .map_err(io_errno)?;
-        if read == 0 {
-            break;
-        }
-        let mut written = 0usize;
-        while written < read {
-            let n = target
-                .write_at(
-                    &buffer[written..read],
-                    target_offset
-                        .saturating_add(copied)
-                        .saturating_add(written as u64),
-                )
-                .map_err(io_errno)?;
-            if n == 0 {
-                return Err(EIO);
-            }
-            written += n;
-        }
-        copied += read as u64;
-        if read < want {
-            break;
-        }
-    }
-    let mut out = Vec::with_capacity(8);
-    put_u32(&mut out, copied as u32);
-    put_u32(&mut out, 0);
-    Ok(out)
 }
 
 /// The wait for a listing that a readahead worker is preparing.
@@ -753,19 +699,6 @@ struct GuestAttr {
     gid: u32,
 }
 
-/// One directory entry captured at OPENDIR time.
-#[derive(Clone)]
-struct DirEntryInfo {
-    name: OsString,
-    /// `d_ino` from the same dirent; free on both macOS and Linux, unlike a
-    /// stat, so plain (non-plus) READDIR never needs one for the inode number
-    /// it reports.
-    ino: u64,
-    /// The readdir type byte from `d_type` at opendir time, and `0`
-    /// (DT_UNKNOWN) when the host had none and a stat is genuinely required.
-    dtype: u32,
-}
-
 /// An open directory of the guest, with the entries its READDIR pages through.
 struct DirHandle {
     /// The descriptor that FSYNCDIR syncs, which a slow request in progress can
@@ -782,7 +715,7 @@ struct Fh0Listing {
     /// Stat and stored guest attribute of `entries[i + 2]`, when the
     /// listing came from [`Readahead`]. Empty otherwise.
     prepared: Vec<(Stat, Option<GuestAttr>)>,
-    /// When a worker read `prepared`, on [`clock_with_sleep`]. Past the
+    /// When a worker read `prepared`, on [`host::clock_with_sleep`]. Past the
     /// share's attribute timeout the entries are stat'd afresh.
     prepared_at: Option<std::time::Duration>,
 }
@@ -798,29 +731,11 @@ struct PreparedEntry {
 /// the directory had when it was read.
 struct PreparedDir {
     ctime: (i64, i64),
-    /// When the worker read the listing, on [`clock_with_sleep`]. The
+    /// When the worker read the listing, on [`host::clock_with_sleep`]. The
     /// directory's change time does not move when a child's contents change,
     /// so the age is what bounds how stale a prepared stat can be.
     read_at: std::time::Duration,
     entries: Vec<PreparedEntry>,
-}
-
-/// Returns the time since an arbitrary point, counting the time the host
-/// spent asleep.
-///
-/// A prepared stat is aged on this clock. `Instant` on macOS stops while the
-/// host sleeps, so a listing prepared before a lid close would come back
-/// from it no older than it went in.
-fn clock_with_sleep() -> std::time::Duration {
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `now` is a valid `timespec` for the call to fill, and `CLOCK`
-    // is a clock this platform has, so the call cannot fail.
-    unsafe { libc::clock_gettime(CLOCK, &mut now) };
-    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 /// Listings paged through with fh 0 that the device keeps at once.
@@ -1194,7 +1109,7 @@ impl Readahead {
             let generation = guard.generation;
             guard.in_flight.insert(path.clone());
             drop(guard);
-            let dir_fd = open_entry_nofollow(parent.as_fd(), &name)
+            let dir_fd = host::open_entry_nofollow(parent.as_fd(), &name)
                 .ok()
                 .map(Arc::new);
             drop(parent);
@@ -1346,7 +1261,7 @@ fn prepare_dir(dir_fd: BorrowedFd<'_>, stopping: &AtomicBool) -> Option<Prepared
     let dir_meta = Stat::of_fd(dir_fd).ok()?;
     // `read_dir_at` takes its descriptor over, so it gets a dup and the
     // caller's stays open for the stats below and for the descent.
-    let listing = read_dir_at(dup_cloexec(dir_fd).ok()?).ok()?;
+    let listing = host::read_dir_at(host::dup_cloexec(dir_fd).ok()?).ok()?;
     let mut entries = Vec::with_capacity(listing.len());
     for info in listing {
         // Checked per entry, so a worker in a large directory when the guest
@@ -1360,7 +1275,7 @@ fn prepare_dir(dir_fd: BorrowedFd<'_>, stopping: &AtomicBool) -> Option<Prepared
         let Ok(meta) = Stat::at(dir_fd, &name) else {
             continue;
         };
-        let guest = open_entry_nofollow(dir_fd, &name)
+        let guest = host::open_entry_nofollow(dir_fd, &name)
             .ok()
             .and_then(|fd| stored_guest_attr(fd.as_fd()));
         entries.push(PreparedEntry { info, meta, guest });
@@ -1369,7 +1284,7 @@ fn prepare_dir(dir_fd: BorrowedFd<'_>, stopping: &AtomicBool) -> Option<Prepared
     entries.sort_by(|left, right| left.info.name.as_bytes().cmp(right.info.name.as_bytes()));
     Some(PreparedDir {
         ctime: (dir_meta.ctime(), dir_meta.ctime_nsec()),
-        read_at: clock_with_sleep(),
+        read_at: host::clock_with_sleep(),
         entries,
     })
 }
@@ -1485,42 +1400,6 @@ struct Node {
     /// module writes the xattr or changes ownership/mode. macOS only; on
     /// Linux `guest_attr` has no xattr path, so this is simply never filled.
     guest_attr: Option<Option<GuestAttr>>,
-}
-
-/// `fsctl` command behind `fsync_volume_np(3)`, `_IOW('A', 1, uint32_t)` in
-/// XNU's `sys/fsctl.h`, which the SDK does not ship.
-///
-/// The sandbox grants this one command and no other; see `sandbox::seatbelt`.
-/// Libc sends it with the size field cleared, as `0x8000_4101`, and the
-/// sandbox matches that form against this rule too.
-pub(crate) const FSIOC_SYNC_VOLUME: u32 = 0x8004_4101;
-
-const SYNC_VOLUME_FULLSYNC: libc::c_int = 0x01;
-const SYNC_VOLUME_WAIT: libc::c_int = 0x02;
-
-extern "C" {
-    fn fsync_volume_np(fd: libc::c_int, flags: libc::c_int) -> libc::c_int;
-}
-
-/// Writes out the volume `fd` is on, drive cache included, and waits for it.
-///
-/// SYNCFS uses this to reach the files the guest has closed. It costs one
-/// volume, where `sync(2)` walks every filesystem the host has mounted. It also
-/// flushes the drive cache, which `sync(2)` on XNU never does.
-///
-/// The volume is the one the descriptor was opened on, whatever has happened
-/// since to the path it was opened by, so a rename of the root or a symlink put
-/// in its place leaves the sync on the export's volume. XNU drops the
-/// writeback's own errors; see `SYNCFS` for where a failure can come from.
-pub(crate) fn sync_volume(fd: BorrowedFd<'_>) -> io::Result<()> {
-    // SAFETY: `fd` is open for the call.
-    let rc = unsafe { fsync_volume_np(fd.as_raw_fd(), SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) };
-    // It returns the error and leaves `errno` as it found it.
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(rc))
-    }
 }
 
 /// The descriptors one export keeps only for speed, which the guest closed and
@@ -2433,7 +2312,7 @@ impl Server {
             }
             let answer = match self.handles.get(&waiter.fh) {
                 None => Err(EBADF),
-                Some(handle) => match try_lock(&handle.file, waiter.call) {
+                Some(handle) => match host::try_lock(&handle.file, waiter.call) {
                     Ok(()) => Ok(()),
                     Err(Some(errno)) => Err(errno),
                     Err(None) => {
@@ -2503,7 +2382,7 @@ impl Server {
             return Ok(false);
         }
         if meta.is_file() {
-            file.set_len(0).map_err(io_errno)?;
+            file.set_len(0).map_err(host::io_errno)?;
         }
         Ok(true)
     }
@@ -3420,7 +3299,7 @@ impl Server {
         // the parent resolved above.
         let metadata_fd: Option<OwnedFd> = match (handle, entry.as_ref()) {
             (Some(_), _) => None,
-            (None, Some((dirfd, name))) => Some(open_entry_nofollow(dirfd.as_fd(), name)?),
+            (None, Some((dirfd, name))) => Some(host::open_entry_nofollow(dirfd.as_fd(), name)?),
             (None, None) => None,
         };
         let meta_fd: Option<BorrowedFd<'_>> = match handle {
@@ -3433,11 +3312,11 @@ impl Server {
                 if !handle.writable {
                     return Err(EBADF);
                 }
-                handle.file.set_len(size).map_err(io_errno)?;
+                handle.file.set_len(size).map_err(host::io_errno)?;
             } else {
                 let (dirfd, name) = entry.as_ref().ok_or(EINVAL)?;
-                let file = open_host_file_at(dirfd.as_fd(), name, LINUX_O_WRONLY, false, 0)?;
-                file.set_len(size).map_err(io_errno)?;
+                let file = host::open_host_file_at(dirfd.as_fd(), name, LINUX_O_WRONLY, false, 0)?;
+                file.set_len(size).map_err(host::io_errno)?;
             }
         }
 
@@ -3484,16 +3363,16 @@ impl Server {
                 // grant: fchmodat fails with EPERM and every chmod the
                 // guest makes on the file fails with it, dpkg's
                 // chmod-before-unlink of the old binary included.
-                let host_mode = host_creation_mode(new_mode, current_meta.is_dir())
+                let host_mode = host::host_creation_mode(new_mode, current_meta.is_dir())
                     | (current_meta.mode() & 0o6000);
                 if let Some(handle) = handle {
                     handle
                         .file
                         .set_permissions(Permissions::from_mode(host_mode))
-                        .map_err(io_errno)?;
+                        .map_err(host::io_errno)?;
                 } else {
                     let (dirfd, name) = entry.as_ref().ok_or(EINVAL)?;
-                    chmod_at(dirfd.as_fd(), name, host_mode)?;
+                    host::chmod_at(dirfd.as_fd(), name, host_mode)?;
                 }
             }
             let mut guest = guest_attr(Some(meta_fd.ok_or(EINVAL)?), &current_meta, self.ids);
@@ -3504,10 +3383,10 @@ impl Server {
         if valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW) != 0 {
             let times = fuse_times(valid, atime, atime_nsec, mtime, mtime_nsec)?;
             if let Some(handle) = handle {
-                host_futimens(&handle.file, &times)?;
+                host::host_futimens(&handle.file, &times)?;
             } else {
                 let (dirfd, name) = entry.as_ref().ok_or(EINVAL)?;
-                host_lutimens_at(dirfd.as_fd(), name, &times)?;
+                host::host_lutimens_at(dirfd.as_fd(), name, &times)?;
             }
         }
 
@@ -3576,15 +3455,21 @@ impl Server {
         let mode = get_u32(input, 0).ok_or(EINVAL)?;
         let name = nul_name(input, 16)?;
         let path = self.child_path(parent, name)?;
-        let host_mode = host_creation_mode(mode, false);
+        let host_mode = host::host_creation_mode(mode, false);
         match mode & S_IFMT {
             S_IFREG => {
                 let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
-                open_host_file_at(dirfd, &name, LINUX_O_WRONLY | LINUX_O_EXCL, true, host_mode)?;
+                host::open_host_file_at(
+                    dirfd,
+                    &name,
+                    LINUX_O_WRONLY | LINUX_O_EXCL,
+                    true,
+                    host_mode,
+                )?;
             }
             S_IFIFO => {
                 let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
-                mkfifo_at(dirfd, &name, host_mode)?;
+                host::mkfifo_at(dirfd, &name, host_mode)?;
             }
             // A socket is served from this device rather than created on the
             // host: see `Server::sockets`. `bind(2)` in the guest is what lands
@@ -3611,7 +3496,7 @@ impl Server {
         // something that is already there, whatever its type.
         let taken = {
             let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
-            exists_at(dirfd, &entry).is_ok()
+            host::exists_at(dirfd, &entry).is_ok()
         };
         if taken || self.sockets.contains_key(&path) {
             return Err(EEXIST);
@@ -3674,9 +3559,9 @@ impl Server {
         let mode = get_u32(input, 0).ok_or(EINVAL)?;
         let name = nul_name(input, 8)?;
         let path = self.child_path(parent, name)?;
-        let host_mode = host_creation_mode(mode, true);
+        let host_mode = host::host_creation_mode(mode, true);
         let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
-        mkdir_at(dirfd, &entry, host_mode)?;
+        host::mkdir_at(dirfd, &entry, host_mode)?;
         {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
             initialize_guest_metadata(dirfd, &name, mode, context)?;
@@ -3695,7 +3580,7 @@ impl Server {
         let target = nul_name(input, next)?;
         let path = self.child_path(parent, name)?;
         let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
-        symlink_at(target, dirfd, &entry)?;
+        host::symlink_at(target, dirfd, &entry)?;
         {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
             initialize_guest_metadata(dirfd, &name, 0o777, context)?;
@@ -3710,7 +3595,7 @@ impl Server {
         let old_path = self.node_path(old_node)?.to_owned();
         let new_path = self.child_path(new_parent, name)?;
         let (old_fd, old_name, new_fd, new_name) = self.two_entries_at(&old_path, &new_path)?;
-        host_link(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name)?;
+        host::host_link(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name)?;
         self.new_entry(new_path)
     }
 
@@ -3736,7 +3621,7 @@ impl Server {
         }
         let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
         let meta = Stat::at(dirfd, &entry)?;
-        unlink_at(dirfd, &entry, directory)?;
+        host::unlink_at(dirfd, &entry, directory)?;
         self.invalidate_dirs_by_type(&path, meta.is_dir());
         self.forget_node_path(&path, &meta);
         Ok(Vec::new())
@@ -3763,7 +3648,7 @@ impl Server {
         let (old_fd, old_name, new_fd, new_name) = self.two_entries_at(&old_path, &new_path)?;
         let old_meta = Stat::at(old_fd.as_fd(), &old_name)?;
         let replaced = Stat::at(new_fd.as_fd(), &new_name).ok();
-        host_rename(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name, flags)?;
+        host::host_rename(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name, flags)?;
         // Both ends now refer to something other than they did, and for a
         // directory that is true of everything beneath them too.
         let moves_directories =
@@ -3878,11 +3763,11 @@ impl Server {
         // The handle holds a descriptor as an OPEN's does. Checked before the
         // file is made, so a refusal leaves nothing behind.
         self.try_reserve_descriptor()?;
-        let host_mode = host_creation_mode(mode, false);
+        let host_mode = host::host_creation_mode(mode, false);
         // A file this open makes is not the one a slow request writes.
         let file = {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
-            open_host_file_at(dirfd, &name, truncation.host_flags(flags), true, host_mode)?
+            host::open_host_file_at(dirfd, &name, truncation.host_flags(flags), true, host_mode)?
         };
         if truncation == Truncation::ByDescriptor && !self.try_truncate(&file)? {
             return Err(self.defer_current());
@@ -3912,7 +3797,7 @@ impl Server {
     /// second syscall that could disagree with the first.
     fn readlink(&mut self, node: u64) -> Result<Vec<u8>, i32> {
         let (dirfd, name) = self.entry_at(node)?;
-        read_link_at(dirfd, &name)
+        host::read_link_at(dirfd, &name)
     }
 
     /// Serves OPEN of `node`, or OPENDIR when `directory`.
@@ -3991,7 +3876,7 @@ impl Server {
                 }
                 None => {
                     let relative = self.relative_of(node)?;
-                    let (parent, name) = split_entry(&relative)?;
+                    let (parent, name) = host::split_entry(&relative)?;
                     // Making room for the open, or for its directory in the
                     // cache, can close a descriptor kept for speed, which can
                     // be another export's. So an open that the type check would
@@ -4006,14 +3891,14 @@ impl Server {
                     let host_flags = truncation.host_flags(flags);
                     let file = {
                         let dirfd = self.dir_fd(parent)?;
-                        match open_host_file_at(dirfd, &name, host_flags, false, 0) {
+                        match host::open_host_file_at(dirfd, &name, host_flags, false, 0) {
                             Ok(file) => file,
                             // O_NOFOLLOW turns a symlink into ELOOP, and a
                             // special file fails its own way, so the errno the
                             // guest saw when the type was checked ahead of the
                             // open is restored here. Only a failed open pays
                             // for it.
-                            Err(err) => return Err(open_failure_errno_at(dirfd, &name, err)),
+                            Err(err) => return Err(host::open_failure_errno_at(dirfd, &name, err)),
                         }
                     };
                     if truncation == Truncation::ByDescriptor && !self.try_truncate(&file)? {
@@ -4089,13 +3974,13 @@ impl Server {
         let handle = self.handles.get(&fh).ok_or(ENOENT)?;
         let path = handle.path.clone();
         // SAFETY: a descriptor this call owns and hands over.
-        let file = File::from(dup_cloexec(handle.file.as_fd())?);
+        let file = File::from(host::dup_cloexec(handle.file.as_fd())?);
         if self.truncation(flags) == Truncation::ByDescriptor {
             if !self.try_truncate(&file)? {
                 return Err(self.defer_current());
             }
         } else if flags & LINUX_O_TRUNC != 0 {
-            file.set_len(0).map_err(io_errno)?;
+            file.set_len(0).map_err(host::io_errno)?;
         }
         if open_flags & FUSE_OPEN_KILL_SUIDGID != 0 {
             clear_suid_sgid(&path, &file, self.ids)?;
@@ -4130,7 +4015,10 @@ impl Server {
         let requested = get_u32(input, 16).ok_or(EINVAL)? as usize;
         let mut out = vec![0u8; requested.min(capacity).min(MAX_WRITE as usize)];
         let n = if let Some(handle) = self.handles.get(&fh) {
-            handle.file.read_at(&mut out, offset).map_err(io_errno)?
+            handle
+                .file
+                .read_at(&mut out, offset)
+                .map_err(host::io_errno)?
         } else if fh == 0 {
             // A zero handle preserves compatibility with the earliest
             // stateless backend and is useful for pre-open protocol tests.
@@ -4150,8 +4038,8 @@ impl Server {
             if !meta.is_file() {
                 return Err(if meta.is_dir() { EISDIR } else { EINVAL });
             }
-            let file = open_host_file_at(dirfd, &name, 0, false, 0)?;
-            file.read_at(&mut out, offset).map_err(io_errno)?
+            let file = host::open_host_file_at(dirfd, &name, 0, false, 0)?;
+            file.read_at(&mut out, offset).map_err(host::io_errno)?
         } else {
             return Err(EBADF);
         };
@@ -4175,7 +4063,7 @@ impl Server {
         let n = handle
             .file
             .write_at(&input[40..40 + size], offset)
-            .map_err(io_errno)?;
+            .map_err(host::io_errno)?;
         if write_flags & FUSE_WRITE_KILL_SUIDGID != 0 {
             let handle = self.handles.get(&fh).ok_or(EBADF)?;
             clear_suid_sgid(&handle.path, &handle.file, self.ids)?;
@@ -4230,7 +4118,7 @@ impl Server {
 
         let n = match read_vectored_at_volatile(&handle.file, &buffers, offset) {
             Ok(n) => n,
-            Err(e) => return Some(Reply::Buffered(error_response(unique, io_errno(e)))),
+            Err(e) => return Some(Reply::Buffered(error_response(unique, host::io_errno(e)))),
         };
         self.note_zero_copy_read();
         match write_direct_out_header(mem, output, unique, (OUT_HEADER_LEN + n) as u32) {
@@ -4297,7 +4185,7 @@ impl Server {
         }
         let n = match write_vectored_at_volatile(&handle.file, &buffers, offset) {
             Ok(n) => n,
-            Err(e) => return Some(Reply::Buffered(error_response(unique, io_errno(e)))),
+            Err(e) => return Some(Reply::Buffered(error_response(unique, host::io_errno(e)))),
         };
         self.note_zero_copy_write();
         if write_flags & FUSE_WRITE_KILL_SUIDGID != 0 {
@@ -4391,7 +4279,7 @@ impl Server {
     /// Unlike [`dir_fd`](Self::dir_fd), the result does not borrow `self`, so a
     /// request can hold two at once or hand one to a call that takes it over.
     fn dir_fd_owned(&mut self, relative: &Path) -> Result<OwnedFd, i32> {
-        dup_cloexec(self.dir_fd(relative)?)
+        host::dup_cloexec(self.dir_fd(relative)?)
     }
 
     /// Records the high-water mark, so the stop report can name it. The issue
@@ -4462,7 +4350,7 @@ impl Server {
         // the directory is resolved without taking room in the budget. It is
         // cached only for an open that is served, from the walk the check made.
         let matched = self.relative_of(node).and_then(|relative| {
-            let (parent, name) = split_entry(&relative)?;
+            let (parent, name) = host::split_entry(&relative)?;
             let meta = Stat::at(self.dirs.dir_fd_uncached(parent)?, &name)?;
             if HandleAttrs::of(&meta) != parked.attrs {
                 return Ok(false);
@@ -4551,7 +4439,7 @@ impl Server {
     /// entries afterwards.
     fn dir_entries(&mut self, path: &Path) -> Result<Vec<DirEntryInfo>, i32> {
         let relative = self.relative_of_path(path)?;
-        let entries = read_dir_at(self.dir_fd_owned(&relative)?)?;
+        let entries = host::read_dir_at(self.dir_fd_owned(&relative)?)?;
         Ok(self.assemble_entries(path, entries))
     }
 
@@ -4603,7 +4491,7 @@ impl Server {
         self.cache_policy != CachePolicy::None
     }
 
-    /// Returns whether a stat read at `at`, on [`clock_with_sleep`], is
+    /// Returns whether a stat read at `at`, on [`host::clock_with_sleep`], is
     /// still one this share may reply with.
     ///
     /// The reply lets the guest cache it for the share's attribute timeout,
@@ -4616,7 +4504,8 @@ impl Server {
     /// so the guest can hold a prepared stat up to about twice the timeout
     /// old: 10 s on a writable share and 120 s on a read-only one.
     fn prepared_is_fresh(&self, at: std::time::Duration) -> bool {
-        clock_with_sleep().saturating_sub(at) < std::time::Duration::from_secs(self.cache_seconds())
+        host::clock_with_sleep().saturating_sub(at)
+            < std::time::Duration::from_secs(self.cache_seconds())
     }
 
     /// Returns the listing for a readdir with fh 0 that starts a directory.
@@ -4709,12 +4598,12 @@ impl Server {
             None => (handle.locked, true),
         };
         if locked && last {
-            unlock_posix(&handle.file);
+            host::unlock_posix(&handle.file);
         }
         if flags & FUSE_RELEASE_FLOCK_UNLOCK != 0 {
             let result = unsafe { libc::flock(handle.file.as_raw_fd(), libc::LOCK_UN) };
             if result != 0 {
-                return Err(io_errno(io::Error::last_os_error()));
+                return Err(host::io_errno(io::Error::last_os_error()));
             }
         }
         if handle.temporary_path.is_some() {
@@ -4773,7 +4662,7 @@ impl Server {
             Err(ENOENT) | Err(ENOTDIR) => return Ok(()),
             Err(err) => return Err(err),
         };
-        match unlink_at(dirfd, &name, false) {
+        match host::unlink_at(dirfd, &name, false) {
             Err(err) if err != ENOENT => Err(err),
             _ => Ok(()),
         }
@@ -4882,7 +4771,7 @@ impl Server {
         // meaningful host pid and must not be forwarded.
         host_lock.l_pid = 0;
         host_lock.l_whence = libc::SEEK_SET as i16;
-        host_lock.l_type = linux_lock_to_host(lock_type)?;
+        host_lock.l_type = host::linux_lock_to_host(lock_type)?;
         match opcode {
             GETLK => {}
             // Both non-blocking, as the flock branch: SETLKW parks on a held
@@ -4895,11 +4784,11 @@ impl Server {
         }
         // SAFETY: fcntl on a file this handle owns, with a lock struct that
         // outlives the call.
-        let result = retry_on_interrupt(|| unsafe {
+        let result = host::retry_on_interrupt(|| unsafe {
             libc::fcntl(handle.file.as_raw_fd(), libc::F_OFD_GETLK, &mut host_lock)
         });
         if result != 0 {
-            return Err(io_errno(io::Error::last_os_error()));
+            return Err(host::io_errno(io::Error::last_os_error()));
         }
         let returned_start = host_lock.l_start.max(0) as u64;
         let returned_end = if host_lock.l_len == 0 {
@@ -4912,7 +4801,7 @@ impl Server {
         let mut out = Vec::with_capacity(24);
         put_u64(&mut out, returned_start);
         put_u64(&mut out, returned_end);
-        put_u32(&mut out, host_lock_to_linux(host_lock.l_type)?);
+        put_u32(&mut out, host::host_lock_to_linux(host_lock.l_type)?);
         put_u32(&mut out, host_lock.l_pid.max(0) as u32);
         Ok(out)
     }
@@ -4929,7 +4818,7 @@ impl Server {
         wait: bool,
     ) -> Result<Vec<u8>, i32> {
         let handle = self.handles.get(&fh).ok_or(EBADF)?;
-        match try_lock(&handle.file, call) {
+        match host::try_lock(&handle.file, call) {
             Ok(()) => {}
             Err(Some(errno)) => return Err(errno),
             Err(None) if wait => {
@@ -5009,7 +4898,7 @@ impl Server {
         if request.mode & FALLOC_FL_ZERO_RANGE != 0 {
             return Err(EINVAL);
         }
-        host_fallocate(&request.file, request.offset, request.length, request.mode)?;
+        host::host_fallocate(&request.file, request.offset, request.length, request.mode)?;
         Ok(Vec::new())
     }
 
@@ -5029,13 +4918,13 @@ impl Server {
         // range at this read has no slow work, and is served here like any
         // other.
         if mode & FALLOC_FL_ZERO_RANGE == 0 {
-            return host_fallocate(&file, offset, length, mode).map(|()| Err(Vec::new()));
+            return host::host_fallocate(&file, offset, length, mode).map(|()| Err(Vec::new()));
         }
         // The file is grown here, with the server locked, so no write that a
         // vCPU serves comes between the read of its size and its growth. Only
         // the zeroing runs unlocked.
-        let (_, _, end) = fallocate_range(offset, length, mode)?;
-        let (end, key) = prepare_zero_range(&file, end, mode)?;
+        let (_, _, end) = host::fallocate_range(offset, length, mode)?;
+        let (end, key) = host::prepare_zero_range(&file, end, mode)?;
         self.slow_target = Some(key);
         Ok(Ok(SlowWork::Zero {
             file,
@@ -5060,7 +4949,7 @@ impl Server {
         let offset = i64::try_from(offset).map_err(|_| EFBIG)?;
         let result = unsafe { libc::lseek(handle.file.as_raw_fd(), offset, host_whence) };
         if result < 0 {
-            return Err(io_errno(io::Error::last_os_error()));
+            return Err(host::io_errno(io::Error::last_os_error()));
         }
         let mut out = Vec::with_capacity(8);
         put_u64(&mut out, result as u64);
@@ -5180,7 +5069,7 @@ impl Server {
                     self.host_syncs.fetch_add(1, Ordering::Relaxed);
                     if let Err(err) = sync_volume(self.dirs.root_fd()) {
                         self.dirty = true;
-                        syncfs.failed.get_or_insert(io_errno(err));
+                        syncfs.failed.get_or_insert(host::io_errno(err));
                     }
                 }
             }
@@ -5205,12 +5094,12 @@ impl Server {
         let path = parent_path.join(format!(".hvi-tmp-{}-{id}", std::process::id()));
         let file = {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
-            open_host_file_at(
+            host::open_host_file_at(
                 dirfd,
                 &name,
                 flags | LINUX_O_EXCL,
                 true,
-                host_creation_mode(mode, false),
+                host::host_creation_mode(mode, false),
             )?
         };
         {
@@ -5388,7 +5277,9 @@ impl Server {
                 Some(self.dir_fd_owned(&relative)?)
             } else {
                 let handle = self.dir_handles.get(&fh).ok_or(EBADF)?;
-                Some(OwnedFd::from(handle.file.try_clone().map_err(io_errno)?))
+                Some(OwnedFd::from(
+                    handle.file.try_clone().map_err(host::io_errno)?,
+                ))
             }
         } else {
             None
@@ -5410,7 +5301,7 @@ impl Server {
         if plus && names_a_subdirectory && self.readahead_enabled() {
             let parent = listing
                 .as_ref()
-                .and_then(|listing| dup_cloexec(listing.as_fd()).ok())
+                .and_then(|listing| host::dup_cloexec(listing.as_fd()).ok())
                 .map(Arc::new);
             if let Some(parent) = parent {
                 for (idx, entry) in batch.iter().rev() {
@@ -5476,8 +5367,12 @@ impl Server {
                 let meta = match prepared {
                     Some((meta, _)) => meta,
                     None => {
-                        match stat_listed(listing.as_ref(), idx, &entry.name, parent_meta.as_ref())
-                        {
+                        match host::stat_listed(
+                            listing.as_ref(),
+                            idx,
+                            &entry.name,
+                            parent_meta.as_ref(),
+                        ) {
                             Ok(meta) => meta,
                             Err(_) => continue,
                         }
@@ -5527,7 +5422,7 @@ impl Server {
                     _ => match self.sockets.get(&path) {
                         Some(socket) => (socket.ino, DT_SOCK),
                         None => {
-                            match stat_listed(
+                            match host::stat_listed(
                                 listing.as_ref(),
                                 idx,
                                 &entry.name,
@@ -5601,7 +5496,7 @@ impl Server {
         // SAFETY: the descriptor is owned by the cache and open for the call.
         let result = unsafe { libc::fstatvfs(self.dirs.root_fd().as_raw_fd(), &mut stats) };
         if result != 0 {
-            return Err(io_errno(io::Error::last_os_error()));
+            return Err(host::io_errno(io::Error::last_os_error()));
         }
         let mut out = Vec::with_capacity(80);
         for value in [
@@ -5631,7 +5526,7 @@ impl Server {
         // through its parent's descriptor.
         if !self.relative_of(node)?.as_os_str().is_empty() {
             let (dirfd, name) = self.entry_at(node)?;
-            exists_at(dirfd, &name)?;
+            host::exists_at(dirfd, &name)?;
         }
         if mask & 2 != 0 && !self.writable {
             Err(EROFS)
@@ -5660,7 +5555,7 @@ impl Server {
             .get(value_at..value_at.checked_add(size).ok_or(EINVAL)?)
             .ok_or(EINVAL)?;
         let fd = self.open_entry_at(node)?;
-        fd_setxattr(fd.as_fd(), name, value, flags)?;
+        host::fd_setxattr(fd.as_fd(), name, value, flags)?;
         Ok(Vec::new())
     }
 
@@ -5674,14 +5569,14 @@ impl Server {
             return Err(EOPNOTSUPP);
         }
         let fd = self.open_entry_at(node)?;
-        let value = fd_getxattr(fd.as_fd(), name)?;
+        let value = host::fd_getxattr(fd.as_fd(), name)?;
         xattr_response(size, value)
     }
 
     fn listxattr(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
         let size = get_u32(input, 0).ok_or(EINVAL)?;
         let fd = self.open_entry_at(node)?;
-        let value = filter_hidden_xattrs(fd_listxattr(fd.as_fd())?);
+        let value = filter_hidden_xattrs(host::fd_listxattr(fd.as_fd())?);
         xattr_response(size as usize, value)
     }
 
@@ -5695,7 +5590,7 @@ impl Server {
             return Err(EOPNOTSUPP);
         }
         let fd = self.open_entry_at(node)?;
-        fd_removexattr(fd.as_fd(), name)?;
+        host::fd_removexattr(fd.as_fd(), name)?;
         Ok(Vec::new())
     }
 
@@ -5739,7 +5634,7 @@ impl Server {
     /// LOOKUP needs this rather than the node form: the entry it is asked
     /// about has no node yet, which is the whole point of the request.
     fn at_relative(&mut self, relative: &Path) -> Result<(BorrowedFd<'_>, CString), i32> {
-        let (parent, name) = split_entry(relative)?;
+        let (parent, name) = host::split_entry(relative)?;
         let dirfd = self.dir_fd(parent)?;
         Ok((dirfd, name))
     }
@@ -5749,7 +5644,7 @@ impl Server {
     ///
     /// Nothing is closed to make room for the parent.
     fn at_relative_uncached(&mut self, relative: &Path) -> Result<(BorrowedFd<'_>, CString), i32> {
-        let (parent, name) = split_entry(relative)?;
+        let (parent, name) = host::split_entry(relative)?;
         let dirfd = self.dirs.dir_fd_uncached(parent)?;
         Ok((dirfd, name))
     }
@@ -5829,13 +5724,13 @@ impl Server {
     fn open_entry_at(&mut self, node: u64) -> Result<OwnedFd, i32> {
         if self.is_orphan(node) {
             let (_, handle) = self.handle_of_node(node).ok_or(ENOENT)?;
-            return dup_cloexec(handle.file.as_fd());
+            return host::dup_cloexec(handle.file.as_fd());
         }
         if self.relative_of(node)?.as_os_str().is_empty() {
-            return dup_cloexec(self.dirs.root_fd());
+            return host::dup_cloexec(self.dirs.root_fd());
         }
         let (dirfd, name) = self.entry_at(node)?;
-        open_entry_nofollow(dirfd, &name)
+        host::open_entry_nofollow(dirfd, &name)
     }
 
     /// Stats an absolute path inside the export by descriptor.
@@ -6321,16 +6216,6 @@ fn put_open_out(out: &mut Vec<u8>, fh: u64, cache: bool) {
     put_u32(out, 0); // backing_id (signed on the wire, zero means none)
 }
 
-/// Syncs `file` to the host's disk, its data alone when the guest's FSYNC
-/// `flags` ask for FUSE_FSYNC_FDATASYNC.
-fn sync_file(file: &File, flags: u32) -> Result<(), i32> {
-    if flags & FUSE_FSYNC_FDATASYNC != 0 {
-        file.sync_data().map_err(io_errno)
-    } else {
-        file.sync_all().map_err(io_errno)
-    }
-}
-
 /// Returns how many directory descriptors [`DirCache`] keeps open under a
 /// descriptor budget of `budget`.
 ///
@@ -6464,7 +6349,7 @@ struct DirCache {
 
 impl DirCache {
     fn new(root: &Path, limit: usize, caching: bool) -> io::Result<Self> {
-        let root = open_dir_nofollow_at(None, root.as_os_str().as_bytes())
+        let root = host::open_dir_nofollow_at(None, root.as_os_str().as_bytes())
             .map_err(io::Error::from_raw_os_error)?;
         Ok(Self {
             root,
@@ -6597,7 +6482,7 @@ impl DirCache {
                 .as_ref()
                 .map(|fd| fd.as_raw_fd())
                 .unwrap_or_else(|| self.root.as_raw_fd());
-            match open_dir_nofollow_at(Some(parent_fd), name.as_bytes()) {
+            match host::open_dir_nofollow_at(Some(parent_fd), name.as_bytes()) {
                 Ok(fd) => {
                     resolved.push(name);
                     parent = Some(fd);
@@ -6610,7 +6495,7 @@ impl DirCache {
                         None => self.root.as_fd(),
                     };
                     let c_name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
-                    let target = read_link_at(borrowed, &c_name).map_err(|_| err)?;
+                    let target = host::read_link_at(borrowed, &c_name).map_err(|_| err)?;
                     expansions += 1;
                     if expansions > MAX_EXPANSIONS {
                         return Err(ELOOP);
@@ -6649,7 +6534,7 @@ impl DirCache {
                 .as_ref()
                 .map(|fd| fd.as_raw_fd())
                 .unwrap_or_else(|| self.root.as_raw_fd());
-            current = Some(open_dir_nofollow_at(Some(parent), name.as_bytes())?);
+            current = Some(host::open_dir_nofollow_at(Some(parent), name.as_bytes())?);
         }
         Ok(current)
     }
@@ -6768,714 +6653,6 @@ impl DirCache {
     }
 }
 
-/// Splits `relative`, a path below the export root, into its parent and its
-/// final component.
-///
-/// # Errors
-///
-/// Returns EINVAL for the export root, which has no final component, and for a
-/// name with a NUL byte.
-fn split_entry(relative: &Path) -> Result<(&Path, CString), i32> {
-    let name = relative.file_name().ok_or(EINVAL)?;
-    let name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
-    Ok((relative.parent().unwrap_or(Path::new("")), name))
-}
-
-/// Creates a directory relative to a directory descriptor.
-fn mkdir_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
-    // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
-    let result = unsafe { libc::mkdirat(dirfd.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) };
-    if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-/// Creates a symlink relative to a directory descriptor.
-///
-/// The target is stored exactly as the guest gave it. It names something in
-/// the guest's namespace, not ours, so it is not ours to interpret -- which is
-/// the same reason the walk refuses to follow one.
-fn symlink_at(target: &[u8], dirfd: BorrowedFd<'_>, name: &CStr) -> Result<(), i32> {
-    let target = CString::new(target).map_err(|_| EINVAL)?;
-    // SAFETY: both strings are NUL-terminated and outlive the call, and
-    // `dirfd` is open for it.
-    let result = unsafe { libc::symlinkat(target.as_ptr(), dirfd.as_raw_fd(), name.as_ptr()) };
-    if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-/// Removes an entry relative to a directory descriptor.
-fn unlink_at(dirfd: BorrowedFd<'_>, name: &CStr, directory: bool) -> Result<(), i32> {
-    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
-    // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
-    let result = unsafe { libc::unlinkat(dirfd.as_raw_fd(), name.as_ptr(), flags) };
-    if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-/// Opens an entry for attribute work, following nothing.
-///
-/// Two macOS details make this possible at all, and both were measured rather
-/// than assumed:
-///
-/// `O_SYMLINK` opens a symlink *itself*, so a link's own attributes are
-/// reachable by descriptor rather than only by path. Without it a symlink
-/// would have to stay on the path form, since `O_NOFOLLOW` refuses to open
-/// one at all -- that is what the plan in #30 expected, and it turned out not
-/// to be the case.
-///
-/// `O_NONBLOCK` is not optional. Opening a FIFO blocks until the other end is
-/// opened, and this call runs with the share's server locked, often on a vCPU.
-/// Without it, a guest could stall its share and that vCPU by asking for the
-/// attributes of a pipe it never opens.
-fn open_entry_nofollow(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd, i32> {
-    note_host_op();
-    let base = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
-    let fd = unsafe { libc::openat(dirfd.as_raw_fd(), name.as_ptr(), base | libc::O_NOFOLLOW) };
-    if fd >= 0 {
-        // SAFETY: a fresh descriptor this call owns.
-        return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
-    }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() != Some(libc::ELOOP) {
-        return Err(io_errno(err));
-    }
-    // ELOOP from O_NOFOLLOW means the entry is a symlink, which is the case
-    // O_SYMLINK exists for.
-    note_host_op();
-    // SAFETY: as above.
-    let fd = unsafe { libc::openat(dirfd.as_raw_fd(), name.as_ptr(), base | libc::O_SYMLINK) };
-    if fd < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    // SAFETY: a fresh descriptor this call owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Duplicates a descriptor this device owns, close-on-exec.
-///
-/// `read_dir_at` takes its descriptor over, so a caller that still needs its
-/// own hands that one a dup.
-fn dup_cloexec(fd: BorrowedFd<'_>) -> Result<OwnedFd, i32> {
-    // SAFETY: `fd` is borrowed for the call and open for its whole duration.
-    let duplicated = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if duplicated < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    // SAFETY: a fresh descriptor this call owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
-}
-
-/// Reads an extended attribute from an open descriptor.
-fn fd_getxattr(fd: BorrowedFd<'_>, name: &[u8]) -> Result<Vec<u8>, i32> {
-    let name = xattr_name(name)?;
-    // SAFETY: `fd` is open for the call and `name` is NUL-terminated. A null
-    // buffer with zero length is how the size is asked for.
-    let needed =
-        unsafe { libc::fgetxattr(fd.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
-    if needed < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    let mut value = vec![0u8; needed as usize];
-    // SAFETY: the buffer is `needed` bytes for a call told it is that long.
-    let got = unsafe {
-        libc::fgetxattr(
-            fd.as_raw_fd(),
-            name.as_ptr(),
-            value.as_mut_ptr() as *mut libc::c_void,
-            value.len(),
-            0,
-            0,
-        )
-    };
-    if got < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    value.truncate(got as usize);
-    Ok(value)
-}
-
-/// Writes an extended attribute to an open descriptor.
-///
-/// A read-only descriptor is enough, which was also measured: the guest's
-/// request may name a file this device has no reason to open for writing.
-fn fd_setxattr(fd: BorrowedFd<'_>, name: &[u8], value: &[u8], flags: u32) -> Result<(), i32> {
-    let name = xattr_name(name)?;
-    let host_flags = if flags & LINUX_XATTR_CREATE != 0 {
-        libc::XATTR_CREATE
-    } else if flags & LINUX_XATTR_REPLACE != 0 {
-        libc::XATTR_REPLACE
-    } else {
-        0
-    };
-    // SAFETY: `fd` is open for the call, `name` is NUL-terminated, and the
-    // value pointer is valid for the length given.
-    let result = unsafe {
-        libc::fsetxattr(
-            fd.as_raw_fd(),
-            name.as_ptr(),
-            value.as_ptr() as *const libc::c_void,
-            value.len(),
-            0,
-            host_flags,
-        )
-    };
-    if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-/// Lists the extended attributes on an open descriptor.
-fn fd_listxattr(fd: BorrowedFd<'_>) -> Result<Vec<u8>, i32> {
-    // SAFETY: `fd` is open for the call; a null buffer asks for the size.
-    let needed = unsafe { libc::flistxattr(fd.as_raw_fd(), std::ptr::null_mut(), 0, 0) };
-    if needed < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    let mut names = vec![0u8; needed as usize];
-    // SAFETY: the buffer is `needed` bytes for a call told it is that long.
-    let got = unsafe {
-        libc::flistxattr(
-            fd.as_raw_fd(),
-            names.as_mut_ptr() as *mut libc::c_char,
-            names.len(),
-            0,
-        )
-    };
-    if got < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    names.truncate(got as usize);
-    Ok(names)
-}
-
-/// Removes an extended attribute from an open descriptor.
-fn fd_removexattr(fd: BorrowedFd<'_>, name: &[u8]) -> Result<(), i32> {
-    let name = xattr_name(name)?;
-    // SAFETY: `fd` is open for the call and `name` is NUL-terminated.
-    let result = unsafe { libc::fremovexattr(fd.as_raw_fd(), name.as_ptr(), 0) };
-    if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-/// Changes a mode relative to a directory descriptor, without following a
-/// symlink in the final component.
-fn chmod_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
-    // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
-    let result = unsafe {
-        libc::fchmodat(
-            dirfd.as_raw_fd(),
-            name.as_ptr(),
-            mode as libc::mode_t,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-/// Creates a FIFO relative to a directory descriptor.
-///
-/// `mkfifoat` is what this wants and macOS does not have it, so it is
-/// `mknodat` with `S_IFIFO`, which is the same call underneath. The guest
-/// never reaches a device node here: `mknod` refuses everything but a regular
-/// file, a FIFO and a socket before it gets this far.
-fn mkfifo_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
-    let kind = libc::S_IFIFO | (mode & 0o7777) as libc::mode_t;
-    // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated. The
-    // device number is unused for a FIFO and passed as zero.
-    let result = unsafe { libc::mknodat(dirfd.as_raw_fd(), name.as_ptr(), kind, 0) };
-    if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-// Counts the host operations that the device spends to find something:
-// metadata, directory entries or a descriptor. A test pins this count for a
-// known workload, which catches a change that makes the device do more host
-// work per request. Time cannot do that job, because a shared runner adds more
-// noise than a real regression does.
-//
-// Every site that reaches the host filesystem to find something must count: the
-// `Stat` forms, including `Stat::of_fd` and the listing's `stat_listed`, the
-// entry and directory opens, and `read_dir_at`. If a site does not count, extra
-// work routed through it stays invisible to the test.
-//
-// Each site counts after the work that can fail without a syscall, so a
-// rejected name or a bad flag does not add to the total.
-//
-// The count is thread-local, so a test under the parallel harness sees only the
-// requests it drives. It compiles to nothing outside `cfg(test)`: this is the
-// device's per-request path, and the count is a test hook.
-#[cfg(test)]
-thread_local! {
-    static HOST_META_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-#[inline]
-fn note_host_op() {
-    HOST_META_OPS.with(|count| count.set(count.get() + 1));
-}
-
-#[cfg(not(test))]
-#[inline(always)]
-fn note_host_op() {}
-
-/// Reads a symlink relative to a directory descriptor.
-///
-/// The buffer grows rather than trusting one `PATH_MAX`: `readlinkat`
-/// truncates silently when the target does not fit, and a truncated symlink
-/// target handed to a guest is a wrong answer rather than an error.
-/// A `stat` this device can obtain from a path *or* a descriptor.
-///
-/// `std::fs::Metadata` is the obvious type for this and cannot be used:
-/// there is no way to build one from `fstatat`, and moving the device onto
-/// descriptors (#30) is exactly that call. So the fields it needs are carried
-/// here instead. Same values, same meanings, same accessor names and return
-/// types as `MetadataExt` -- the difference is only where it can come from.
-#[derive(Clone, Copy)]
-struct Stat {
-    raw: libc::stat,
-}
-
-impl Stat {
-    /// Stats a path without following it if it is a symlink.
-    ///
-    /// The path form, which only tests use: the export root is stat'ed
-    /// through its descriptor, and everything below it through its parent.
-    #[cfg(test)]
-    fn lstat(path: &Path) -> Result<Self, i32> {
-        let path = path_cstring(path)?;
-        note_host_op();
-        let mut raw: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `path` is NUL-terminated and outlives the call; `raw` is a
-        // valid, fully owned `stat` for the kernel to fill.
-        let result = unsafe { libc::lstat(path.as_ptr(), &mut raw) };
-        if result != 0 {
-            return Err(io_errno(io::Error::last_os_error()));
-        }
-        Ok(Self { raw })
-    }
-
-    /// Stats an entry relative to a directory descriptor, following nothing.
-    fn at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Self, i32> {
-        note_host_op();
-        let mut raw: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `dirfd` is open for the call, `name` is NUL-terminated, and
-        // `raw` is a valid `stat` for the kernel to fill.
-        let result = unsafe {
-            libc::fstatat(
-                dirfd.as_raw_fd(),
-                name.as_ptr(),
-                &mut raw,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if result != 0 {
-            return Err(io_errno(io::Error::last_os_error()));
-        }
-        Ok(Self { raw })
-    }
-
-    /// Stats an already-open file, for the GETATTR that carries a handle.
-    fn of_file(file: &File) -> Result<Self, i32> {
-        Self::of_fd(file.as_fd())
-    }
-
-    /// Stats whatever a descriptor refers to, which for the export root is the
-    /// only form available: it has no parent to be asked through.
-    fn of_fd(fd: BorrowedFd<'_>) -> Result<Self, i32> {
-        note_host_op();
-        let mut raw: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: the descriptor is open for the call and `raw` is a valid
-        // `stat` for the kernel to fill.
-        let result = unsafe { libc::fstat(fd.as_raw_fd(), &mut raw) };
-        if result != 0 {
-            return Err(io_errno(io::Error::last_os_error()));
-        }
-        Ok(Self { raw })
-    }
-
-    fn dev(&self) -> u64 {
-        self.raw.st_dev as u64
-    }
-    fn ino(&self) -> u64 {
-        self.raw.st_ino
-    }
-    fn mode(&self) -> u32 {
-        u32::from(self.raw.st_mode)
-    }
-    fn nlink(&self) -> u64 {
-        u64::from(self.raw.st_nlink)
-    }
-    fn uid(&self) -> u32 {
-        self.raw.st_uid
-    }
-    fn gid(&self) -> u32 {
-        self.raw.st_gid
-    }
-    fn size(&self) -> u64 {
-        nonnegative(self.raw.st_size)
-    }
-    fn blocks(&self) -> u64 {
-        nonnegative(self.raw.st_blocks)
-    }
-    fn blksize(&self) -> u64 {
-        nonnegative(i64::from(self.raw.st_blksize))
-    }
-    /// Unused until device nodes need it; kept so the type covers a `stat`
-    /// rather than only the fields today's callers happen to read.
-    #[allow(dead_code)]
-    fn rdev(&self) -> u64 {
-        self.raw.st_rdev as u64
-    }
-    fn atime(&self) -> i64 {
-        self.raw.st_atime
-    }
-    fn atime_nsec(&self) -> i64 {
-        self.raw.st_atime_nsec
-    }
-    fn mtime(&self) -> i64 {
-        self.raw.st_mtime
-    }
-    fn mtime_nsec(&self) -> i64 {
-        self.raw.st_mtime_nsec
-    }
-    fn ctime(&self) -> i64 {
-        self.raw.st_ctime
-    }
-    fn ctime_nsec(&self) -> i64 {
-        self.raw.st_ctime_nsec
-    }
-    fn birthtime(&self) -> i64 {
-        self.raw.st_birthtime
-    }
-    fn birthtime_nsec(&self) -> i64 {
-        self.raw.st_birthtime_nsec
-    }
-
-    fn file_kind(&self) -> u32 {
-        self.mode() & S_IFMT
-    }
-    fn is_dir(&self) -> bool {
-        self.file_kind() == S_IFDIR
-    }
-    fn is_file(&self) -> bool {
-        self.file_kind() == S_IFREG
-    }
-    fn is_symlink(&self) -> bool {
-        self.file_kind() == S_IFLNK
-    }
-
-    /// Checks that this describes a regular file.
-    ///
-    /// # Errors
-    ///
-    /// Returns EISDIR for a directory and EPERM for any other kind.
-    fn check_regular_file(&self) -> Result<(), i32> {
-        if self.is_dir() {
-            Err(EISDIR)
-        } else if self.is_file() {
-            Ok(())
-        } else {
-            Err(EPERM)
-        }
-    }
-}
-
-fn read_link_at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Vec<u8>, i32> {
-    let mut size = 256usize;
-    loop {
-        let mut buf = vec![0u8; size];
-        // SAFETY: `dirfd` is open for the call, `name` is NUL-terminated, and
-        // the buffer is `size` bytes for a call told it is `size` bytes.
-        let written = unsafe {
-            libc::readlinkat(
-                dirfd.as_raw_fd(),
-                name.as_ptr(),
-                buf.as_mut_ptr() as *mut libc::c_char,
-                size,
-            )
-        };
-        if written < 0 {
-            return Err(io_errno(io::Error::last_os_error()));
-        }
-        let written = written as usize;
-        if written < size {
-            buf.truncate(written);
-            return Ok(buf);
-        }
-        // Filled it exactly: indistinguishable from truncation, so grow.
-        size = size.checked_mul(2).ok_or(EINVAL)?;
-        if size > 64 * 1024 {
-            return Err(ENAMETOOLONG);
-        }
-    }
-}
-
-/// Reports whether an entry exists relative to a directory descriptor,
-/// without following it if it is a symlink.
-fn exists_at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<(), i32> {
-    // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
-    let result = unsafe {
-        libc::faccessat(
-            dirfd.as_raw_fd(),
-            name.as_ptr(),
-            libc::F_OK,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-/// Returns the metadata of one entry in a directory listing.
-///
-/// `.` is the directory the handle lists, `..` the parent it was opened
-/// through, and everything else a name inside it.
-fn stat_listed(
-    listing: Option<&OwnedFd>,
-    idx: usize,
-    name: &OsStr,
-    parent: Option<&Stat>,
-) -> Result<Stat, i32> {
-    match idx {
-        0 => Stat::of_fd(listing.ok_or(EINVAL)?.as_fd()),
-        // Only reached by a page that starts at or before `..`, which is the
-        // same condition the caller stats the parent under.
-        1 => parent.copied().ok_or(EINVAL),
-        _ => {
-            let name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
-            Stat::at(listing.ok_or(EINVAL)?.as_fd(), &name)
-        }
-    }
-}
-
-/// Lists a directory through a descriptor, without naming it again.
-///
-/// `fdopendir` takes the descriptor over and `closedir` releases it, so the
-/// one passed in is handed across rather than closed here. `.` and `..` are
-/// dropped: the caller has its own records for them.
-///
-/// A `readdir` failure ends the listing, which is what the `read_dir` form
-/// this replaced did with an entry it could not read.
-fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntryInfo>, i32> {
-    note_host_op();
-    // SAFETY: `fd` is an open directory descriptor this call owns.
-    let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
-    if stream.is_null() {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    // The stream owns the descriptor now, so dropping `fd` would close it
-    // under `closedir`.
-    let _ = fd.into_raw_fd();
-    // The descriptor is a dup of the one the cache holds, so it shares that
-    // one's directory offset and a second listing would start where the first
-    // stopped. SAFETY: `stream` is open and owns the descriptor.
-    unsafe { libc::rewinddir(stream) };
-    let mut entries = Vec::new();
-    loop {
-        // SAFETY: `stream` is open for the whole loop, and this is the
-        // thread's own errno.
-        unsafe { *libc::__error() = 0 };
-        // SAFETY: `stream` is open for the whole loop. `readdir` returns a
-        // pointer into storage the stream owns, which is read here before the
-        // next call to it.
-        let record = unsafe { libc::readdir(stream) };
-        if record.is_null() {
-            // NULL is the end of the directory, or a failure part way through
-            // it. Reporting the partial listing as a whole one would hide
-            // entries from the guest, so errno decides which this was.
-            let failed = io::Error::last_os_error();
-            if failed.raw_os_error().unwrap_or(0) != 0 {
-                // SAFETY: `stream` is open and is not used after this.
-                unsafe { libc::closedir(stream) };
-                return Err(io_errno(failed));
-            }
-            break;
-        }
-        // SAFETY: the record is non-null and `d_name` is NUL-terminated.
-        let (name, ino, dtype) = unsafe {
-            let record = &*record;
-            (
-                CStr::from_ptr(record.d_name.as_ptr()).to_bytes().to_vec(),
-                record.d_ino as u64,
-                u32::from(record.d_type),
-            )
-        };
-        if name == b"." || name == b".." {
-            continue;
-        }
-        entries.push(DirEntryInfo {
-            name: OsString::from_vec(name),
-            ino,
-            // A whiteout, and anything a later host adds, is a stat's job.
-            dtype: match dtype {
-                DT_FIFO | DT_CHR | DT_DIR | DT_BLK | DT_REG | DT_LNK | DT_SOCK => dtype,
-                _ => DT_UNKNOWN,
-            },
-        });
-    }
-    // SAFETY: `stream` is open and is not used after this.
-    unsafe { libc::closedir(stream) };
-    Ok(entries)
-}
-
-/// Opens a directory without following a symlink in its final component.
-///
-/// `parent` selects the form: `Some(fd)` resolves `name` relative to that
-/// descriptor, `None` treats it as a path from the host's root, which is only
-/// used for the export root itself.
-#[allow(dead_code)]
-fn open_dir_nofollow_at(parent: Option<RawFd>, name: &[u8]) -> Result<OwnedFd, i32> {
-    let name = CString::new(name).map_err(|_| EINVAL)?;
-    note_host_op();
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: `name` is NUL-terminated and outlives the call; `parent`, when
-    // given, is a descriptor this cache owns. The result is handed straight to
-    // `OwnedFd`, which closes it.
-    let fd = unsafe {
-        match parent {
-            Some(dirfd) => libc::openat(dirfd, name.as_ptr(), flags),
-            None => libc::open(name.as_ptr(), flags),
-        }
-    };
-    if fd < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    // SAFETY: a fresh descriptor this call owns and has not shared.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Opens a host file with the flags the guest asked for.
-///
-/// This translates by hand rather than going through `OpenOptions`, which
-/// validates the access mode against what is reasonable for application code
-/// and rejects `O_CREAT` or `O_TRUNC` without write access -- before issuing
-/// any syscall, so the kernel never gets a say. The kernel accepts both, and
-/// `O_CREAT|O_RDONLY` is exactly how a lock file is opened: `flock(1)`,
-/// iptables' `xtables.lock` and Go's `gofrs/flock` all want the inode rather
-/// than the bytes. Rejecting it surfaced in the guest as `flock: cannot open
-/// lock file: Invalid argument`, which reads as missing lock support and is
-/// not. A FUSE server has to be a faithful proxy for flags the guest kernel
-/// has already validated.
-///
-/// Two properties `OpenOptions` was supplying implicitly are set here
-/// deliberately: `O_CLOEXEC`, and refusing a path with an interior NUL rather
-/// than letting `open(2)` see a truncated one.
-/// Translates the guest's open flags into the host's.
-///
-/// The `O_NOFOLLOW` that keeps the final component honest, and the
-/// `O_CLOEXEC` that keeps a guest's descriptor out of any process this one
-/// spawns, are decided here rather than at each call site.
-fn host_open_flags(flags: u32, create: bool) -> io::Result<i32> {
-    let mut host_flags = match flags & LINUX_O_ACCMODE {
-        0 => libc::O_RDONLY,
-        LINUX_O_WRONLY => libc::O_WRONLY,
-        LINUX_O_RDWR => libc::O_RDWR,
-        // Linux reserves the fourth O_ACCMODE value; a guest sending it did
-        // not come through a working open(2).
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid Linux O_ACCMODE value",
-            ))
-        }
-    };
-    // A tty in the export would otherwise become this process's controlling
-    // terminal on the open below.
-    host_flags |= libc::O_NOCTTY;
-    if flags & LINUX_O_APPEND != 0 {
-        host_flags |= libc::O_APPEND;
-    }
-    if flags & LINUX_O_TRUNC != 0 {
-        host_flags |= libc::O_TRUNC;
-    }
-    if create {
-        host_flags |= libc::O_CREAT;
-        if flags & LINUX_O_EXCL != 0 {
-            host_flags |= libc::O_EXCL;
-        }
-    }
-    // The final component must be the inode the guest looked up, never a host
-    // symlink followed behind the guest VFS's back.
-    host_flags |= libc::O_NOFOLLOW;
-    // Opening a FIFO waits for the other end, and this call can run on a vCPU
-    // with the share's server locked, so a wait here stalls that vCPU and the
-    // share. Only a regular file is ever handed back to the guest, and on a
-    // regular file this flag changes nothing.
-    host_flags |= libc::O_NONBLOCK;
-    // A descriptor opened on the guest's behalf must not survive into any
-    // process this one spawns. OpenOptions did this for us.
-    host_flags |= libc::O_CLOEXEC;
-    Ok(host_flags)
-}
-
-/// Returns the errno for a failed open whose target is a type the device
-/// refuses.
-///
-/// The check used to run before the open, so a directory was EISDIR and a
-/// symlink, FIFO, socket or device node was EPERM. The open runs first now,
-/// and only when it fails is the entry asked what it was, through the same
-/// descriptor the open used. Only a failed open pays for it.
-fn open_failure_errno_at(dirfd: BorrowedFd<'_>, name: &CStr, err: i32) -> i32 {
-    Stat::at(dirfd, name)
-        .ok()
-        .and_then(|meta| meta.check_regular_file().err())
-        .unwrap_or(err)
-}
-
-/// Opens a file relative to a directory descriptor.
-///
-/// `name` is the single component the guest asked for, so nothing here can
-/// resolve anywhere but inside the directory the descriptor already names.
-fn open_host_file_at(
-    dirfd: BorrowedFd<'_>,
-    name: &CStr,
-    flags: u32,
-    create: bool,
-    mode: u32,
-) -> Result<File, i32> {
-    let host_flags = host_open_flags(flags, create).map_err(io_errno)?;
-    note_host_op();
-    // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated. The
-    // mode is read by the kernel only when O_CREAT is set, and is passed as
-    // the promoted type a variadic openat(2) expects. The descriptor is handed
-    // straight to File, which owns and closes it.
-    let fd = unsafe {
-        libc::openat(
-            dirfd.as_raw_fd(),
-            name.as_ptr(),
-            host_flags,
-            (mode & 0o7777) as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    // SAFETY: a fresh descriptor this call owns and has not shared.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-fn host_creation_mode(mode: u32, directory: bool) -> u32 {
-    (mode & 0o777) | if directory { 0o700 } else { 0o600 }
-}
-
 fn initialize_guest_metadata(
     dirfd: BorrowedFd<'_>,
     name: &CStr,
@@ -7483,10 +6660,10 @@ fn initialize_guest_metadata(
     context: RequestContext,
 ) -> Result<(), i32> {
     let meta = Stat::at(dirfd, name)?;
-    let fd = open_entry_nofollow(dirfd, name)?;
+    let fd = host::open_entry_nofollow(dirfd, name)?;
     if !meta.is_symlink() {
-        let host_mode = host_creation_mode(mode, meta.is_dir());
-        chmod_at(dirfd, name, host_mode)?;
+        let host_mode = host::host_creation_mode(mode, meta.is_dir());
+        host::chmod_at(dirfd, name, host_mode)?;
     }
     set_guest_attr(
         fd.as_fd(),
@@ -7554,11 +6731,11 @@ fn set_guest_attr(fd: BorrowedFd<'_>, guest: GuestAttr) -> Result<(), i32> {
     value[0..4].copy_from_slice(&(guest.mode & 0o177777).to_le_bytes());
     value[4..8].copy_from_slice(&guest.uid.to_le_bytes());
     value[8..12].copy_from_slice(&guest.gid.to_le_bytes());
-    fd_setxattr(fd, HVI_XATTR_LINUX_ATTR, &value, 0)
+    host::fd_setxattr(fd, HVI_XATTR_LINUX_ATTR, &value, 0)
 }
 
 fn stored_guest_attr(fd: BorrowedFd<'_>) -> Option<GuestAttr> {
-    let name = xattr_name(HVI_XATTR_LINUX_ATTR).ok()?;
+    let name = host::xattr_name(HVI_XATTR_LINUX_ATTR).ok()?;
     // A buffer of the value's length reads it in one call. The general form
     // asks the host for the length first and then reads, which is two calls
     // per entry the node table has not seen.
@@ -7607,11 +6784,6 @@ fn guest_attr(fd: Option<BorrowedFd<'_>>, meta: &Stat, ids: GuestIds) -> GuestAt
         uid: host_uid_to_guest(meta.uid(), ids),
         gid: host_gid_to_guest(meta.gid(), ids),
     }
-}
-
-#[cfg(test)]
-fn path_cstring(path: &Path) -> Result<CString, i32> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| EINVAL)
 }
 
 /// The guest-side identity the host user is presented as, in one export.
@@ -7696,44 +6868,6 @@ fn fuse_times(
     ])
 }
 
-fn host_futimens(file: &File, times: &[libc::timespec; 2]) -> Result<(), i32> {
-    let result = unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io_errno(io::Error::last_os_error()))
-    }
-}
-
-fn host_lutimens_at(
-    dirfd: BorrowedFd<'_>,
-    name: &CStr,
-    times: &[libc::timespec; 2],
-) -> Result<(), i32> {
-    // SAFETY: `dirfd` is open for the call, `name` is NUL-terminated, and
-    // `times` is a two-element array the kernel only reads.
-    let result = unsafe {
-        libc::utimensat(
-            dirfd.as_raw_fd(),
-            name.as_ptr(),
-            times.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io_errno(io::Error::last_os_error()))
-    }
-}
-
-fn xattr_name(name: &[u8]) -> Result<CString, i32> {
-    if name.is_empty() || name.contains(&b'/') {
-        return Err(EINVAL);
-    }
-    CString::new(name).map_err(|_| EINVAL)
-}
-
 fn xattr_response(requested: usize, value: Vec<u8>) -> Result<Vec<u8>, i32> {
     if requested == 0 {
         let len = u32::try_from(value.len()).map_err(|_| EFBIG)?;
@@ -7748,27 +6882,6 @@ fn xattr_response(requested: usize, value: Vec<u8>) -> Result<Vec<u8>, i32> {
     Ok(value)
 }
 
-fn linux_lock_to_host(lock_type: u32) -> Result<i16, i32> {
-    match lock_type {
-        LINUX_F_RDLCK => Ok(libc::F_RDLCK),
-        LINUX_F_WRLCK => Ok(libc::F_WRLCK),
-        LINUX_F_UNLCK => Ok(libc::F_UNLCK),
-        _ => Err(EINVAL),
-    }
-}
-
-fn host_lock_to_linux(lock_type: i16) -> Result<u32, i32> {
-    if lock_type == libc::F_RDLCK {
-        Ok(LINUX_F_RDLCK)
-    } else if lock_type == libc::F_WRLCK {
-        Ok(LINUX_F_WRLCK)
-    } else if lock_type == libc::F_UNLCK {
-        Ok(LINUX_F_UNLCK)
-    } else {
-        Err(EIO)
-    }
-}
-
 fn ranges_overlap(left: u64, right: u64, length: u64) -> bool {
     if length == 0 {
         return false;
@@ -7776,202 +6889,11 @@ fn ranges_overlap(left: u64, right: u64, length: u64) -> bool {
     left < right.saturating_add(length) && right < left.saturating_add(length)
 }
 
-/// Hard links `old` to `new` without resolving `old` when it is a symlink.
-///
-/// `link(2)` on macOS follows the symlink and links whatever it names, so a
-/// guest that pointed a symlink at a host file outside the export and then
-/// hard linked it got a real directory entry inside the export sharing that
-/// file's inode -- with no symlink left for anything downstream to notice.
-/// `linkat` with no flags is defined not to follow, which is the behaviour
-/// this device has always wanted.
-fn host_link(
-    old_dir: BorrowedFd<'_>,
-    old: &CStr,
-    new_dir: BorrowedFd<'_>,
-    new: &CStr,
-) -> Result<(), i32> {
-    // SAFETY: both names are NUL-terminated and outlive the call, and both
-    // descriptors are open for it.
-    let result = unsafe {
-        libc::linkat(
-            old_dir.as_raw_fd(),
-            old.as_ptr(),
-            new_dir.as_raw_fd(),
-            new.as_ptr(),
-            0,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io_errno(io::Error::last_os_error()))
-    }
-}
-
-fn host_rename(
-    old_dir: BorrowedFd<'_>,
-    old: &CStr,
-    new_dir: BorrowedFd<'_>,
-    new: &CStr,
-    flags: u32,
-) -> Result<(), i32> {
-    if flags == 0 {
-        // SAFETY: both names are NUL-terminated and outlive the call, and
-        // both descriptors are open for it.
-        let result = unsafe {
-            libc::renameat(
-                old_dir.as_raw_fd(),
-                old.as_ptr(),
-                new_dir.as_raw_fd(),
-                new.as_ptr(),
-            )
-        };
-        return if result == 0 {
-            Ok(())
-        } else {
-            Err(io_errno(io::Error::last_os_error()))
-        };
-    }
-    let host_flags = if flags & RENAME_EXCHANGE != 0 {
-        0x2
-    } else {
-        0x4
-    };
-    // SAFETY: as above; renameatx_np takes the same pair of descriptors.
-    let result = unsafe {
-        libc::renameatx_np(
-            old_dir.as_raw_fd(),
-            old.as_ptr(),
-            new_dir.as_raw_fd(),
-            new.as_ptr(),
-            host_flags,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io_errno(io::Error::last_os_error()))
-    }
-}
-
-/// Returns the offset, the length and the end of the range of a FALLOCATE with
-/// `mode`, or the errno of a request the host cannot serve.
-fn fallocate_range(offset: u64, length: u64, mode: u32) -> Result<(i64, i64, u64), i32> {
-    let unsupported = FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE | FALLOC_FL_UNSHARE_RANGE;
-    if mode & unsupported != 0
-        || mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE) != 0
-    {
-        return Err(EOPNOTSUPP);
-    }
-    if length == 0 {
-        return Err(EINVAL);
-    }
-    let end = offset.checked_add(length).ok_or(EFBIG)?;
-    let offset = i64::try_from(offset).map_err(|_| EFBIG)?;
-    let length = i64::try_from(length).map_err(|_| EFBIG)?;
-    Ok((offset, length, end))
-}
-
-/// Returns where the zeroing of a range that ends at `end` stops, and the
-/// `(dev, ino)` of `file`, after growing `file` to `end` when `mode` does not
-/// keep its size.
-fn prepare_zero_range(file: &File, end: u64, mode: u32) -> Result<(u64, (u64, u64)), i32> {
-    if mode & !(FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE) != 0 {
-        return Err(EOPNOTSUPP);
-    }
-    let meta = Stat::of_file(file)?;
-    let key = (meta.dev(), meta.ino());
-    if mode & FALLOC_FL_KEEP_SIZE != 0 {
-        return Ok((end.min(meta.size()), key));
-    }
-    if end > meta.size() {
-        file.set_len(end).map_err(io_errno)?;
-    }
-    Ok((end, key))
-}
-
-/// Writes zeros to `file` from `start` to `end`.
-fn zero_range(file: &File, start: u64, end: u64) -> Result<(), i32> {
-    let zeros = vec![0u8; MAX_WRITE as usize];
-    let mut cursor = start;
-    while cursor < end {
-        let count = (end - cursor).min(zeros.len() as u64) as usize;
-        let mut written = 0;
-        while written < count {
-            let n = file
-                .write_at(&zeros[written..count], cursor + written as u64)
-                .map_err(io_errno)?;
-            if n == 0 {
-                return Err(EIO);
-            }
-            written += n;
-        }
-        cursor += count as u64;
-    }
-    Ok(())
-}
-
-/// Serves a FALLOCATE that zeroes no range on `file`.
-///
-/// A hole is punched only with the size kept. Any other mode allocates the
-/// range, and grows the file to its end unless the mode keeps the size.
-fn host_fallocate(file: &File, offset: u64, length: u64, mode: u32) -> Result<(), i32> {
-    let (offset, length, end) = fallocate_range(offset, length, mode)?;
-
-    if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-        if mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
-            return Err(EOPNOTSUPP);
-        }
-        let mut punch = libc::fpunchhole_t {
-            fp_flags: 0,
-            reserved: 0,
-            fp_offset: offset,
-            fp_length: length,
-        };
-        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &mut punch) };
-        return if result == 0 {
-            Ok(())
-        } else {
-            Err(io_errno(io::Error::last_os_error()))
-        };
-    }
-
-    // `Server::begin_fallocate` and `zero_range` serve a range to zero, so no
-    // caller passes this mode here.
-    if mode & FALLOC_FL_ZERO_RANGE != 0 {
-        return Err(EOPNOTSUPP);
-    }
-
-    let mut store = libc::fstore_t {
-        fst_flags: libc::F_ALLOCATECONTIG,
-        fst_posmode: libc::F_PEOFPOSMODE,
-        fst_offset: offset,
-        fst_length: length,
-        fst_bytesalloc: 0,
-    };
-    let mut result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
-    if result != 0 {
-        store.fst_flags = libc::F_ALLOCATEALL;
-        result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
-    }
-    if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
-    }
-    if mode & FALLOC_FL_KEEP_SIZE == 0 && end > Stat::of_file(file)?.size() {
-        file.set_len(end).map_err(io_errno)?;
-    }
-    Ok(())
-}
-
 const STATX_BASIC_STATS: u32 = 0x07ff;
 const STATX_BTIME: u32 = 0x0800;
 
-fn metadata_btime(meta: &Stat) -> Option<(i64, u32)> {
-    Some((meta.birthtime(), meta.birthtime_nsec().max(0) as u32))
-}
-
 fn statx_out(node: u64, meta: &Stat, cache_seconds: u64, guest: GuestAttr) -> Vec<u8> {
-    let btime = metadata_btime(meta);
+    let btime = host::metadata_btime(meta);
     let mut out = Vec::with_capacity(288);
     put_u64(&mut out, cache_seconds);
     put_u32(&mut out, 0);
@@ -8048,9 +6970,9 @@ fn put_attr(out: &mut Vec<u8>, node: u64, meta: &Stat, guest: GuestAttr) {
     put_u64(out, node);
     put_u64(out, meta.size());
     put_u64(out, meta.blocks());
-    put_u64(out, nonnegative(meta.atime()));
-    put_u64(out, nonnegative(meta.mtime()));
-    put_u64(out, nonnegative(meta.ctime()));
+    put_u64(out, host::nonnegative(meta.atime()));
+    put_u64(out, host::nonnegative(meta.mtime()));
+    put_u64(out, host::nonnegative(meta.ctime()));
     put_u32(out, meta.atime_nsec().max(0) as u32);
     put_u32(out, meta.mtime_nsec().max(0) as u32);
     put_u32(out, meta.ctime_nsec().max(0) as u32);
@@ -8061,10 +6983,6 @@ fn put_attr(out: &mut Vec<u8>, node: u64, meta: &Stat, guest: GuestAttr) {
     put_u32(out, 0); // macOS st_rdev encoding is not Linux-compatible
     put_u32(out, meta.blksize() as u32);
     put_u32(out, 0);
-}
-
-fn nonnegative(value: i64) -> u64 {
-    value.max(0) as u64
 }
 
 fn dirent_type(meta: &Stat) -> u32 {
@@ -8086,59 +7004,6 @@ fn dirent_type_ft_from_mode(kind: u32) -> u32 {
         S_IFSOCK => DT_SOCK,
         _ => DT_UNKNOWN,
     }
-}
-
-fn io_errno(err: io::Error) -> i32 {
-    match err.raw_os_error() {
-        Some(code) if code == libc::EPERM => return EPERM,
-        Some(code) if code == libc::EBADF => return EBADF,
-        Some(code) if code == libc::EACCES => return EACCES,
-        Some(code) if code == libc::ENOENT => return ENOENT,
-        Some(code) if code == libc::EEXIST => return EEXIST,
-        Some(code) if code == libc::EXDEV => return EXDEV,
-        Some(code) if code == libc::ENOTDIR => return ENOTDIR,
-        Some(code) if code == libc::EISDIR => return EISDIR,
-        Some(code) if code == libc::EINVAL => return EINVAL,
-        Some(code) if code == libc::ENXIO => return ENXIO,
-        Some(code) if code == libc::EAGAIN => return EAGAIN,
-        Some(code) if code == libc::EDEADLK => return EDEADLK,
-        Some(code) if code == libc::ENOTTY => return ENOTTY,
-        Some(code) if code == libc::EFBIG => return EFBIG,
-        Some(code) if code == libc::ENOSPC => return ENOSPC,
-        Some(code) if code == libc::EROFS => return EROFS,
-        Some(code) if code == libc::ERANGE => return ERANGE,
-        Some(code) if is_no_xattr(code) => return ENODATA,
-        Some(code) if code == libc::EOPNOTSUPP => return EOPNOTSUPP,
-        Some(code) if code == libc::ENOSYS => return ENOSYS,
-        Some(code) if code == libc::ENOTEMPTY => return ENOTEMPTY,
-        Some(code) if code == libc::ELOOP => return ELOOP,
-        Some(code) if code == libc::EMFILE => return EMFILE,
-        Some(code) if code == libc::ENFILE => return ENFILE,
-        Some(code) if code == libc::ETXTBSY => return ETXTBSY,
-        Some(code) if code == libc::ENAMETOOLONG => return ENAMETOOLONG,
-        Some(code) if code == libc::EBUSY => return EBUSY,
-        Some(code) if code == libc::ENOMEM => return ENOMEM,
-        Some(code) if code == libc::EMLINK => return EMLINK,
-        Some(code) if code == libc::ENOLCK => return ENOLCK,
-        Some(code) if code == libc::EOVERFLOW => return EOVERFLOW,
-        Some(code) if code == libc::ESTALE => return ESTALE,
-        Some(code) if code == libc::EDQUOT => return EDQUOT,
-        _ => {}
-    }
-    match err.kind() {
-        io::ErrorKind::NotFound => ENOENT,
-        io::ErrorKind::PermissionDenied => EACCES,
-        io::ErrorKind::AlreadyExists => EEXIST,
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => EINVAL,
-        io::ErrorKind::NotADirectory => ENOTDIR,
-        io::ErrorKind::IsADirectory => EISDIR,
-        io::ErrorKind::Unsupported => ENOSYS,
-        _ => EIO,
-    }
-}
-
-fn is_no_xattr(code: i32) -> bool {
-    code == libc::ENOATTR
 }
 
 /// Reads `out.len()` bytes from the logical concatenation of `descs`,
@@ -8209,55 +7074,6 @@ fn direct_buffers<'a>(
         pos = desc_end;
     }
     Ok((buffers, total))
-}
-
-/// Gives up every POSIX lock made through `file`.
-fn unlock_posix(file: &File) {
-    // SAFETY: all zeros is a valid `flock`, and names the whole file.
-    let mut whole: libc::flock = unsafe { std::mem::zeroed() };
-    whole.l_type = libc::F_UNLCK as libc::c_short;
-    // A failure leaves the lock to the close of the descriptor.
-    let _ = try_lock(file, LockCall::Posix(whole));
-}
-
-/// Makes one non-blocking lock call. `Err(None)` means another holder has
-/// the lock; `Err(Some(errno))` is any other failure, as the guest sees it.
-///
-/// A held lock comes back as `EWOULDBLOCK` from `flock` and as `EAGAIN` from
-/// `fcntl`, which are one value on macOS.
-fn try_lock(file: &File, call: LockCall) -> Result<(), Option<i32>> {
-    let fd = file.as_raw_fd();
-    let result = match call {
-        // SAFETY: flock on a file the handle owns, with a valid operation.
-        LockCall::Flock(operation) => retry_on_interrupt(|| unsafe { libc::flock(fd, operation) }),
-        LockCall::Posix(mut host_lock) => retry_on_interrupt(|| {
-            // SAFETY: fcntl on a file the handle owns, with a lock struct that
-            // outlives the call.
-            unsafe { libc::fcntl(fd, libc::F_OFD_SETLK, &mut host_lock) }
-        }),
-    };
-    if result == 0 {
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Err(None),
-        _ => Err(Some(io_errno(err))),
-    }
-}
-
-/// Repeats a lock call that a signal interrupted.
-///
-/// The kick signal that ends the console reader's read at stop has a handler,
-/// so a lock call on the worker thread can return `EINTR` too.
-fn retry_on_interrupt(mut call: impl FnMut() -> libc::c_int) -> libc::c_int {
-    loop {
-        let result = call();
-        if result != 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return result;
-    }
 }
 
 /// The fixtures and request builders that the tests of the server share.
@@ -8357,7 +7173,7 @@ pub(super) mod testing {
     /// spent, so a caller can pin the budget or take the time of the round
     /// without holding a copy of the loop.
     pub(super) fn metadata_round_cost(dev: &mut Server, tree_node: u64, files: usize) -> RoundCost {
-        let spent = || HOST_META_OPS.with(std::cell::Cell::get);
+        let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let start = spent();
         // A caching share sends no OPENDIR or RELEASEDIR in steady state:
         // the kernel reads with fh 0 after the first ENOSYS. Each page then
@@ -8738,67 +7554,6 @@ pub(super) mod testing {
 #[allow(clippy::disallowed_methods)]
 mod tests {
 
-    /// Descriptor exhaustion must reach the guest as EMFILE, not EIO.
-    ///
-    /// This is the bug that cost a session of guessing. hvi pins one host fd
-    /// per open guest handle; with the macOS default soft limit of 256, a
-    /// build inside the guest exhausts them and every affected open failed
-    /// with "Input/output error" on a random unrelated file. Confirmed by
-    /// booting the same image at `ulimit -n 256` (guest fails all over, hvi
-    /// peaks at 258 fds) and at 8192 (identical workload clean, peak 2134).
-    ///
-    /// The catch-all in io_errno is what turned a precise, actionable errno
-    /// into the least informative one available.
-    #[test]
-    fn errnos_that_used_to_collapse_to_eio_are_named() {
-        for (code, want, what) in [
-            (libc::EMFILE, EMFILE, "per-process fd limit"),
-            (libc::ENFILE, ENFILE, "system-wide fd limit"),
-            (libc::ETXTBSY, ETXTBSY, "text file busy"),
-            (libc::ENAMETOOLONG, ENAMETOOLONG, "name too long"),
-            (libc::EBUSY, EBUSY, "busy"),
-            (libc::ENOMEM, ENOMEM, "out of memory"),
-            (libc::EMLINK, EMLINK, "too many links"),
-            (libc::ENOLCK, ENOLCK, "no locks available"),
-            (libc::EOVERFLOW, EOVERFLOW, "overflow"),
-            (libc::ESTALE, ESTALE, "stale handle"),
-            (libc::EDQUOT, EDQUOT, "quota exceeded"),
-        ] {
-            let got = io_errno(io::Error::from_raw_os_error(code));
-            assert_eq!(
-                got, want,
-                "{what} (host errno {code}) reported to the guest as {got}, want {want}"
-            );
-            assert_ne!(
-                got, EIO,
-                "{what} is still collapsing to EIO, which tells the guest nothing"
-            );
-        }
-    }
-
-    /// The errnos that were already mapped stay mapped.
-    #[test]
-    fn the_existing_errno_mapping_is_unchanged() {
-        for (code, want) in [
-            (libc::ENOENT, ENOENT),
-            (libc::EACCES, EACCES),
-            (libc::EEXIST, EEXIST),
-            (libc::ENOTDIR, ENOTDIR),
-            (libc::EISDIR, EISDIR),
-            (libc::ENOSPC, ENOSPC),
-            (libc::ELOOP, ELOOP),
-        ] {
-            assert_eq!(io_errno(io::Error::from_raw_os_error(code)), want);
-        }
-    }
-
-    /// An errno with no mapping still becomes EIO -- that fallback is correct,
-    /// it was only ever the coverage that was wrong.
-    #[test]
-    fn an_unknown_errno_still_becomes_eio() {
-        assert_eq!(io_errno(io::Error::from_raw_os_error(libc::EPROTO)), EIO);
-    }
-
     use super::testing::*;
     use super::*;
     // The device no longer reads std's Metadata -- Stat replaced it (#30) --
@@ -9148,7 +7903,7 @@ mod tests {
         // fstat on the descriptor the listing is read through, which costs
         // no resolution, and neither `a` nor `b` is stat'd at all.
         dev.readahead.prepare_now(&sub);
-        let spent = || HOST_META_OPS.with(std::cell::Cell::get);
+        let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let before = spent();
         let names = readdirplus_names(&mut dev, sub_node);
         assert_eq!(
@@ -9215,7 +7970,7 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("a"), b"a").unwrap();
         let sub_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
-        let aged = clock_with_sleep()
+        let aged = host::clock_with_sleep()
             .saturating_sub(std::time::Duration::from_secs(WRITABLE_CACHE_SECS + 1));
 
         dev.readahead.prepare_now(&sub);
@@ -9313,7 +8068,7 @@ mod tests {
     #[test]
     fn readahead_queue_is_capped_and_keeps_the_latest_requests() {
         let (dir, dev) = fixture_with_access(true);
-        let root = Arc::new(dup_cloexec(dev.dirs.root_fd()).unwrap());
+        let root = Arc::new(host::dup_cloexec(dev.dirs.root_fd()).unwrap());
         for i in 0..READAHEAD_MAX_QUEUED * 4 {
             let name = format!("d{i:04}");
             dev.readahead.request(
@@ -9342,7 +8097,7 @@ mod tests {
         for i in 0..200 {
             fs::create_dir_all(wide.join(format!("k{i:03}"))).unwrap();
         }
-        let parent = Arc::new(dup_cloexec(dev.dirs.root_fd()).unwrap());
+        let parent = Arc::new(host::dup_cloexec(dev.dirs.root_fd()).unwrap());
         // The fixture's own directory, so no guest-supplied name is resolved.
         #[allow(clippy::disallowed_methods)]
         let fd = Arc::new(OwnedFd::from(File::open(&wide).unwrap()));
@@ -9399,7 +8154,7 @@ mod tests {
     #[test]
     fn readahead_queues_a_directory_once() {
         let (dir, dev) = fixture_with_access(true);
-        let root = Arc::new(dup_cloexec(dev.dirs.root_fd()).unwrap());
+        let root = Arc::new(host::dup_cloexec(dev.dirs.root_fd()).unwrap());
         let queued = |name: &str, depth: u8| QueuedDir {
             path: dir.join(name),
             parent: Arc::clone(&root),
@@ -9426,7 +8181,7 @@ mod tests {
         let workers: Vec<_> = workers.into_iter().map(std::thread::spawn).collect();
         dev.readahead.request(
             root.join("sub"),
-            Arc::new(dup_cloexec(dev.dirs.root_fd()).unwrap()),
+            Arc::new(host::dup_cloexec(dev.dirs.root_fd()).unwrap()),
             CString::new("sub").unwrap(),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -9684,7 +8439,7 @@ mod tests {
     /// Opens, reads and closes every file once, the way a compiler reads a
     /// header it has read before. Returns the host operations it spent.
     fn open_round_cost(dev: &mut Server, files: &[u64]) -> u64 {
-        let spent = || HOST_META_OPS.with(std::cell::Cell::get);
+        let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let start = spent();
         for &node in files {
             let mut input = vec![0u8; 8];
@@ -9721,7 +8476,7 @@ mod tests {
     /// therefore lists a directory of the same size, and the read phases on
     /// each side of this one stay comparable.
     fn build_mutation_cost(dev: &mut Server, tree_node: u64, files: usize, every: usize) -> u64 {
-        let spent = || HOST_META_OPS.with(std::cell::Cell::get);
+        let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let start = spent();
         for i in (0..files).step_by(every) {
             let mut create = vec![0u8; 16];
@@ -9833,7 +8588,7 @@ mod tests {
             lookup_node(&mut dev, tree_node, format!("obj-{i:04}.tmp").as_bytes());
         }
 
-        let spent = || HOST_META_OPS.with(std::cell::Cell::get);
+        let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let before = spent();
         let start = std::time::Instant::now();
         for i in 0..RENAMES {
@@ -10560,7 +9315,7 @@ mod tests {
         // is the check: the attribute must not be on the file it names.
         let target = File::open(dir.join("target")).unwrap();
         assert!(
-            fd_getxattr(target.as_fd(), b"user.mark").is_err(),
+            host::fd_getxattr(target.as_fd(), b"user.mark").is_err(),
             "the attribute landed on the file the link names"
         );
         let _ = fs::remove_dir_all(dir);
@@ -10679,12 +9434,12 @@ mod tests {
                 String::from_utf8_lossy(name)
             );
             assert!(
-                fd_getxattr(host.as_fd(), name).is_err(),
+                host::fd_getxattr(host.as_fd(), name).is_err(),
                 "the attribute reached the host file"
             );
         }
 
-        fd_setxattr(host.as_fd(), QUARANTINE, VALUE, 0).unwrap();
+        host::fd_setxattr(host.as_fd(), QUARANTINE, VALUE, 0).unwrap();
         for name in [QUARANTINE, b"COM.APPLE.QUARANTINE"] {
             let mut remove = name.to_vec();
             remove.push(0);
@@ -10695,7 +9450,7 @@ mod tests {
                 "the guest stripped {}",
                 String::from_utf8_lossy(name)
             );
-            assert_eq!(fd_getxattr(host.as_fd(), QUARANTINE).unwrap(), VALUE);
+            assert_eq!(host::fd_getxattr(host.as_fd(), QUARANTINE).unwrap(), VALUE);
         }
 
         // The guest cannot read the attribute or find it in the list.
@@ -10723,7 +9478,10 @@ mod tests {
         set.extend_from_slice(VALUE);
         let out = dev.handle_fuse(&request(SETXATTR, issue, &set), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
-        assert_eq!(fd_getxattr(host.as_fd(), b"user.origin").unwrap(), VALUE);
+        assert_eq!(
+            host::fd_getxattr(host.as_fd(), b"user.origin").unwrap(),
+            VALUE
+        );
         let mut list = vec![0u8; 8];
         list[0..4].copy_from_slice(&4096u32.to_le_bytes());
         let out = dev.handle_fuse(&request(LISTXATTR, issue, &list), 4096);
@@ -12048,72 +10806,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// `Stat` replaced `std::fs::Metadata` across thirteen signatures, which
-    /// is a transcription job: a field read from the wrong place, or cast
-    /// wrongly, compiles and passes every behavioural test while reporting
-    /// nonsense to the guest. So each accessor is checked against the answer
-    /// std gives for the same file, which is the thing it replaced.
-    #[test]
-    fn stat_agrees_with_the_metadata_it_replaced() {
-        let dir = outside_path("stat-equiv");
-        fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("f");
-        fs::write(&file, b"0123456789").unwrap();
-        fs::set_permissions(&file, Permissions::from_mode(0o642)).unwrap();
-
-        let std_meta = fs::symlink_metadata(&file).unwrap();
-        let ours = Stat::lstat(&file).unwrap();
-
-        assert_eq!(ours.dev(), std_meta.dev(), "dev");
-        assert_eq!(ours.ino(), std_meta.ino(), "ino");
-        assert_eq!(ours.mode(), std_meta.mode(), "mode");
-        assert_eq!(ours.nlink(), std_meta.nlink(), "nlink");
-        assert_eq!(ours.uid(), std_meta.uid(), "uid");
-        assert_eq!(ours.gid(), std_meta.gid(), "gid");
-        assert_eq!(ours.size(), std_meta.size(), "size");
-        assert_eq!(ours.blocks(), std_meta.blocks(), "blocks");
-        assert_eq!(ours.blksize(), std_meta.blksize(), "blksize");
-        assert_eq!(ours.atime(), std_meta.atime(), "atime");
-        assert_eq!(ours.atime_nsec(), std_meta.atime_nsec(), "atime_nsec");
-        assert_eq!(ours.mtime(), std_meta.mtime(), "mtime");
-        assert_eq!(ours.mtime_nsec(), std_meta.mtime_nsec(), "mtime_nsec");
-        assert_eq!(ours.ctime(), std_meta.ctime(), "ctime");
-        assert_eq!(ours.ctime_nsec(), std_meta.ctime_nsec(), "ctime_nsec");
-        assert_eq!(ours.is_file(), std_meta.is_file(), "is_file");
-        assert_eq!(ours.is_dir(), std_meta.is_dir(), "is_dir");
-        assert_eq!(
-            ours.is_symlink(),
-            std_meta.file_type().is_symlink(),
-            "is_symlink"
-        );
-        assert_eq!(ours.size(), 10, "the file really is ten bytes");
-        assert_eq!(ours.mode() & 0o7777, 0o642, "the mode really is 0642");
-
-        // A directory and a symlink, so the kind bits are exercised rather
-        // than just the regular-file case.
-        let dir_stat = Stat::lstat(&dir).unwrap();
-        assert!(dir_stat.is_dir() && !dir_stat.is_file() && !dir_stat.is_symlink());
-
-        std::os::unix::fs::symlink("f", dir.join("l")).unwrap();
-        let link_stat = Stat::lstat(&dir.join("l")).unwrap();
-        assert!(link_stat.is_symlink(), "lstat must not follow the link");
-        assert!(!link_stat.is_file());
-
-        // And the descriptor forms must agree with the path form.
-        let opened = File::open(&file).unwrap();
-        let by_fd = Stat::of_file(&opened).unwrap();
-        assert_eq!((by_fd.dev(), by_fd.ino()), (ours.dev(), ours.ino()));
-
-        let cache_root = fs::canonicalize(&dir).unwrap();
-        let mut cache = DirCache::new(&cache_root, 4, true).unwrap();
-        let dirfd = cache.dir_fd(Path::new(""), || true).unwrap();
-        let by_at = Stat::at(dirfd, &CString::new("f").unwrap()).unwrap();
-        assert_eq!((by_at.dev(), by_at.ino()), (ours.dev(), ours.ino()));
-        assert_eq!(by_at.mode(), ours.mode());
-
-        let _ = fs::remove_dir_all(dir);
-    }
-
     /// READLINK had no test at all, so moving it onto `readlinkat` would have
     /// been covered by nothing. The target is read back exactly, including one
     /// long enough to force the buffer to grow past its first guess.
@@ -12307,7 +10999,7 @@ mod tests {
     fn dircache_walk_opens_each_component_once() {
         let (dir, cache) = dircache_fixture();
         fs::create_dir_all(dir.join("a/b/c/d")).unwrap();
-        let spent = || HOST_META_OPS.with(std::cell::Cell::get);
+        let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let before = spent();
         cache.walk(Path::new("a/b/c/d")).unwrap();
         assert_eq!(spent() - before, 4);
@@ -13554,7 +12246,7 @@ mod tests {
     fn guest_descriptors_are_close_on_exec() {
         let (dir, dev) = fixture_with_access(true);
         let name = CString::new("cloexec-probe").unwrap();
-        let file = open_host_file_at(dev.dirs.root_fd(), &name, 0, true, 0o600).unwrap();
+        let file = host::open_host_file_at(dev.dirs.root_fd(), &name, 0, true, 0o600).unwrap();
         // SAFETY: querying descriptor flags on a descriptor we own.
         let descriptor_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
         assert!(descriptor_flags >= 0);
@@ -13566,26 +12258,14 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// O_NOFOLLOW was explicit before this change and stays explicit after it.
-    #[test]
-    fn the_final_component_is_never_a_followed_symlink() {
-        let (dir, dev) = fixture_with_access(true);
-        fs::write(dir.join("target"), b"host-side").unwrap();
-        std::os::unix::fs::symlink("target", dir.join("link")).unwrap();
-        let name = CString::new("link").unwrap();
-        let err = open_host_file_at(dev.dirs.root_fd(), &name, 0, false, 0).unwrap_err();
-        assert_eq!(err, ELOOP);
-        let _ = fs::remove_dir_all(dir);
-    }
-
     /// Linux reserves the fourth O_ACCMODE value; it was refused before the
     /// hand translation and is refused by it.
     #[test]
     fn a_reserved_access_mode_is_refused() {
         let (dir, dev) = fixture_with_access(true);
         let name = CString::new("bad").unwrap();
-        let err =
-            open_host_file_at(dev.dirs.root_fd(), &name, LINUX_O_ACCMODE, true, 0o600).unwrap_err();
+        let err = host::open_host_file_at(dev.dirs.root_fd(), &name, LINUX_O_ACCMODE, true, 0o600)
+            .unwrap_err();
         assert_eq!(err, EINVAL);
         assert!(!dir.join("bad").exists());
         let _ = fs::remove_dir_all(dir);
@@ -17585,7 +16265,7 @@ mod tests {
             probe.l_start = kept_start;
             probe.l_len = 10;
             assert!(
-                matches!(try_lock(&host, LockCall::Posix(probe)), Err(None)),
+                matches!(host::try_lock(&host, LockCall::Posix(probe)), Err(None)),
                 "the other handle should still hold its lock"
             );
             let _ = fs::remove_dir_all(dir);
@@ -17652,7 +16332,7 @@ mod tests {
             let mut probe: libc::flock = unsafe { std::mem::zeroed() };
             probe.l_type = libc::F_RDLCK as libc::c_short;
             assert!(
-                try_lock(&host, LockCall::Posix(probe)).is_ok(),
+                host::try_lock(&host, LockCall::Posix(probe)).is_ok(),
                 "the locks should go at the release of the last handle"
             );
             finish(&mut dev, &mem, slow);
