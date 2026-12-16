@@ -149,9 +149,9 @@ impl Server {
             }
             Err(err) => return Err(err),
         };
-        let node = self.node_for(path.clone(), &meta);
+        let node = self.node_for(path, &meta);
         self.record_lookup(node);
-        Ok(self.entry_out(node, &path, &meta))
+        Ok(self.entry_out(node, &meta))
     }
 
     /// Returns the path of a name the guest asked for below `parent`.
@@ -170,9 +170,9 @@ impl Server {
     /// Counts the guest's lookup of the new entry.
     fn new_entry(&mut self, path: PathBuf) -> Result<Vec<u8>, i32> {
         let meta = self.stat_path(&path)?;
-        let node = self.node_for(path.clone(), &meta);
+        let node = self.node_for(path, &meta);
         self.record_lookup(node);
-        Ok(self.entry_out(node, &path, &meta))
+        Ok(self.entry_out(node, &meta))
     }
 
     /// Serves MKNOD, which makes a regular file, a FIFO or a socket in the

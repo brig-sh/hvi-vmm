@@ -487,7 +487,7 @@ impl Server {
                 } else if idx == 1 {
                     parent_node
                 } else {
-                    self.node_for(path.clone(), &meta)
+                    self.node_for(path, &meta)
                 };
                 if let Some((_, guest)) = prepared {
                     // A value this device wrote since is already cached on the
@@ -508,7 +508,7 @@ impl Server {
                 if idx > 1 {
                     self.record_lookup(entry_node);
                 }
-                out.extend_from_slice(&self.entry_out(entry_node, &path, &meta));
+                out.extend_from_slice(&self.entry_out(entry_node, &meta));
                 put_u64(&mut out, entry_node);
                 put_u64(&mut out, (idx + 1) as u64);
                 put_u32(&mut out, name.len() as u32);

@@ -129,18 +129,16 @@ impl Server {
         }
         let flags = get_u32(input, 0).unwrap_or(0);
         let fh = get_u64(input, 8).unwrap_or(0);
-        let (path, meta) = if flags & FUSE_GETATTR_FH != 0 {
+        let meta = if flags & FUSE_GETATTR_FH != 0 {
             let handle = self.handles.get(&fh).ok_or(EBADF)?;
-            let meta = Stat::of_file(&handle.file)?;
-            (handle.path.clone(), meta)
+            Stat::of_file(&handle.file)?
         } else if self.is_orphan(node) {
             let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
-            let meta = Stat::of_file(&handle.file)?;
-            (handle.path.clone(), meta)
+            Stat::of_file(&handle.file)?
         } else {
             let path = self.node_path(node)?.to_owned();
             match self.stat_path(&path) {
-                Ok(meta) => (path, meta),
+                Ok(meta) => meta,
                 // The file was unlinked on the host while the guest holds it
                 // open. FUSE names the inode, this server resolves it by path,
                 // and the path is gone. Once the attribute validity expires,
@@ -156,13 +154,12 @@ impl Server {
                 // `paths`, and the `is_orphan` branch above takes it.
                 Err(ENOENT) => {
                     let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
-                    let meta = Stat::of_file(&handle.file)?;
-                    (path, meta)
+                    Stat::of_file(&handle.file)?
                 }
                 Err(err) => return Err(err),
             }
         };
-        Ok(self.attr_out(node, &path, &meta))
+        Ok(self.attr_out(node, &meta))
     }
 
     pub(super) fn setattr(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
@@ -292,7 +289,7 @@ impl Server {
                 let (dirfd, name) = entry.as_ref().ok_or(EINVAL)?;
                 Stat::at(dirfd.as_fd(), name)?
             };
-            let mut guest = guest_attr(Some(meta_fd.ok_or(EINVAL)?), &current_meta, self.ids);
+            let mut guest = guest_attr(meta_fd.ok_or(EINVAL)?, &current_meta, self.ids);
             if valid & FATTR_UID != 0 {
                 guest.uid = uid;
             }
@@ -312,7 +309,7 @@ impl Server {
             let mut new_mode = if valid & FATTR_MODE != 0 {
                 mode & 0o7777
             } else {
-                guest_attr(Some(meta_fd.ok_or(EINVAL)?), &current_meta, self.ids).mode & 0o7777
+                guest_attr(meta_fd.ok_or(EINVAL)?, &current_meta, self.ids).mode & 0o7777
             };
             if valid & FATTR_KILL_SUIDGID != 0 {
                 new_mode &= !0o6000;
@@ -339,7 +336,7 @@ impl Server {
                     host::fchmodat(dirfd.as_fd(), name, host_mode)?;
                 }
             }
-            let mut guest = guest_attr(Some(meta_fd.ok_or(EINVAL)?), &current_meta, self.ids);
+            let mut guest = guest_attr(meta_fd.ok_or(EINVAL)?, &current_meta, self.ids);
             guest.mode = (current_meta.mode() & S_IFMT) | new_mode;
             set_guest_attr(meta_fd.ok_or(EINVAL)?, guest)?;
         }
@@ -354,31 +351,25 @@ impl Server {
             }
         }
 
-        // Clone the path out from under `handle` (rather than keep borrowing
-        // it) so the borrow of `self.handles` ends here, before the `&mut self`
-        // calls below that invalidate the cache and build the reply.
-        let (final_path, meta) = if let Some(handle) = handle {
-            (handle.path.clone(), Stat::of_file(&handle.file)?)
+        let meta = if let Some(handle) = handle {
+            Stat::of_file(&handle.file)?
         } else {
-            let final_path = path.as_deref().ok_or(EINVAL)?.to_owned();
             let (dirfd, name) = entry.as_ref().ok_or(EINVAL)?;
-            let meta = Stat::at(dirfd.as_fd(), name)?;
-            (final_path, meta)
+            Stat::at(dirfd.as_fd(), name)?
         };
         // A setattr may have written HVI_XATTR_LINUX_ATTR above (uid/gid/mode
         // branches); unconditionally invalidating is simpler than tracking
         // exactly which branch fired, and costs nothing but a HashMap write.
         self.invalidate_guest_attr(node);
-        Ok(self.attr_out(node, &final_path, &meta))
+        Ok(self.attr_out(node, &meta))
     }
 
     pub(super) fn statx(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
         let flags = get_u32(input, 0).ok_or(EINVAL)?;
         let fh = get_u64(input, 8).ok_or(EINVAL)?;
-        let (path, meta) = if flags & FUSE_GETATTR_FH != 0 {
+        let meta = if flags & FUSE_GETATTR_FH != 0 {
             let handle = self.handles.get(&fh).ok_or(EBADF)?;
-            let meta = Stat::of_file(&handle.file)?;
-            (Some(handle.path.clone()), meta)
+            Stat::of_file(&handle.file)?
         } else if self.is_orphan(node) {
             // STATX needs the same branch as GETATTR. INIT advertises a minor
             // version with STATX, so the guest sends STATX whenever the
@@ -387,15 +378,13 @@ impl Server {
             // this branch an unlinked-but-open file answers `fstat` and fails
             // `statx` on the same descriptor.
             let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
-            let meta = Stat::of_file(&handle.file)?;
-            (Some(handle.path.clone()), meta)
+            Stat::of_file(&handle.file)?
         } else {
             let path = self.node_path(node)?.to_owned();
-            let meta = self.stat_path(&path)?;
-            (Some(path), meta)
+            self.stat_path(&path)?
         };
         let cache_seconds = self.cache_seconds();
-        let guest = self.guest_attr(node, path.as_deref(), &meta);
+        let guest = self.guest_attr(node, &meta);
         Ok(statx_out(node, &meta, cache_seconds, guest))
     }
 
@@ -529,15 +518,15 @@ impl Server {
 
     /// Returns the attribute reply for `node`, whose host attributes are
     /// `meta`.
-    fn attr_out(&mut self, node: u64, path: &Path, meta: &Stat) -> Vec<u8> {
+    fn attr_out(&mut self, node: u64, meta: &Stat) -> Vec<u8> {
         let cache_seconds = self.cache_seconds();
-        let guest = self.guest_attr(node, Some(path), meta);
+        let guest = self.guest_attr(node, meta);
         attr_out(node, meta, cache_seconds, guest)
     }
 
-    pub(super) fn entry_out(&mut self, node: u64, path: &Path, meta: &Stat) -> Vec<u8> {
+    pub(super) fn entry_out(&mut self, node: u64, meta: &Stat) -> Vec<u8> {
         let cache_seconds = self.cache_seconds();
-        let guest = self.guest_attr(node, Some(path), meta);
+        let guest = self.guest_attr(node, meta);
         entry_out(node, meta, cache_seconds, guest)
     }
 
@@ -547,33 +536,23 @@ impl Server {
     /// it has none. The attribute is read once and cached on the node, since
     /// every attribute reply asks for it. The file-type bits of the mode always
     /// come from `meta`.
-    fn guest_attr(&mut self, node: u64, path: Option<&Path>, meta: &Stat) -> GuestAttr {
-        if path.is_some() {
-            let stored = match self.nodes.get(&node).map(|n| n.guest_attr) {
-                Some(Some(cached)) => cached,
-                _ => {
-                    // A miss opens the entry. The result is cached, so that
-                    // happens once per node.
-                    let stored = self
-                        .open_node(node)
-                        .ok()
-                        .and_then(|fd| stored_guest_attr(fd.as_fd()));
-                    if let Some(n) = self.nodes.get_mut(&node) {
-                        n.guest_attr = Some(stored);
-                    }
-                    stored
+    fn guest_attr(&mut self, node: u64, meta: &Stat) -> GuestAttr {
+        let stored = match self.nodes.get(&node).map(|n| n.guest_attr) {
+            Some(Some(cached)) => cached,
+            _ => {
+                // A miss opens the entry. The result is cached, so that happens
+                // once per node.
+                let stored = self
+                    .open_node(node)
+                    .ok()
+                    .and_then(|fd| stored_guest_attr(fd.as_fd()));
+                if let Some(n) = self.nodes.get_mut(&node) {
+                    n.guest_attr = Some(stored);
                 }
-            };
-            if let Some(mut guest) = stored {
-                guest.mode = (meta.mode() & S_IFMT) | (guest.mode & 0o7777);
-                return guest;
+                stored
             }
-        }
-        GuestAttr {
-            mode: meta.mode(),
-            uid: host_uid_to_guest(meta.uid(), self.ids),
-            gid: host_gid_to_guest(meta.gid(), self.ids),
-        }
+        };
+        merge_guest_attr(stored, meta, self.ids)
     }
 
     /// Drops the cached guest attribute of `node`, so the next attribute reply
@@ -709,7 +688,7 @@ pub(super) fn clear_suid_sgid(file: &File, ids: GuestIds) -> Result<(), i32> {
     // The open file is the entry, so its own descriptor answers this without
     // naming anything.
     let meta = Stat::of_file(file)?;
-    let mut guest = guest_attr(Some(file.as_fd()), &meta, ids);
+    let mut guest = guest_attr(file.as_fd(), &meta, ids);
     if guest.mode & 0o6000 != 0 {
         guest.mode &= !0o6000;
         set_guest_attr(file.as_fd(), guest)?;
@@ -806,18 +785,23 @@ fn decode_guest_attr(value: &[u8]) -> Option<GuestAttr> {
 
 /// Returns the mode, uid and gid the guest sees for the entry that `meta`
 /// describes, from the private attribute of `fd` when it has one.
-pub(super) fn guest_attr(fd: Option<BorrowedFd<'_>>, meta: &Stat, ids: GuestIds) -> GuestAttr {
-    if let Some(fd) = fd {
-        if let Some(mut guest) = stored_guest_attr(fd) {
-            guest.mode = (meta.mode() & S_IFMT) | (guest.mode & 0o7777);
-            return guest;
-        }
-    }
+fn guest_attr(fd: BorrowedFd<'_>, meta: &Stat, ids: GuestIds) -> GuestAttr {
+    merge_guest_attr(stored_guest_attr(fd), meta, ids)
+}
 
-    GuestAttr {
-        mode: meta.mode(),
-        uid: host_uid_to_guest(meta.uid(), ids),
-        gid: host_gid_to_guest(meta.gid(), ids),
+/// Returns `stored` with the file type of `meta`, or what the guest sees of
+/// `meta` when nothing is stored.
+fn merge_guest_attr(stored: Option<GuestAttr>, meta: &Stat, ids: GuestIds) -> GuestAttr {
+    match stored {
+        Some(guest) => GuestAttr {
+            mode: (meta.mode() & S_IFMT) | (guest.mode & 0o7777),
+            ..guest
+        },
+        None => GuestAttr {
+            mode: meta.mode(),
+            uid: host_uid_to_guest(meta.uid(), ids),
+            gid: host_gid_to_guest(meta.gid(), ids),
+        },
     }
 }
 
