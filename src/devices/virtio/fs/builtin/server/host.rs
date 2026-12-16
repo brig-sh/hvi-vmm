@@ -102,20 +102,20 @@ impl Stat {
     #[cfg(test)]
     pub(super) fn lstat(path: &Path) -> Result<Self, i32> {
         let path = path_cstring(path)?;
-        note_host_op();
+        record_host_op();
         let mut raw: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `path` is NUL-terminated and outlives the call; `raw` is a
         // valid, fully owned `stat` for the kernel to fill.
         let result = unsafe { libc::lstat(path.as_ptr(), &mut raw) };
         if result != 0 {
-            return Err(io_errno(io::Error::last_os_error()));
+            return Err(guest_errno(io::Error::last_os_error()));
         }
         Ok(Self { raw })
     }
 
     /// Stats an entry relative to a directory descriptor, following nothing.
     pub(super) fn at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Self, i32> {
-        note_host_op();
+        record_host_op();
         let mut raw: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `dirfd` is open for the call, `name` is NUL-terminated, and
         // `raw` is a valid `stat` for the kernel to fill.
@@ -128,7 +128,7 @@ impl Stat {
             )
         };
         if result != 0 {
-            return Err(io_errno(io::Error::last_os_error()));
+            return Err(guest_errno(io::Error::last_os_error()));
         }
         Ok(Self { raw })
     }
@@ -141,13 +141,13 @@ impl Stat {
     /// Stats whatever a descriptor refers to, which for the export root is the
     /// only form available: it has no parent to be asked through.
     pub(super) fn of_fd(fd: BorrowedFd<'_>) -> Result<Self, i32> {
-        note_host_op();
+        record_host_op();
         let mut raw: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: the descriptor is open for the call and `raw` is a valid
         // `stat` for the kernel to fill.
         let result = unsafe { libc::fstat(fd.as_raw_fd(), &mut raw) };
         if result != 0 {
-            return Err(io_errno(io::Error::last_os_error()));
+            return Err(guest_errno(io::Error::last_os_error()));
         }
         Ok(Self { raw })
     }
@@ -237,6 +237,12 @@ impl Stat {
             Err(EPERM)
         }
     }
+
+    /// Returns the time the file was made, in seconds and nanoseconds, or
+    /// `None` on a host that does not keep it.
+    pub(super) fn btime(&self) -> Option<(i64, u32)> {
+        Some((self.birthtime(), self.birthtime_nsec().max(0) as u32))
+    }
 }
 
 /// Copies up to `len` bytes from `source` at `source_offset` to `target` at
@@ -257,7 +263,7 @@ pub(super) fn copy_range(
         let want = (len - copied).min(buffer.len() as u64) as usize;
         let read = source
             .read_at(&mut buffer[..want], source_offset.saturating_add(copied))
-            .map_err(io_errno)?;
+            .map_err(guest_errno)?;
         if read == 0 {
             break;
         }
@@ -270,7 +276,7 @@ pub(super) fn copy_range(
                         .saturating_add(copied)
                         .saturating_add(written as u64),
                 )
-                .map_err(io_errno)?;
+                .map_err(guest_errno)?;
             if n == 0 {
                 return Err(EIO);
             }
@@ -293,7 +299,7 @@ pub(super) fn copy_range(
 /// A prepared stat is aged on this clock. `Instant` on macOS stops while the
 /// host sleeps, so a listing prepared before a lid close would come back
 /// from it no older than it went in.
-pub(super) fn clock_with_sleep() -> std::time::Duration {
+pub(super) fn continuous_time() -> std::time::Duration {
     const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -330,9 +336,9 @@ pub(crate) fn sync_volume(fd: BorrowedFd<'_>) -> io::Result<()> {
 /// `flags` ask for FUSE_FSYNC_FDATASYNC.
 pub(super) fn sync_file(file: &File, flags: u32) -> Result<(), i32> {
     if flags & FUSE_FSYNC_FDATASYNC != 0 {
-        file.sync_data().map_err(io_errno)
+        file.sync_data().map_err(guest_errno)
     } else {
-        file.sync_all().map_err(io_errno)
+        file.sync_all().map_err(guest_errno)
     }
 }
 
@@ -350,11 +356,11 @@ pub(super) fn split_entry(relative: &Path) -> Result<(&Path, CString), i32> {
 }
 
 /// Creates a directory relative to a directory descriptor.
-pub(super) fn mkdir_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
+pub(super) fn mkdirat(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
     // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
     let result = unsafe { libc::mkdirat(dirfd.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) };
     if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -364,24 +370,24 @@ pub(super) fn mkdir_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<
 /// The target is stored exactly as the guest gave it. It names something in
 /// the guest's namespace, not ours, so it is not ours to interpret -- which is
 /// the same reason the walk refuses to follow one.
-pub(super) fn symlink_at(target: &[u8], dirfd: BorrowedFd<'_>, name: &CStr) -> Result<(), i32> {
+pub(super) fn symlinkat(target: &[u8], dirfd: BorrowedFd<'_>, name: &CStr) -> Result<(), i32> {
     let target = CString::new(target).map_err(|_| EINVAL)?;
     // SAFETY: both strings are NUL-terminated and outlive the call, and
     // `dirfd` is open for it.
     let result = unsafe { libc::symlinkat(target.as_ptr(), dirfd.as_raw_fd(), name.as_ptr()) };
     if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     Ok(())
 }
 
 /// Removes an entry relative to a directory descriptor.
-pub(super) fn unlink_at(dirfd: BorrowedFd<'_>, name: &CStr, directory: bool) -> Result<(), i32> {
+pub(super) fn unlinkat(dirfd: BorrowedFd<'_>, name: &CStr, directory: bool) -> Result<(), i32> {
     let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
     // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
     let result = unsafe { libc::unlinkat(dirfd.as_raw_fd(), name.as_ptr(), flags) };
     if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -402,7 +408,7 @@ pub(super) fn unlink_at(dirfd: BorrowedFd<'_>, name: &CStr, directory: bool) -> 
 /// Without it, a guest could stall its share and that vCPU by asking for the
 /// attributes of a pipe it never opens.
 pub(super) fn open_entry_nofollow(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd, i32> {
-    note_host_op();
+    record_host_op();
     let base = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
     // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
     let fd = unsafe { libc::openat(dirfd.as_raw_fd(), name.as_ptr(), base | libc::O_NOFOLLOW) };
@@ -412,15 +418,15 @@ pub(super) fn open_entry_nofollow(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<
     }
     let err = io::Error::last_os_error();
     if err.raw_os_error() != Some(libc::ELOOP) {
-        return Err(io_errno(err));
+        return Err(guest_errno(err));
     }
     // ELOOP from O_NOFOLLOW means the entry is a symlink, which is the case
     // O_SYMLINK exists for.
-    note_host_op();
+    record_host_op();
     // SAFETY: as above.
     let fd = unsafe { libc::openat(dirfd.as_raw_fd(), name.as_ptr(), base | libc::O_SYMLINK) };
     if fd < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     // SAFETY: a fresh descriptor this call owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -434,21 +440,21 @@ pub(super) fn dup_cloexec(fd: BorrowedFd<'_>) -> Result<OwnedFd, i32> {
     // SAFETY: `fd` is borrowed for the call and open for its whole duration.
     let duplicated = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if duplicated < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     // SAFETY: a fresh descriptor this call owns.
     Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
 }
 
 /// Reads an extended attribute from an open descriptor.
-pub(super) fn fd_getxattr(fd: BorrowedFd<'_>, name: &[u8]) -> Result<Vec<u8>, i32> {
+pub(super) fn fgetxattr(fd: BorrowedFd<'_>, name: &[u8]) -> Result<Vec<u8>, i32> {
     let name = xattr_name(name)?;
     // SAFETY: `fd` is open for the call and `name` is NUL-terminated. A null
     // buffer with zero length is how the size is asked for.
     let needed =
         unsafe { libc::fgetxattr(fd.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
     if needed < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     let mut value = vec![0u8; needed as usize];
     // SAFETY: the buffer is `needed` bytes for a call told it is that long.
@@ -463,7 +469,7 @@ pub(super) fn fd_getxattr(fd: BorrowedFd<'_>, name: &[u8]) -> Result<Vec<u8>, i3
         )
     };
     if got < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     value.truncate(got as usize);
     Ok(value)
@@ -473,7 +479,7 @@ pub(super) fn fd_getxattr(fd: BorrowedFd<'_>, name: &[u8]) -> Result<Vec<u8>, i3
 ///
 /// A read-only descriptor is enough, which was also measured: the guest's
 /// request may name a file this device has no reason to open for writing.
-pub(super) fn fd_setxattr(
+pub(super) fn fsetxattr(
     fd: BorrowedFd<'_>,
     name: &[u8],
     value: &[u8],
@@ -500,17 +506,17 @@ pub(super) fn fd_setxattr(
         )
     };
     if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     Ok(())
 }
 
 /// Lists the extended attributes on an open descriptor.
-pub(super) fn fd_listxattr(fd: BorrowedFd<'_>) -> Result<Vec<u8>, i32> {
+pub(super) fn flistxattr(fd: BorrowedFd<'_>) -> Result<Vec<u8>, i32> {
     // SAFETY: `fd` is open for the call; a null buffer asks for the size.
     let needed = unsafe { libc::flistxattr(fd.as_raw_fd(), std::ptr::null_mut(), 0, 0) };
     if needed < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     let mut names = vec![0u8; needed as usize];
     // SAFETY: the buffer is `needed` bytes for a call told it is that long.
@@ -523,26 +529,26 @@ pub(super) fn fd_listxattr(fd: BorrowedFd<'_>) -> Result<Vec<u8>, i32> {
         )
     };
     if got < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     names.truncate(got as usize);
     Ok(names)
 }
 
 /// Removes an extended attribute from an open descriptor.
-pub(super) fn fd_removexattr(fd: BorrowedFd<'_>, name: &[u8]) -> Result<(), i32> {
+pub(super) fn fremovexattr(fd: BorrowedFd<'_>, name: &[u8]) -> Result<(), i32> {
     let name = xattr_name(name)?;
     // SAFETY: `fd` is open for the call and `name` is NUL-terminated.
     let result = unsafe { libc::fremovexattr(fd.as_raw_fd(), name.as_ptr(), 0) };
     if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     Ok(())
 }
 
 /// Changes a mode relative to a directory descriptor, without following a
 /// symlink in the final component.
-pub(super) fn chmod_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
+pub(super) fn fchmodat(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
     // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
     let result = unsafe {
         libc::fchmodat(
@@ -553,7 +559,7 @@ pub(super) fn chmod_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<
         )
     };
     if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -564,28 +570,28 @@ pub(super) fn chmod_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<
 /// `mknodat` with `S_IFIFO`, which is the same call underneath. The guest
 /// never reaches a device node here: `mknod` refuses everything but a regular
 /// file, a FIFO and a socket before it gets this far.
-pub(super) fn mkfifo_at(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
+pub(super) fn mkfifoat(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
     let kind = libc::S_IFIFO | (mode & 0o7777) as libc::mode_t;
     // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated. The
     // device number is unused for a FIFO and passed as zero.
     let result = unsafe { libc::mknodat(dirfd.as_raw_fd(), name.as_ptr(), kind, 0) };
     if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     Ok(())
 }
 
 #[cfg(test)]
 #[inline]
-fn note_host_op() {
+fn record_host_op() {
     HOST_META_OPS.with(|count| count.set(count.get() + 1));
 }
 
 #[cfg(not(test))]
 #[inline(always)]
-fn note_host_op() {}
+fn record_host_op() {}
 
-pub(super) fn read_link_at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Vec<u8>, i32> {
+pub(super) fn readlinkat(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Vec<u8>, i32> {
     let mut size = 256usize;
     loop {
         let mut buf = vec![0u8; size];
@@ -600,7 +606,7 @@ pub(super) fn read_link_at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Vec<u8>
             )
         };
         if written < 0 {
-            return Err(io_errno(io::Error::last_os_error()));
+            return Err(guest_errno(io::Error::last_os_error()));
         }
         let written = written as usize;
         if written < size {
@@ -628,7 +634,7 @@ pub(super) fn exists_at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<(), i32> {
         )
     };
     if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -664,11 +670,11 @@ pub(super) fn stat_listed(
 /// A `readdir` failure ends the listing, which is what the `read_dir` form
 /// this replaced did with an entry it could not read.
 pub(super) fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntryInfo>, i32> {
-    note_host_op();
+    record_host_op();
     // SAFETY: `fd` is an open directory descriptor this call owns.
     let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
     if stream.is_null() {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     // The stream owns the descriptor now, so dropping `fd` would close it
     // under `closedir`.
@@ -694,7 +700,7 @@ pub(super) fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntryInfo>, i32> {
             if failed.raw_os_error().unwrap_or(0) != 0 {
                 // SAFETY: `stream` is open and is not used after this.
                 unsafe { libc::closedir(stream) };
-                return Err(io_errno(failed));
+                return Err(guest_errno(failed));
             }
             break;
         }
@@ -733,7 +739,7 @@ pub(super) fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntryInfo>, i32> {
 #[allow(dead_code)]
 pub(super) fn open_dir_nofollow_at(parent: Option<RawFd>, name: &[u8]) -> Result<OwnedFd, i32> {
     let name = CString::new(name).map_err(|_| EINVAL)?;
-    note_host_op();
+    record_host_op();
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `name` is NUL-terminated and outlives the call; `parent`, when
     // given, is a descriptor this cache owns. The result is handed straight to
@@ -745,7 +751,7 @@ pub(super) fn open_dir_nofollow_at(parent: Option<RawFd>, name: &[u8]) -> Result
         }
     };
     if fd < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     // SAFETY: a fresh descriptor this call owns and has not shared.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -772,7 +778,7 @@ pub(super) fn open_dir_nofollow_at(parent: Option<RawFd>, name: &[u8]) -> Result
 /// The `O_NOFOLLOW` that keeps the final component honest, and the
 /// `O_CLOEXEC` that keeps a guest's descriptor out of any process this one
 /// spawns, are decided here rather than at each call site.
-pub(super) fn host_open_flags(flags: u32, create: bool) -> io::Result<i32> {
+pub(super) fn open_flags(flags: u32, create: bool) -> io::Result<i32> {
     let mut host_flags = match flags & LINUX_O_ACCMODE {
         0 => libc::O_RDONLY,
         LINUX_O_WRONLY => libc::O_WRONLY,
@@ -833,15 +839,15 @@ pub(super) fn open_failure_errno_at(dirfd: BorrowedFd<'_>, name: &CStr, err: i32
 ///
 /// `name` is the single component the guest asked for, so nothing here can
 /// resolve anywhere but inside the directory the descriptor already names.
-pub(super) fn open_host_file_at(
+pub(super) fn open_file_at(
     dirfd: BorrowedFd<'_>,
     name: &CStr,
     flags: u32,
     create: bool,
     mode: u32,
 ) -> Result<File, i32> {
-    let host_flags = host_open_flags(flags, create).map_err(io_errno)?;
-    note_host_op();
+    let host_flags = open_flags(flags, create).map_err(guest_errno)?;
+    record_host_op();
     // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated. The
     // mode is read by the kernel only when O_CREAT is set, and is passed as
     // the promoted type a variadic openat(2) expects. The descriptor is handed
@@ -855,13 +861,13 @@ pub(super) fn open_host_file_at(
         )
     };
     if fd < 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     // SAFETY: a fresh descriptor this call owns and has not shared.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-pub(super) fn host_creation_mode(mode: u32, directory: bool) -> u32 {
+pub(super) fn creation_mode(mode: u32, directory: bool) -> u32 {
     (mode & 0o777) | if directory { 0o700 } else { 0o600 }
 }
 
@@ -870,16 +876,16 @@ fn path_cstring(path: &Path) -> Result<CString, i32> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| EINVAL)
 }
 
-pub(super) fn host_futimens(file: &File, times: &[libc::timespec; 2]) -> Result<(), i32> {
+pub(super) fn futimens(file: &File, times: &[libc::timespec; 2]) -> Result<(), i32> {
     let result = unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) };
     if result == 0 {
         Ok(())
     } else {
-        Err(io_errno(io::Error::last_os_error()))
+        Err(guest_errno(io::Error::last_os_error()))
     }
 }
 
-pub(super) fn host_lutimens_at(
+pub(super) fn lutimens_at(
     dirfd: BorrowedFd<'_>,
     name: &CStr,
     times: &[libc::timespec; 2],
@@ -897,7 +903,7 @@ pub(super) fn host_lutimens_at(
     if result == 0 {
         Ok(())
     } else {
-        Err(io_errno(io::Error::last_os_error()))
+        Err(guest_errno(io::Error::last_os_error()))
     }
 }
 
@@ -937,7 +943,7 @@ pub(super) fn host_lock_to_linux(lock_type: i16) -> Result<u32, i32> {
 /// file's inode -- with no symlink left for anything downstream to notice.
 /// `linkat` with no flags is defined not to follow, which is the behaviour
 /// this device has always wanted.
-pub(super) fn host_link(
+pub(super) fn link(
     old_dir: BorrowedFd<'_>,
     old: &CStr,
     new_dir: BorrowedFd<'_>,
@@ -957,11 +963,11 @@ pub(super) fn host_link(
     if result == 0 {
         Ok(())
     } else {
-        Err(io_errno(io::Error::last_os_error()))
+        Err(guest_errno(io::Error::last_os_error()))
     }
 }
 
-pub(super) fn host_rename(
+pub(super) fn rename(
     old_dir: BorrowedFd<'_>,
     old: &CStr,
     new_dir: BorrowedFd<'_>,
@@ -982,7 +988,7 @@ pub(super) fn host_rename(
         return if result == 0 {
             Ok(())
         } else {
-            Err(io_errno(io::Error::last_os_error()))
+            Err(guest_errno(io::Error::last_os_error()))
         };
     }
     let host_flags = if flags & RENAME_EXCHANGE != 0 {
@@ -1003,7 +1009,7 @@ pub(super) fn host_rename(
     if result == 0 {
         Ok(())
     } else {
-        Err(io_errno(io::Error::last_os_error()))
+        Err(guest_errno(io::Error::last_os_error()))
     }
 }
 
@@ -1042,7 +1048,7 @@ pub(super) fn prepare_zero_range(
         return Ok((end.min(meta.size()), key));
     }
     if end > meta.size() {
-        file.set_len(end).map_err(io_errno)?;
+        file.set_len(end).map_err(guest_errno)?;
     }
     Ok((end, key))
 }
@@ -1057,7 +1063,7 @@ pub(super) fn zero_range(file: &File, start: u64, end: u64) -> Result<(), i32> {
         while written < count {
             let n = file
                 .write_at(&zeros[written..count], cursor + written as u64)
-                .map_err(io_errno)?;
+                .map_err(guest_errno)?;
             if n == 0 {
                 return Err(EIO);
             }
@@ -1072,7 +1078,7 @@ pub(super) fn zero_range(file: &File, start: u64, end: u64) -> Result<(), i32> {
 ///
 /// A hole is punched only with the size kept. Any other mode allocates the
 /// range, and grows the file to its end unless the mode keeps the size.
-pub(super) fn host_fallocate(file: &File, offset: u64, length: u64, mode: u32) -> Result<(), i32> {
+pub(super) fn fallocate(file: &File, offset: u64, length: u64, mode: u32) -> Result<(), i32> {
     let (offset, length, end) = fallocate_range(offset, length, mode)?;
 
     if mode & FALLOC_FL_PUNCH_HOLE != 0 {
@@ -1089,7 +1095,7 @@ pub(super) fn host_fallocate(file: &File, offset: u64, length: u64, mode: u32) -
         return if result == 0 {
             Ok(())
         } else {
-            Err(io_errno(io::Error::last_os_error()))
+            Err(guest_errno(io::Error::last_os_error()))
         };
     }
 
@@ -1112,23 +1118,19 @@ pub(super) fn host_fallocate(file: &File, offset: u64, length: u64, mode: u32) -
         result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
     }
     if result != 0 {
-        return Err(io_errno(io::Error::last_os_error()));
+        return Err(guest_errno(io::Error::last_os_error()));
     }
     if mode & FALLOC_FL_KEEP_SIZE == 0 && end > Stat::of_file(file)?.size() {
-        file.set_len(end).map_err(io_errno)?;
+        file.set_len(end).map_err(guest_errno)?;
     }
     Ok(())
-}
-
-pub(super) fn metadata_btime(meta: &Stat) -> Option<(i64, u32)> {
-    Some((meta.birthtime(), meta.birthtime_nsec().max(0) as u32))
 }
 
 pub(super) fn nonnegative(value: i64) -> u64 {
     value.max(0) as u64
 }
 
-pub(super) fn io_errno(err: io::Error) -> i32 {
+pub(super) fn guest_errno(err: io::Error) -> i32 {
     match err.raw_os_error() {
         Some(code) if code == libc::EPERM => return EPERM,
         Some(code) if code == libc::EBADF => return EBADF,
@@ -1147,7 +1149,7 @@ pub(super) fn io_errno(err: io::Error) -> i32 {
         Some(code) if code == libc::ENOSPC => return ENOSPC,
         Some(code) if code == libc::EROFS => return EROFS,
         Some(code) if code == libc::ERANGE => return ERANGE,
-        Some(code) if is_no_xattr(code) => return ENODATA,
+        Some(code) if is_missing_xattr(code) => return ENODATA,
         Some(code) if code == libc::EOPNOTSUPP => return EOPNOTSUPP,
         Some(code) if code == libc::ENOSYS => return ENOSYS,
         Some(code) if code == libc::ENOTEMPTY => return ENOTEMPTY,
@@ -1177,7 +1179,7 @@ pub(super) fn io_errno(err: io::Error) -> i32 {
     }
 }
 
-fn is_no_xattr(code: i32) -> bool {
+fn is_missing_xattr(code: i32) -> bool {
     code == libc::ENOATTR
 }
 
@@ -1212,7 +1214,7 @@ pub(super) fn try_lock(file: &File, call: LockCall) -> Result<(), Option<i32>> {
     let err = io::Error::last_os_error();
     match err.raw_os_error() {
         Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Err(None),
-        _ => Err(Some(io_errno(err))),
+        _ => Err(Some(guest_errno(err))),
     }
 }
 
@@ -1247,7 +1249,7 @@ mod tests {
     /// booting the same image at `ulimit -n 256` (guest fails all over, hvi
     /// peaks at 258 fds) and at 8192 (identical workload clean, peak 2134).
     ///
-    /// The catch-all in io_errno is what turned a precise, actionable errno
+    /// The catch-all in guest_errno is what turned a precise, actionable errno
     /// into the least informative one available.
     #[test]
     fn errnos_that_used_to_collapse_to_eio_are_named() {
@@ -1264,7 +1266,7 @@ mod tests {
             (libc::ESTALE, ESTALE, "stale handle"),
             (libc::EDQUOT, EDQUOT, "quota exceeded"),
         ] {
-            let got = io_errno(io::Error::from_raw_os_error(code));
+            let got = guest_errno(io::Error::from_raw_os_error(code));
             assert_eq!(
                 got, want,
                 "{what} (host errno {code}) reported to the guest as {got}, want {want}"
@@ -1288,7 +1290,7 @@ mod tests {
             (libc::ENOSPC, ENOSPC),
             (libc::ELOOP, ELOOP),
         ] {
-            assert_eq!(io_errno(io::Error::from_raw_os_error(code)), want);
+            assert_eq!(guest_errno(io::Error::from_raw_os_error(code)), want);
         }
     }
 
@@ -1296,7 +1298,7 @@ mod tests {
     /// it was only ever the coverage that was wrong.
     #[test]
     fn an_unknown_errno_still_becomes_eio() {
-        assert_eq!(io_errno(io::Error::from_raw_os_error(libc::EPROTO)), EIO);
+        assert_eq!(guest_errno(io::Error::from_raw_os_error(libc::EPROTO)), EIO);
     }
 
     /// `Stat` replaced `std::fs::Metadata` across thirteen signatures, which
@@ -1372,7 +1374,7 @@ mod tests {
         fs::write(dir.join("target"), b"host-side").unwrap();
         std::os::unix::fs::symlink("target", dir.join("link")).unwrap();
         let name = CString::new("link").unwrap();
-        let err = open_host_file_at(dev.dirs.root_fd(), &name, 0, false, 0).unwrap_err();
+        let err = open_file_at(dev.dirs.root_fd(), &name, 0, false, 0).unwrap_err();
         assert_eq!(err, ELOOP);
         let _ = fs::remove_dir_all(dir);
     }

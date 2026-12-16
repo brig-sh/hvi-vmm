@@ -175,21 +175,15 @@ impl Server {
         let mode = get_u32(input, 0).ok_or(EINVAL)?;
         let name = dispatch::nul_name(input, 16)?;
         let path = self.child_path(parent, name)?;
-        let host_mode = host::host_creation_mode(mode, false);
+        let host_mode = host::creation_mode(mode, false);
         match mode & S_IFMT {
             S_IFREG => {
                 let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
-                host::open_host_file_at(
-                    dirfd,
-                    &name,
-                    LINUX_O_WRONLY | LINUX_O_EXCL,
-                    true,
-                    host_mode,
-                )?;
+                host::open_file_at(dirfd, &name, LINUX_O_WRONLY | LINUX_O_EXCL, true, host_mode)?;
             }
             S_IFIFO => {
                 let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
-                host::mkfifo_at(dirfd, &name, host_mode)?;
+                host::mkfifoat(dirfd, &name, host_mode)?;
             }
             // A socket is served from this device rather than created on the
             // host: see `Server::sockets`. `bind(2)` in the guest is what lands
@@ -279,9 +273,9 @@ impl Server {
         let mode = get_u32(input, 0).ok_or(EINVAL)?;
         let name = dispatch::nul_name(input, 8)?;
         let path = self.child_path(parent, name)?;
-        let host_mode = host::host_creation_mode(mode, true);
+        let host_mode = host::creation_mode(mode, true);
         let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
-        host::mkdir_at(dirfd, &entry, host_mode)?;
+        host::mkdirat(dirfd, &entry, host_mode)?;
         {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
             attr::initialize_guest_metadata(dirfd, &name, mode, context)?;
@@ -300,7 +294,7 @@ impl Server {
         let target = dispatch::nul_name(input, next)?;
         let path = self.child_path(parent, name)?;
         let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
-        host::symlink_at(target, dirfd, &entry)?;
+        host::symlinkat(target, dirfd, &entry)?;
         {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
             attr::initialize_guest_metadata(dirfd, &name, 0o777, context)?;
@@ -315,7 +309,7 @@ impl Server {
         let old_path = self.node_path(old_node)?.to_owned();
         let new_path = self.child_path(new_parent, name)?;
         let (old_fd, old_name, new_fd, new_name) = self.two_entries_at(&old_path, &new_path)?;
-        host::host_link(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name)?;
+        host::link(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name)?;
         self.new_entry(new_path)
     }
 
@@ -346,7 +340,7 @@ impl Server {
         }
         let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
         let meta = Stat::at(dirfd, &entry)?;
-        host::unlink_at(dirfd, &entry, directory)?;
+        host::unlinkat(dirfd, &entry, directory)?;
         self.invalidate_dirs_by_type(&path, meta.is_dir());
         self.forget_node_path(&path, &meta);
         Ok(Vec::new())
@@ -378,7 +372,7 @@ impl Server {
         let (old_fd, old_name, new_fd, new_name) = self.two_entries_at(&old_path, &new_path)?;
         let old_meta = Stat::at(old_fd.as_fd(), &old_name)?;
         let replaced = Stat::at(new_fd.as_fd(), &new_name).ok();
-        host::host_rename(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name, flags)?;
+        host::rename(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name, flags)?;
         // Both ends now refer to something other than they did, and for a
         // directory that is true of everything beneath them too.
         let moves_directories =
@@ -476,7 +470,7 @@ impl Server {
     /// second syscall that could disagree with the first.
     pub(super) fn readlink(&mut self, node: u64) -> Result<Vec<u8>, i32> {
         let (dirfd, name) = self.entry_at(node)?;
-        host::read_link_at(dirfd, &name)
+        host::readlinkat(dirfd, &name)
     }
 
     /// A node's path relative to the export root.

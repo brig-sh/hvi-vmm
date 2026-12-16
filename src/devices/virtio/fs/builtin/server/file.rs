@@ -177,11 +177,11 @@ impl Server {
         // The handle holds a descriptor as an OPEN's does. Checked before the
         // file is made, so a refusal leaves nothing behind.
         self.try_reserve_descriptor()?;
-        let host_mode = host::host_creation_mode(mode, false);
+        let host_mode = host::creation_mode(mode, false);
         // A file this open makes is not the one a slow request writes.
         let file = {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
-            host::open_host_file_at(dirfd, &name, truncation.host_flags(flags), true, host_mode)?
+            host::open_file_at(dirfd, &name, truncation.host_flags(flags), true, host_mode)?
         };
         if truncation == Truncation::ByDescriptor && !self.try_truncate(&file)? {
             return Err(self.defer_current());
@@ -271,8 +271,8 @@ impl Server {
             // itself. The handle is built from that descriptor, and the file it
             // refers to cannot be swapped.
             //
-            // `host_open_flags` also passes O_NONBLOCK, so a FIFO that does get
-            // here comes back at once rather than stalling the share.
+            // `host::open_flags` also passes O_NONBLOCK, so a FIFO that does
+            // get here comes back at once rather than stalling the share.
             let (file, attrs) = match reused {
                 Some(reused) => {
                     // Parked descriptors are only ever taken from a successful
@@ -300,7 +300,7 @@ impl Server {
                     let host_flags = truncation.host_flags(flags);
                     let file = {
                         let dirfd = self.dir_fd(parent)?;
-                        match host::open_host_file_at(dirfd, &name, host_flags, false, 0) {
+                        match host::open_file_at(dirfd, &name, host_flags, false, 0) {
                             Ok(file) => file,
                             // O_NOFOLLOW turns a symlink into ELOOP, and a
                             // special file fails its own way, so the errno the
@@ -389,7 +389,7 @@ impl Server {
                 return Err(self.defer_current());
             }
         } else if flags & LINUX_O_TRUNC != 0 {
-            file.set_len(0).map_err(host::io_errno)?;
+            file.set_len(0).map_err(host::guest_errno)?;
         }
         if open_flags & FUSE_OPEN_KILL_SUIDGID != 0 {
             attr::clear_suid_sgid(&path, &file, self.ids)?;
@@ -432,7 +432,7 @@ impl Server {
             handle
                 .file
                 .read_at(&mut out, offset)
-                .map_err(host::io_errno)?
+                .map_err(host::guest_errno)?
         } else if fh == 0 {
             // A zero handle preserves compatibility with the earliest
             // stateless backend and is useful for pre-open protocol tests.
@@ -452,8 +452,8 @@ impl Server {
             if !meta.is_file() {
                 return Err(if meta.is_dir() { EISDIR } else { EINVAL });
             }
-            let file = host::open_host_file_at(dirfd, &name, 0, false, 0)?;
-            file.read_at(&mut out, offset).map_err(host::io_errno)?
+            let file = host::open_file_at(dirfd, &name, 0, false, 0)?;
+            file.read_at(&mut out, offset).map_err(host::guest_errno)?
         } else {
             return Err(EBADF);
         };
@@ -477,7 +477,7 @@ impl Server {
         let n = handle
             .file
             .write_at(&input[40..40 + size], offset)
-            .map_err(host::io_errno)?;
+            .map_err(host::guest_errno)?;
         if write_flags & FUSE_WRITE_KILL_SUIDGID != 0 {
             let handle = self.handles.get(&fh).ok_or(EBADF)?;
             attr::clear_suid_sgid(&handle.path, &handle.file, self.ids)?;
@@ -533,7 +533,12 @@ impl Server {
 
         let n = match read_vectored_at_volatile(&handle.file, &buffers, offset) {
             Ok(n) => n,
-            Err(e) => return Some(Reply::Buffered(error_response(unique, host::io_errno(e)))),
+            Err(e) => {
+                return Some(Reply::Buffered(error_response(
+                    unique,
+                    host::guest_errno(e),
+                )))
+            }
         };
         self.note_zero_copy_read();
         match write_direct_out_header(mem, output, unique, (OUT_HEADER_LEN + n) as u32) {
@@ -601,7 +606,12 @@ impl Server {
         }
         let n = match write_vectored_at_volatile(&handle.file, &buffers, offset) {
             Ok(n) => n,
-            Err(e) => return Some(Reply::Buffered(error_response(unique, host::io_errno(e)))),
+            Err(e) => {
+                return Some(Reply::Buffered(error_response(
+                    unique,
+                    host::guest_errno(e),
+                )))
+            }
         };
         self.note_zero_copy_write();
         if write_flags & FUSE_WRITE_KILL_SUIDGID != 0 {
@@ -642,7 +652,7 @@ impl Server {
         if flags & FUSE_RELEASE_FLOCK_UNLOCK != 0 {
             let result = unsafe { libc::flock(handle.file.as_raw_fd(), libc::LOCK_UN) };
             if result != 0 {
-                return Err(host::io_errno(io::Error::last_os_error()));
+                return Err(host::guest_errno(io::Error::last_os_error()));
             }
         }
         if handle.temporary_path.is_some() {
@@ -701,7 +711,7 @@ impl Server {
             Err(ENOENT) | Err(ENOTDIR) => return Ok(()),
             Err(err) => return Err(err),
         };
-        match host::unlink_at(dirfd, &name, false) {
+        match host::unlinkat(dirfd, &name, false) {
             Err(err) if err != ENOENT => Err(err),
             _ => Ok(()),
         }
@@ -745,7 +755,7 @@ impl Server {
         let offset = i64::try_from(offset).map_err(|_| EFBIG)?;
         let result = unsafe { libc::lseek(handle.file.as_raw_fd(), offset, host_whence) };
         if result < 0 {
-            return Err(host::io_errno(io::Error::last_os_error()));
+            return Err(host::guest_errno(io::Error::last_os_error()));
         }
         let mut out = Vec::with_capacity(8);
         put_u64(&mut out, result as u64);
@@ -769,12 +779,12 @@ impl Server {
         let path = parent_path.join(format!(".hvi-tmp-{}-{id}", std::process::id()));
         let file = {
             let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
-            host::open_host_file_at(
+            host::open_file_at(
                 dirfd,
                 &name,
                 flags | LINUX_O_EXCL,
                 true,
-                host::host_creation_mode(mode, false),
+                host::creation_mode(mode, false),
             )?
         };
         {
@@ -1183,7 +1193,7 @@ mod tests {
     fn a_reserved_access_mode_is_refused() {
         let (dir, dev) = fixture_with_access(true);
         let name = CString::new("bad").unwrap();
-        let err = host::open_host_file_at(dev.dirs.root_fd(), &name, LINUX_O_ACCMODE, true, 0o600)
+        let err = host::open_file_at(dev.dirs.root_fd(), &name, LINUX_O_ACCMODE, true, 0o600)
             .unwrap_err();
         assert_eq!(err, EINVAL);
         assert!(!dir.join("bad").exists());
@@ -1295,7 +1305,7 @@ mod tests {
     fn guest_descriptors_are_close_on_exec() {
         let (dir, dev) = fixture_with_access(true);
         let name = CString::new("cloexec-probe").unwrap();
-        let file = host::open_host_file_at(dev.dirs.root_fd(), &name, 0, true, 0o600).unwrap();
+        let file = host::open_file_at(dev.dirs.root_fd(), &name, 0, true, 0o600).unwrap();
         // SAFETY: querying descriptor flags on a descriptor we own.
         let descriptor_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
         assert!(descriptor_flags >= 0);

@@ -216,7 +216,7 @@ impl DirCache {
                         None => self.root.as_fd(),
                     };
                     let c_name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
-                    let target = host::read_link_at(borrowed, &c_name).map_err(|_| err)?;
+                    let target = host::readlinkat(borrowed, &c_name).map_err(|_| err)?;
                     expansions += 1;
                     if expansions > MAX_EXPANSIONS {
                         return Err(ELOOP);

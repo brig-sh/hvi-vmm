@@ -36,7 +36,7 @@ pub(super) struct Fh0Listing {
     /// Stat and stored guest attribute of `entries[i + 2]`, when the
     /// listing came from [`Readahead`]. Empty otherwise.
     prepared: Vec<(Stat, Option<GuestAttr>)>,
-    /// When a worker read `prepared`, on [`host::clock_with_sleep`]. Past the
+    /// When a worker read `prepared`, on [`host::continuous_time`]. Past the
     /// share's attribute timeout the entries are stat'd afresh.
     pub(super) prepared_at: Option<std::time::Duration>,
 }
@@ -146,7 +146,7 @@ impl Server {
         self.cache_policy != CachePolicy::None
     }
 
-    /// Returns whether a stat read at `at`, on [`host::clock_with_sleep`], is
+    /// Returns whether a stat read at `at`, on [`host::continuous_time`], is
     /// still one this share may reply with.
     ///
     /// The reply lets the guest cache it for the share's attribute timeout,
@@ -159,7 +159,7 @@ impl Server {
     /// so the guest can hold a prepared stat up to about twice the timeout
     /// old: 10 s on a writable share and 120 s on a read-only one.
     fn prepared_is_fresh(&self, at: std::time::Duration) -> bool {
-        host::clock_with_sleep().saturating_sub(at)
+        host::continuous_time().saturating_sub(at)
             < std::time::Duration::from_secs(self.cache_seconds())
     }
 
@@ -374,7 +374,7 @@ impl Server {
             } else {
                 let handle = self.dir_handles.get(&fh).ok_or(EBADF)?;
                 Some(OwnedFd::from(
-                    handle.file.try_clone().map_err(host::io_errno)?,
+                    handle.file.try_clone().map_err(host::guest_errno)?,
                 ))
             }
         } else {

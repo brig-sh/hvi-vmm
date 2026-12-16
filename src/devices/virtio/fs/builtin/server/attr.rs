@@ -268,11 +268,11 @@ impl Server {
                 if !handle.writable {
                     return Err(EBADF);
                 }
-                handle.file.set_len(size).map_err(host::io_errno)?;
+                handle.file.set_len(size).map_err(host::guest_errno)?;
             } else {
                 let (dirfd, name) = entry.as_ref().ok_or(EINVAL)?;
-                let file = host::open_host_file_at(dirfd.as_fd(), name, LINUX_O_WRONLY, false, 0)?;
-                file.set_len(size).map_err(host::io_errno)?;
+                let file = host::open_file_at(dirfd.as_fd(), name, LINUX_O_WRONLY, false, 0)?;
+                file.set_len(size).map_err(host::guest_errno)?;
             }
         }
 
@@ -319,16 +319,16 @@ impl Server {
                 // grant: fchmodat fails with EPERM and every chmod the
                 // guest makes on the file fails with it, dpkg's
                 // chmod-before-unlink of the old binary included.
-                let host_mode = host::host_creation_mode(new_mode, current_meta.is_dir())
+                let host_mode = host::creation_mode(new_mode, current_meta.is_dir())
                     | (current_meta.mode() & 0o6000);
                 if let Some(handle) = handle {
                     handle
                         .file
                         .set_permissions(Permissions::from_mode(host_mode))
-                        .map_err(host::io_errno)?;
+                        .map_err(host::guest_errno)?;
                 } else {
                     let (dirfd, name) = entry.as_ref().ok_or(EINVAL)?;
-                    host::chmod_at(dirfd.as_fd(), name, host_mode)?;
+                    host::fchmodat(dirfd.as_fd(), name, host_mode)?;
                 }
             }
             let mut guest = guest_attr(Some(meta_fd.ok_or(EINVAL)?), &current_meta, self.ids);
@@ -339,10 +339,10 @@ impl Server {
         if valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW) != 0 {
             let times = fuse_times(valid, atime, atime_nsec, mtime, mtime_nsec)?;
             if let Some(handle) = handle {
-                host::host_futimens(&handle.file, &times)?;
+                host::futimens(&handle.file, &times)?;
             } else {
                 let (dirfd, name) = entry.as_ref().ok_or(EINVAL)?;
-                host::host_lutimens_at(dirfd.as_fd(), name, &times)?;
+                host::lutimens_at(dirfd.as_fd(), name, &times)?;
             }
         }
 
@@ -399,7 +399,7 @@ impl Server {
         // SAFETY: the descriptor is owned by the cache and open for the call.
         let result = unsafe { libc::fstatvfs(self.dirs.root_fd().as_raw_fd(), &mut stats) };
         if result != 0 {
-            return Err(host::io_errno(io::Error::last_os_error()));
+            return Err(host::guest_errno(io::Error::last_os_error()));
         }
         let mut out = Vec::with_capacity(80);
         for value in [
@@ -458,7 +458,7 @@ impl Server {
             .get(value_at..value_at.checked_add(size).ok_or(EINVAL)?)
             .ok_or(EINVAL)?;
         let fd = self.open_entry_at(node)?;
-        host::fd_setxattr(fd.as_fd(), name, value, flags)?;
+        host::fsetxattr(fd.as_fd(), name, value, flags)?;
         Ok(Vec::new())
     }
 
@@ -472,14 +472,14 @@ impl Server {
             return Err(EOPNOTSUPP);
         }
         let fd = self.open_entry_at(node)?;
-        let value = host::fd_getxattr(fd.as_fd(), name)?;
+        let value = host::fgetxattr(fd.as_fd(), name)?;
         xattr_response(size, value)
     }
 
     pub(super) fn listxattr(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
         let size = get_u32(input, 0).ok_or(EINVAL)?;
         let fd = self.open_entry_at(node)?;
-        let value = filter_hidden_xattrs(host::fd_listxattr(fd.as_fd())?);
+        let value = filter_hidden_xattrs(host::flistxattr(fd.as_fd())?);
         xattr_response(size as usize, value)
     }
 
@@ -493,7 +493,7 @@ impl Server {
             return Err(EOPNOTSUPP);
         }
         let fd = self.open_entry_at(node)?;
-        host::fd_removexattr(fd.as_fd(), name)?;
+        host::fremovexattr(fd.as_fd(), name)?;
         Ok(Vec::new())
     }
 
@@ -684,8 +684,8 @@ pub(super) fn initialize_guest_metadata(
     let meta = Stat::at(dirfd, name)?;
     let fd = host::open_entry_nofollow(dirfd, name)?;
     if !meta.is_symlink() {
-        let host_mode = host::host_creation_mode(mode, meta.is_dir());
-        host::chmod_at(dirfd, name, host_mode)?;
+        let host_mode = host::creation_mode(mode, meta.is_dir());
+        host::fchmodat(dirfd, name, host_mode)?;
     }
     set_guest_attr(
         fd.as_fd(),
@@ -753,7 +753,7 @@ fn set_guest_attr(fd: BorrowedFd<'_>, guest: GuestAttr) -> Result<(), i32> {
     value[0..4].copy_from_slice(&(guest.mode & 0o177777).to_le_bytes());
     value[4..8].copy_from_slice(&guest.uid.to_le_bytes());
     value[8..12].copy_from_slice(&guest.gid.to_le_bytes());
-    host::fd_setxattr(fd, HVI_XATTR_LINUX_ATTR, &value, 0)
+    host::fsetxattr(fd, HVI_XATTR_LINUX_ATTR, &value, 0)
 }
 
 pub(super) fn stored_guest_attr(fd: BorrowedFd<'_>) -> Option<GuestAttr> {
@@ -884,7 +884,7 @@ fn xattr_response(requested: usize, value: Vec<u8>) -> Result<Vec<u8>, i32> {
 }
 
 fn statx_out(node: u64, meta: &Stat, cache_seconds: u64, guest: GuestAttr) -> Vec<u8> {
-    let btime = host::metadata_btime(meta);
+    let btime = meta.btime();
     let mut out = Vec::with_capacity(288);
     put_u64(&mut out, cache_seconds);
     put_u32(&mut out, 0);
@@ -1103,7 +1103,7 @@ mod tests {
         // is the check: the attribute must not be on the file it names.
         let target = File::open(dir.join("target")).unwrap();
         assert!(
-            host::fd_getxattr(target.as_fd(), b"user.mark").is_err(),
+            host::fgetxattr(target.as_fd(), b"user.mark").is_err(),
             "the attribute landed on the file the link names"
         );
         let _ = fs::remove_dir_all(dir);
@@ -1190,12 +1190,12 @@ mod tests {
                 String::from_utf8_lossy(name)
             );
             assert!(
-                host::fd_getxattr(host.as_fd(), name).is_err(),
+                host::fgetxattr(host.as_fd(), name).is_err(),
                 "the attribute reached the host file"
             );
         }
 
-        host::fd_setxattr(host.as_fd(), QUARANTINE, VALUE, 0).unwrap();
+        host::fsetxattr(host.as_fd(), QUARANTINE, VALUE, 0).unwrap();
         for name in [QUARANTINE, b"COM.APPLE.QUARANTINE"] {
             let mut remove = name.to_vec();
             remove.push(0);
@@ -1206,7 +1206,7 @@ mod tests {
                 "the guest stripped {}",
                 String::from_utf8_lossy(name)
             );
-            assert_eq!(host::fd_getxattr(host.as_fd(), QUARANTINE).unwrap(), VALUE);
+            assert_eq!(host::fgetxattr(host.as_fd(), QUARANTINE).unwrap(), VALUE);
         }
 
         // The guest cannot read the attribute or find it in the list.
@@ -1235,7 +1235,7 @@ mod tests {
         let out = dev.handle_fuse(&request(SETXATTR, issue, &set), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
         assert_eq!(
-            host::fd_getxattr(host.as_fd(), b"user.origin").unwrap(),
+            host::fgetxattr(host.as_fd(), b"user.origin").unwrap(),
             VALUE
         );
         let mut list = vec![0u8; 8];
