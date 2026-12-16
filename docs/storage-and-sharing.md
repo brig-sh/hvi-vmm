@@ -281,6 +281,34 @@ The export root is the one path the host resolves whole, when the share is
 set up and before the guest starts. The host kernel walks its intermediate
 components itself. Treat containment as strong and tested, not as proven.
 
+### Host changes to an open file (macOS)
+
+When the host removes, renames or replaces a file that the guest holds open, the
+guest's descriptor keeps its file. Reads and writes go on as before, and
+`fstat`, `fchmod`, `fchown`, `futimens` and the attribute calls on the
+descriptor reach that file. The file the host put at the name keeps its own
+mode, owner, times and attributes.
+
+The guest kernel sends the same request for `chmod` of a name and `fchmod` of a
+descriptor, so hvi cannot tell them apart. While the guest caches the name, 5 s
+on a writable share and 60 s on a read-only one, a `stat`, `chmod`, `chown`,
+`truncate` or attribute call by the name reaches the open file too. A `truncate`
+by the name is refused with `EACCES` when the guest holds the file only for
+reading. With `cache=none` no name is cached, and a call by the name reaches the
+host's file at once.
+
+An `open` by the name, and one of `/proc/self/fd/N` for the descriptor, goes by
+the name. It fails when the host removed or renamed the entry. After a
+replacement it gives the guest a second descriptor, on the host's file, under
+the same inode, and the guest keeps one size and one page cache for the two
+files. While that descriptor is open and the name leads to the host's file, the
+calls above reach the host's file from either descriptor. If the guest also
+knows another name of its own file, the calls reach its own file by that name
+while its first descriptor is open, and the host's file once only the second
+descriptor is. A lookup of that other name still reports the owner and mode of
+the guest's own file, so in that last state the guest checks permission against
+its own file while the call changes the host's file.
+
 ### Limits worth knowing before you share real data
 
 - **The node table has no cap.** `FORGET` is what shrinks it between device
