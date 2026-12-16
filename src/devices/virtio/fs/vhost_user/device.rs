@@ -79,12 +79,12 @@ impl ShutdownFds {
 
 /// How long [`VhostUserFs::connect`] waits for a daemon's socket, so a daemon
 /// started beside hvi has time to listen.
-pub const SOCKET_WAIT: Duration = Duration::from_secs(60);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long [`connect_waiting`] sleeps between two attempts.
+/// How long [`connect_timeout`] sleeps between two attempts.
 const SOCKET_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Connects to `socket`, retrying for up to `wait` while it is missing or
+/// Connects to `socket`, retrying for up to `timeout` while it is missing or
 /// refuses the connection.
 ///
 /// A caller that runs its own daemon can start it and the VMM at once, as urunc
@@ -93,10 +93,10 @@ const SOCKET_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 ///
 /// # Errors
 ///
-/// Errors with the last failure once `wait` has passed, or with the first
+/// Errors with the last failure once `timeout` has passed, or with the first
 /// failure that a retry would not change.
-pub fn connect_waiting(socket: &Path, wait: Duration) -> io::Result<UnixStream> {
-    let deadline = Instant::now() + wait;
+pub fn connect_timeout(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + timeout;
     loop {
         match UnixStream::connect(socket) {
             Ok(stream) => return Ok(stream),
@@ -107,7 +107,7 @@ pub fn connect_waiting(socket: &Path, wait: Duration) -> io::Result<UnixStream> 
                 );
                 if !later || Instant::now() >= deadline {
                     let waited = if later {
-                        format!(" (waited {}s)", wait.as_secs())
+                        format!(" (waited {}s)", timeout.as_secs())
                     } else {
                         String::new()
                     };
@@ -156,7 +156,7 @@ impl Peer {
             )));
         }
         send(&mut self.frontend).map_err(|e| {
-            if breaks_connection(&e) {
+            if is_fatal(&e) {
                 self.broken = true;
                 // A reset cannot take the rings back over a broken connection,
                 // and the daemon would keep serving them. With the socket shut
@@ -173,7 +173,7 @@ impl Peer {
 
 /// Returns whether `e` came from the socket, which is every failure except an
 /// argument the frontend refused before sending anything.
-fn breaks_connection(e: &vhost::Error) -> bool {
+fn is_fatal(e: &vhost::Error) -> bool {
     use vhost::vhost_user::Error as Protocol;
     !matches!(
         e,
@@ -219,8 +219,8 @@ impl VhostUserFs {
     /// Connects to the daemon listening on `socket` and prepares a device that
     /// mounts under `tag`.
     ///
-    /// The connect waits up to [`SOCKET_WAIT`] for the daemon, as
-    /// [`connect_waiting`] describes. The handshake up to `SET_FEATURES`
+    /// The connect waits up to [`CONNECT_TIMEOUT`] for the daemon, as
+    /// [`connect_timeout`] describes. The handshake up to `SET_FEATURES`
     /// happens here, before the VMM installs its seccomp filters. Connecting a
     /// Unix socket is not on the allowlist, and the messages that follow are
     /// sendmsg and recvmsg, which are.
@@ -237,7 +237,7 @@ impl VhostUserFs {
         queue_size: u16,
         ram_fd: RawFd,
     ) -> io::Result<Self> {
-        let stream = connect_waiting(socket, SOCKET_WAIT)?;
+        let stream = connect_timeout(socket, CONNECT_TIMEOUT)?;
         Self::from_stream(stream, tag, request_queues, queue_size, ram_fd)
     }
 
@@ -711,7 +711,7 @@ impl Export {
 /// Ending a connection is what lets its daemon exit, and what frees a
 /// vhost-user read that is still waiting on it. It does not take the device
 /// lock, which a handover waiting on an unresponsive daemon would be holding.
-pub fn shut_down(exports: &[Export]) {
+pub fn shutdown(exports: &[Export]) {
     for export in exports {
         export.stop.shutdown();
     }
@@ -744,7 +744,7 @@ mod tests {
 
     use vmm_sys_util::eventfd::EventFd;
 
-    use super::{connect_waiting, serve_interrupts, Export, VhostUserFs};
+    use super::{connect_timeout, serve_interrupts, Export, VhostUserFs};
     use crate::devices::irq;
     use crate::devices::virtio::mmio::testing::{
         self, CountingTrigger, Driver, IrqfdTrigger, Rings,
@@ -1206,7 +1206,7 @@ mod tests {
                 std::os::unix::net::UnixListener::bind(&path).expect("bind")
             })
         };
-        let stream = connect_waiting(&path, Duration::from_secs(5));
+        let stream = connect_timeout(&path, Duration::from_secs(5));
         let listener = binder.join().expect("the binder");
         stream.expect("the connect waited for the socket");
         drop(listener);
@@ -1215,7 +1215,7 @@ mod tests {
     #[test]
     fn connect_gives_up_on_a_socket_that_never_appears() {
         let path = socket_path("never");
-        let err = connect_waiting(&path, Duration::from_millis(250)).expect_err("no socket");
+        let err = connect_timeout(&path, Duration::from_millis(250)).expect_err("no socket");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         let text = err.to_string();
         assert!(text.contains(&path.display().to_string()), "{text}");
@@ -1236,7 +1236,7 @@ mod tests {
                 std::os::unix::net::UnixListener::bind(&path).expect("bind")
             })
         };
-        let stream = connect_waiting(&path, Duration::from_secs(5));
+        let stream = connect_timeout(&path, Duration::from_secs(5));
         let listener = binder.join().expect("the binder");
         stream.expect("the connect waited for the listener");
         drop(listener);
@@ -1248,7 +1248,7 @@ mod tests {
         std::fs::write(&file, b"").expect("a plain file");
         let path = file.join("vhost.sock");
         let started = std::time::Instant::now();
-        let err = connect_waiting(&path, Duration::from_secs(30)).expect_err("not a directory");
+        let err = connect_timeout(&path, Duration::from_secs(30)).expect_err("not a directory");
         assert!(started.elapsed() < Duration::from_secs(5), "{err}");
         assert!(!err.to_string().contains("waited"), "{err}");
     }
