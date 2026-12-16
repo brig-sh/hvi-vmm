@@ -16,11 +16,16 @@
 //!
 //! On macOS a server built into the VMM serves the exports; see `builtin`. On
 //! Linux a vhost-user daemon the caller runs, such as `virtiofsd`, serves each
-//! export; see [`vhost_user`].
+//! export; see `vhost_user`. `config_space` holds the configuration space that
+//! both serve.
 
 #[cfg(target_os = "macos")]
 pub mod builtin;
+mod config_space;
+#[cfg(target_os = "linux")]
 pub mod vhost_user;
+
+pub(crate) use config_space::TAG_LEN;
 
 #[cfg(target_os = "macos")]
 pub use builtin::GuestIds;

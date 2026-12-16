@@ -223,7 +223,7 @@ impl FsSpec {
         "tag=<tag>,socket=<socket>[,num_queues=<n>][,queue_size=<size>] \
          or tag=<tag>,path=<dir>[,readonly=on|off][,cache=auto|always|none][,uid=<n>][,gid=<n>]";
     /// The longest tag, which is the length of the config-space field.
-    pub const MAX_TAG_LEN: usize = 36;
+    pub const MAX_TAG_LEN: usize = crate::devices::virtio::fs::TAG_LEN;
 
     /// Returns the export `spec` describes, in the syntax of
     /// [`SYNTAX`](Self::SYNTAX).

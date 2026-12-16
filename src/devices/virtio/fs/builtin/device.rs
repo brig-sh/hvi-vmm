@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use super::server::{Deferred, LockAnswer, Outcome, Request, Server, SlowRequest};
 use super::worker::Worker;
+use crate::devices::virtio::fs::config_space::{self, TAG_LEN};
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, worker, Queue, QUEUE_MAX_SIZE};
 use crate::memory::GuestRam;
@@ -52,10 +53,6 @@ const F_INDIRECT_DESC: u64 = 1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_IN
 
 /// The number of queues, the hiprio queue and one request queue.
 pub(super) const NUM_QUEUES: usize = 2;
-/// The length of the mount tag in the configuration space.
-const TAG_LEN: usize = 36;
-/// The length of the configuration space.
-const CONFIG_LEN: usize = TAG_LEN + 4;
 
 /// The state that a share's device, its worker and the vCPUs have in common.
 pub(super) type Shared = worker::Shared<Active>;
@@ -519,8 +516,8 @@ pub(super) fn complete_answers(
 
 /// A virtio-fs device exporting exactly one canonical host directory.
 pub struct VirtioFs {
-    /// The mount tag, zero-padded, which the configuration space holds.
-    tag: [u8; TAG_LEN],
+    /// The configuration space, with the mount tag and one request queue.
+    config: Vec<u8>,
     /// The state the device shares with the vCPUs that serve its requests and
     /// with its worker.
     shared: Arc<Shared>,
@@ -546,10 +543,8 @@ impl VirtioFs {
                 "virtio-fs tag must be 1..=36 bytes and contain no NUL",
             ));
         }
-        let mut padded = [0u8; TAG_LEN];
-        padded[..bytes.len()].copy_from_slice(bytes);
         Ok(Self {
-            tag: padded,
+            config: config_space::encode(tag, 1),
             // One wake serves both queues, since the worker serves them in one
             // pass.
             shared: Arc::new(Shared::new(1)?),
@@ -592,12 +587,8 @@ impl virtio::Device for VirtioFs {
         &[QUEUE_MAX_SIZE; NUM_QUEUES]
     }
 
-    // The configuration space holds the tag and the request queue count, 1.
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        let mut config = [0u8; CONFIG_LEN];
-        config[..TAG_LEN].copy_from_slice(&self.tag);
-        config[TAG_LEN..].copy_from_slice(&1u32.to_le_bytes());
-        read_config_bytes(&config, offset, data);
+        read_config_bytes(&self.config, offset, data);
     }
 
     // The worker begins the session of the new activation without waiting for
