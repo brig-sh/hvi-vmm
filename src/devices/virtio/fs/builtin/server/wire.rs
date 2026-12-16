@@ -63,10 +63,6 @@ pub(super) fn error_response(unique: u64, errno: i32) -> Vec<u8> {
     out
 }
 
-pub(super) fn align8(value: usize) -> usize {
-    (value + 7) & !7
-}
-
 pub(super) fn get_u32(input: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
         input.get(offset..offset + 4)?.try_into().ok()?,

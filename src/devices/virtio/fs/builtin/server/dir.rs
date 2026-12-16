@@ -26,13 +26,13 @@ pub(super) struct Handle {
     /// keep open after the handle is released.
     pub(super) file: Arc<File>,
     /// The entries of the directory, read when the handle was opened.
-    entries: Vec<DirEntryInfo>,
+    entries: Vec<DirEntry>,
 }
 
 /// The listing a readdir with fh 0 pages through, with whatever a readahead
 /// worker prepared for its entries.
 pub(super) struct Fh0Listing {
-    entries: Vec<DirEntryInfo>,
+    entries: Vec<DirEntry>,
     /// Stat and stored guest attribute of `entries[i + 2]`, when the
     /// listing came from [`Readahead`]. Empty otherwise.
     prepared: Vec<(Stat, Option<GuestAttr>)>,
@@ -62,14 +62,14 @@ impl Server {
     /// `listing` is the request's handle and offset, and `None` for any other
     /// request. Only a request that begins a listing with no handle takes a
     /// wait. A directory the guest bound a socket in has none; see
-    /// `fh0_listing_for`.
+    /// `fh0_listing`.
     pub(super) fn listing_in_flight(
         &self,
         node: u64,
         listing: Option<(u64, u64)>,
     ) -> Option<ListingWait> {
         let (fh, offset) = listing?;
-        if fh != 0 || !self.readahead_enabled() {
+        if fh != 0 || !self.is_readahead_enabled() {
             return None;
         }
         if offset != 0 && self.fh0_listings.contains_key(&node) {
@@ -92,8 +92,8 @@ impl Server {
     /// descriptor the cache holds and not through the path. That also leaves
     /// the descriptor cached for the lookups the guest makes against the
     /// entries afterwards.
-    fn dir_entries(&mut self, path: &Path) -> Result<Vec<DirEntryInfo>, i32> {
-        let relative = self.relative_of_path(path)?;
+    fn dir_entries(&mut self, path: &Path) -> Result<Vec<DirEntry>, i32> {
+        let relative = self.relative_path(path)?;
         let entries = host::read_dir_at(self.dir_fd_owned(&relative)?)?;
         Ok(self.assemble_entries(path, entries))
     }
@@ -103,7 +103,7 @@ impl Server {
     ///
     /// Separate from the read so that a readahead worker, which reads the
     /// directory on its own thread, produces the same listing this does.
-    fn assemble_entries(&self, path: &Path, mut entries: Vec<DirEntryInfo>) -> Vec<DirEntryInfo> {
+    fn assemble_entries(&self, path: &Path, mut entries: Vec<DirEntry>) -> Vec<DirEntry> {
         // Sockets this device holds are in no host directory, so they are
         // added here rather than found by `read_dir`. Doing it while the
         // handle is built means the listing is a snapshot like every other
@@ -113,7 +113,7 @@ impl Server {
                 continue;
             }
             if let Some(name) = socket_path.file_name() {
-                entries.push(DirEntryInfo {
+                entries.push(DirEntry {
                     name: name.to_owned(),
                     ino: socket.ino,
                     dtype: 0,
@@ -123,7 +123,7 @@ impl Server {
         entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
         entries.insert(
             0,
-            DirEntryInfo {
+            DirEntry {
                 name: OsString::from_vec(b"..".to_vec()),
                 ino: 0,
                 dtype: 0,
@@ -131,7 +131,7 @@ impl Server {
         );
         entries.insert(
             0,
-            DirEntryInfo {
+            DirEntry {
                 name: OsString::from_vec(b".".to_vec()),
                 ino: 0,
                 dtype: 0,
@@ -142,7 +142,7 @@ impl Server {
 
     /// Returns whether READDIRPLUS may serve a prepared listing. A share
     /// with no caching answers every request from the host as it is.
-    pub(super) fn readahead_enabled(&self) -> bool {
+    pub(super) fn is_readahead_enabled(&self) -> bool {
         self.cache_policy != CachePolicy::None
     }
 
@@ -158,7 +158,7 @@ impl Server {
     /// A stat sent just inside the timeout is then cached for another one,
     /// so the guest can hold a prepared stat up to about twice the timeout
     /// old: 10 s on a writable share and 120 s on a read-only one.
-    fn prepared_is_fresh(&self, at: std::time::Duration) -> bool {
+    fn is_prepared_fresh(&self, at: std::time::Duration) -> bool {
         host::continuous_time().saturating_sub(at)
             < std::time::Duration::from_secs(self.cache_seconds())
     }
@@ -167,27 +167,27 @@ impl Server {
     ///
     /// A prepared listing is used when the directory has not changed since it
     /// was read. Its stats go with it only while they are fresh; see
-    /// [`Self::prepared_is_fresh`].
-    fn fh0_listing_for(&mut self, dir: &Path, plus: bool) -> Result<Fh0Listing, i32> {
+    /// [`Self::is_prepared_fresh`].
+    fn fh0_listing(&mut self, dir: &Path, plus: bool) -> Result<Fh0Listing, i32> {
         // A directory this device holds a socket under is listed the plain
         // way: the prepared entries are host entries in name order, and
         // the socket would have to be merged in.
-        if plus && self.readahead_enabled() && !self.has_socket(dir) {
+        if plus && self.is_readahead_enabled() && !self.has_socket(dir) {
             if let Some(prepared) = self.readahead.take(dir) {
                 // `readdir` left the directory's descriptor cached, so this is
                 // an fstat and no walk from the root.
-                let relative = self.relative_of_path(dir)?;
+                let relative = self.relative_path(dir)?;
                 let dir_meta = Stat::of_fd(self.dir_fd(&relative)?)?;
                 if (dir_meta.ctime(), dir_meta.ctime_nsec()) == prepared.ctime {
                     // The names hold for as long as the change time does. A
                     // stale listing keeps them, which saves reading the
                     // directory again, and its pages stat the entries afresh.
-                    let fresh = self.prepared_is_fresh(prepared.read_at);
+                    let fresh = self.is_prepared_fresh(prepared.read_at);
                     self.readahead.count(fresh);
                     let mut entries = Vec::with_capacity(prepared.entries.len() + 2);
                     let mut attrs = Vec::with_capacity(prepared.entries.len());
                     for name in [b".".as_slice(), b"..".as_slice()] {
-                        entries.push(DirEntryInfo {
+                        entries.push(DirEntry {
                             name: OsString::from_vec(name.to_vec()),
                             ino: 0,
                             dtype: 0,
@@ -217,7 +217,7 @@ impl Server {
 
     /// Opens the directory at `path` and returns its handle.
     pub(super) fn insert_dir_handle(&mut self, path: &Path) -> Result<u64, i32> {
-        let relative = self.relative_of_path(path)?;
+        let relative = self.relative_path(path)?;
         // A second descriptor, because `fdopendir` takes the one it lists
         // over and this handle keeps its own for FSYNCDIR.
         let file = File::from(self.dir_fd_owned(&relative)?);
@@ -230,7 +230,7 @@ impl Server {
                 entries,
             },
         );
-        self.note_handle_peak();
+        self.record_handle_peak();
         Ok(fh)
     }
 
@@ -268,7 +268,7 @@ impl Server {
         // is also the only index `stat_listed` reads it for, so the pages
         // that skip the stat never ask for what they did not take.
         let parent_meta = if offset <= 1 {
-            Some(self.stat_in_export(&parent_path)?)
+            Some(self.stat_path(&parent_path)?)
         } else {
             None
         };
@@ -300,22 +300,22 @@ impl Server {
         // call is what made a paginated listing of a large directory
         // quadratic: this makes each call's copy independent of directory
         // size.
-        let min_record = align8((if plus { 128 } else { 0 }) + 24 + 1);
+        let min_record = usize::next_multiple_of((if plus { 128 } else { 0 }) + 24 + 1, 8);
         let max_entries = limit / min_record + 1;
         // fh 0 is never a real handle (they start at 1): the guest has
         // stopped sending OPENDIR, so the listing is read here.
         let mut fh0_len = None;
-        let batch: Vec<(usize, DirEntryInfo)> = if fh == 0 {
+        let batch: Vec<(usize, DirEntry)> = if fh == 0 {
             let reuse = offset != 0 && self.fh0_listings.contains_key(&node);
             if !reuse {
-                let listing = self.fh0_listing_for(&dir, plus)?;
+                let listing = self.fh0_listing(&dir, plus)?;
                 self.fh0_listings.insert(node, listing);
                 self.fh0_finished.remove(&node);
             }
             if let Some(pos) = self.fh0_order.iter().position(|&n| n == node) {
                 self.fh0_order.remove(pos);
             }
-            self.make_room_for_fh0_listing();
+            self.evict_fh0_listings();
             self.fh0_order.push_back(node);
             fh0_len = self
                 .fh0_listings
@@ -328,7 +328,7 @@ impl Server {
                 .fh0_listings
                 .get(&node)
                 .and_then(|listing| listing.prepared_at)
-                .is_some_and(|at| !self.prepared_is_fresh(at));
+                .is_some_and(|at| !self.is_prepared_fresh(at));
             if stale {
                 if let Some(listing) = self.fh0_listings.get_mut(&node) {
                     listing.prepared.clear();
@@ -369,7 +369,7 @@ impl Server {
                 .any(|(idx, entry)| *idx <= 1 || entry.dtype == DT_UNKNOWN)
         {
             if fh == 0 {
-                let relative = self.relative_of_path(&dir)?;
+                let relative = self.relative_path(&dir)?;
                 Some(self.dir_fd_owned(&relative)?)
             } else {
                 let handle = self.dir_handles.get(&fh).ok_or(EBADF)?;
@@ -394,7 +394,7 @@ impl Server {
         let names_a_subdirectory = batch
             .iter()
             .any(|(idx, entry)| *idx > 1 && entry.dtype == DT_DIR);
-        if plus && names_a_subdirectory && self.readahead_enabled() {
+        if plus && names_a_subdirectory && self.is_readahead_enabled() {
             let parent = listing
                 .as_ref()
                 .and_then(|listing| host::dup_cloexec(listing.as_fd()).ok())
@@ -425,7 +425,7 @@ impl Server {
                 dir.join(&entry.name)
             };
             let name = entry.name.as_bytes();
-            let record_len = align8((if plus { 128 } else { 0 }) + 24 + name.len());
+            let record_len = ((if plus { 128 } else { 0 }) + 24 + name.len()).next_multiple_of(8);
             if out.len() + record_len > limit {
                 full = true;
                 break;
@@ -441,14 +441,14 @@ impl Server {
                 };
                 if let Some(socket) = socket {
                     let entry_node = self.socket_node_id(&path, socket.ino);
-                    self.remember_lookup(entry_node);
+                    self.record_lookup(entry_node);
                     out.extend_from_slice(&attr::socket_entry_out(entry_node, socket));
                     put_u64(&mut out, entry_node);
                     put_u64(&mut out, (idx + 1) as u64);
                     put_u32(&mut out, name.len() as u32);
                     put_u32(&mut out, DT_SOCK);
                     out.extend_from_slice(name);
-                    out.resize(align8(out.len()), 0);
+                    out.resize(out.len().next_multiple_of(8), 0);
                     continue;
                 }
                 // READDIRPLUS always needs full attributes, so the d_type
@@ -499,7 +499,7 @@ impl Server {
                 // same reason. An explicit LOOKUP of `.` or `..` does go
                 // through `fuse_iget` and is still counted, in `lookup`.
                 if idx > 1 {
-                    self.remember_lookup(entry_node);
+                    self.record_lookup(entry_node);
                 }
                 out.extend_from_slice(&self.entry_out(entry_node, &path, &meta));
                 put_u64(&mut out, entry_node);
@@ -543,7 +543,7 @@ impl Server {
                 put_u32(&mut out, dtype);
             }
             out.extend_from_slice(name);
-            out.resize(align8(out.len()), 0);
+            out.resize(out.len().next_multiple_of(8), 0);
         }
         if fh0_len.is_some_and(|len| !full && batch_end >= len) {
             self.fh0_finished.insert(node);
@@ -559,7 +559,7 @@ impl Server {
     /// offsets that index the evicted listing. A reader that descends into
     /// the subdirectories of one page reads a listing for each before it asks
     /// for the next page, and one page can name more than the cap.
-    fn make_room_for_fh0_listing(&mut self) {
+    fn evict_fh0_listings(&mut self) {
         while self.fh0_order.len() >= FH0_LISTINGS_MAX {
             let pos = self
                 .fh0_order
@@ -584,20 +584,11 @@ impl Server {
         }
     }
 
-    /// Drops any cached descriptor for an absolute path inside the export,
-    /// and for everything beneath it.
+    /// Drops the cached descriptors that a mutation of `path` makes stale.
     ///
     /// Called wherever a mutation makes a path refer to something else, which
     /// is every removal and every rename. Creating is not one of those: a name
     /// that did not exist cannot have been cached.
-    fn invalidate_dirs(&mut self, path: &Path) {
-        if let Ok(relative) = path.strip_prefix(&self.root) {
-            let relative = relative.to_owned();
-            self.dirs.forget_subtree(&relative);
-        }
-    }
-
-    /// Drops any cached descriptor for a path known not to be a directory.
     ///
     /// Only a directory can have cached descriptors beneath it, so only a
     /// directory needs the subtree scan -- and that scan looks at every entry
@@ -606,19 +597,14 @@ impl Server {
     /// lookup settles. Dropping that name rather than skipping the call keeps
     /// an entry left over from when the path was a directory from outliving
     /// the mutation.
-    fn invalidate_dir_entry(&mut self, path: &Path) {
-        if let Ok(relative) = path.strip_prefix(&self.root) {
-            let relative = relative.to_owned();
-            self.dirs.forget(&relative);
-        }
-    }
-
-    /// Drops what a mutation of `path` invalidates, by what it is.
-    pub(super) fn invalidate_dirs_by_type(&mut self, path: &Path, is_dir: bool) {
+    pub(super) fn invalidate_path(&mut self, path: &Path, is_dir: bool) {
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return;
+        };
         if is_dir {
-            self.invalidate_dirs(path);
+            self.dirs.forget_subtree(relative);
         } else {
-            self.invalidate_dir_entry(path);
+            self.dirs.forget(relative);
         }
     }
 }
@@ -769,7 +755,7 @@ mod tests {
             let namelen = get_u32(payload, pos + 16).unwrap() as usize;
             let dtype = get_u32(payload, pos + 20).unwrap();
             let name = String::from_utf8(payload[pos + 24..pos + 24 + namelen].to_vec()).unwrap();
-            pos += align8(24 + namelen);
+            pos += (24 + namelen).next_multiple_of(8);
             entries.push((if plus { node } else { ino }, off, dtype, name, mode));
         }
         entries
@@ -1095,7 +1081,7 @@ mod tests {
             if name == b"fifo" {
                 fifo_type = Some(dtype);
             }
-            pos += align8(24 + namelen);
+            pos += (24 + namelen).next_multiple_of(8);
         }
         assert_eq!(fifo_type, Some(DT_FIFO), "the FIFO's type byte");
 

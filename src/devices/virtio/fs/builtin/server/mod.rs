@@ -79,7 +79,7 @@ mod wire;
 // The modules of the server import each other through this one.
 use attr::GuestAttr;
 pub use attr::GuestIds;
-use descriptor::ExportDescriptors;
+use descriptor::Usage;
 pub(crate) use descriptor::UNBUDGETED_DESCRIPTORS;
 use dir::Fh0Listing;
 use dir_cache::DirCache;
@@ -89,12 +89,12 @@ use file::HandleAttrs;
 pub use fuse::opcode_name;
 use fuse::*;
 pub(crate) use host::{sync_volume, FSIOC_SYNC_VOLUME};
-use host::{DirEntryInfo, LockCall, Stat};
+use host::{DirEntry, LockCall, Stat};
 use node::{Node, SocketNode};
 use readahead::{ListingWait, Readahead};
 use slow::Truncation;
 use wire::{
-    align8, error_response, get_u32, get_u64, put_i32, put_i64, put_u16, put_u32, put_u64,
+    error_response, get_u32, get_u64, put_i32, put_i64, put_u16, put_u32, put_u64,
     success_response, write_direct_out_header,
 };
 
@@ -178,7 +178,7 @@ pub struct Server {
     /// open at once. Each is read once and kept across the guest's own changes,
     /// as a handle's snapshot is, so the offsets the guest holds stay valid.
     /// There are at most [`dir::FH0_LISTINGS_MAX`]; see
-    /// [`Self::make_room_for_fh0_listing`] for which one goes.
+    /// [`Self::evict_fh0_listings`] for which one goes.
     fh0_listings: HashMap<u64, Fh0Listing>,
     /// The nodes in `fh0_listings`, least recently read first.
     fh0_order: VecDeque<u64>,
@@ -190,7 +190,7 @@ pub struct Server {
     next_handle: u64,
     /// What this export holds, as the VM's other exports see it, with its
     /// parked descriptors.
-    own: Arc<ExportDescriptors>,
+    own: Arc<Usage>,
     /// The budget this export draws on with the VM's other exports.
     ///
     /// Each OPEN, CREATE and TMPFILE holds a host `File` in `handles`, released
@@ -257,8 +257,8 @@ pub struct Server {
     /// host and one that skips it both answer success -- so without a counter
     /// a test cannot tell a working guard from one that never fires.
     host_syncs: AtomicU64,
-    /// SETLKW requests waiting for a lock another holder has, oldest first.
-    /// See [`lock::Waiter`].
+    /// SETLKW requests waiting for a lock another holder has, oldest first. See
+    /// [`lock::Waiter`].
     lock_waiters: Vec<lock::Waiter>,
     /// The `(dev, ino)` of the file that the slow request in progress writes
     /// with the server unlocked, or `None` when no slow request writes a file.
@@ -362,9 +362,7 @@ impl Server {
         );
         let mut inode_ids = HashMap::new();
         inode_ids.insert((root_meta.dev(), root_meta.ino()), FUSE_ROOT_ID);
-        let own = Arc::new(ExportDescriptors::new(descriptor::parked_limit(
-            budget.limit(),
-        )));
+        let own = Arc::new(Usage::new(descriptor::parked_limit(budget.limit())));
         budget.register(Arc::clone(&own));
         Ok(Self {
             root,
@@ -452,7 +450,7 @@ impl Server {
     /// Separate from `count_op` because a request is counted when it arrives
     /// and timed when it leaves, and the two points are not in the same
     /// function for every opcode.
-    fn note_op_time(&self, opcode: u32, start: std::time::Instant) {
+    fn record_op_time(&self, opcode: u32, start: std::time::Instant) {
         if let Some(slot) = self.op_nanos.get(opcode as usize) {
             slot.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -469,7 +467,7 @@ impl Server {
     pub(crate) fn readahead_workers(
         &self,
     ) -> (Vec<impl FnOnce() + Send + 'static>, readahead::Stop) {
-        let workers = if self.readahead_enabled() {
+        let workers = if self.is_readahead_enabled() {
             self.readahead.workers()
         } else {
             Vec::new()
@@ -482,11 +480,11 @@ impl Server {
         self.readahead.stats()
     }
 
-    fn note_zero_copy_read(&self) {
+    fn record_zero_copy_read(&self) {
         self.zero_copy_reads.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn note_zero_copy_write(&self) {
+    fn record_zero_copy_write(&self) {
         self.zero_copy_writes.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -692,7 +690,7 @@ pub(super) mod testing {
             while pos + 152 <= out.len() {
                 last = get_u64(&out, pos + 128 + 8).unwrap();
                 let namelen = get_u32(&out, pos + 128 + 16).unwrap() as usize;
-                pos += align8(128 + 24 + namelen);
+                pos += (128 + 24 + namelen).next_multiple_of(8);
             }
             if last == offset {
                 break;
@@ -1392,7 +1390,7 @@ mod tests {
     // Everything above this point exercises `handle_fuse` with no guest memory,
     // which is the buffered path. These tests go through the device's `notify`
     // and the worker's serving instead, so the READ/WRITE direct path in
-    // `handle_fuse_desc` is what runs.
+    // `dispatch` is what runs.
 
     #[test]
     fn published_chain_is_served_by_the_worker_and_raises_the_interrupt() {

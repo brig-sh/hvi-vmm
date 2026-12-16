@@ -180,14 +180,14 @@ impl Server {
         let host_mode = host::creation_mode(mode, false);
         // A file this open makes is not the one a slow request writes.
         let file = {
-            let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
+            let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
             host::open_file_at(dirfd, &name, truncation.host_flags(flags), true, host_mode)?
         };
         if truncation == Truncation::ByDescriptor && !self.try_truncate(&file)? {
             return Err(self.defer_current());
         }
         {
-            let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
+            let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
             attr::initialize_guest_metadata(dirfd, &name, mode, context)?;
         }
         if open_flags & FUSE_OPEN_KILL_SUIDGID != 0 {
@@ -195,7 +195,7 @@ impl Server {
         }
         let meta = Stat::of_file(&file)?;
         let node = self.node_for(path.clone(), &meta);
-        self.remember_lookup(node);
+        self.record_lookup(node);
         let mut out = self.entry_out(node, &path, &meta);
         let attrs = HandleAttrs::of(&meta);
         let writable = flags & LINUX_O_ACCMODE != 0;
@@ -241,7 +241,7 @@ impl Server {
         // `insert_dir_handle` resolves the directory anyway. OPEN does not,
         // because the descriptor below answers the same question for less.
         if directory {
-            let meta = self.stat_in_export(&path)?;
+            let meta = self.stat_path(&path)?;
             if !meta.is_dir() {
                 return Err(ENOTDIR);
             }
@@ -250,7 +250,7 @@ impl Server {
         // the guest opens it again: it moves from `parked` to a handle. Taking
         // it before the gate below is what keeps a working set larger than the
         // budget from spending the caches on every open.
-        let reused = if !directory && self.may_reuse_descriptor(flags, open_flags) {
+        let reused = if !directory && self.can_reuse_descriptor(flags, open_flags) {
             self.take_parked(node, flags)
         } else {
             None
@@ -258,7 +258,7 @@ impl Server {
         let fh = if directory {
             // Marked as used, so making room does not close the directory about
             // to be opened.
-            let relative = self.relative_of_path(&path)?;
+            let relative = self.relative_path(&path)?;
             self.dirs.touch(&relative);
             self.try_reserve_descriptor()?;
             self.insert_dir_handle(&path)?
@@ -284,7 +284,7 @@ impl Server {
                     reused
                 }
                 None => {
-                    let relative = self.relative_of(node)?;
+                    let relative = self.node_relative_path(node)?;
                     let (parent, name) = host::split_entry(&relative)?;
                     // Making room for the open, or for its directory in the
                     // cache, can close a descriptor kept for speed, which can
@@ -326,7 +326,7 @@ impl Server {
             }
             // The access mode, like CREATE above and the orphan path below.
             // O_TRUNC and KILL_SUIDGID need write access to do their work but
-            // are not a request for it, and `handle_of_node` prefers a handle
+            // are not a request for it, and `node_handle` prefers a handle
             // flagged writable -- so a read-only handle marked this way is
             // chosen over a genuinely writable one and then fails at the host
             // descriptor.
@@ -372,7 +372,7 @@ impl Server {
         let writable = flags & LINUX_O_ACCMODE != 0;
         let wants_write =
             writable || flags & LINUX_O_TRUNC != 0 || open_flags & FUSE_OPEN_KILL_SUIDGID != 0;
-        let (fh, handle) = self.handle_of_node(node).ok_or(ENOENT)?;
+        let (fh, handle) = self.node_handle(node).ok_or(ENOENT)?;
         if wants_write && !handle.writable {
             return Err(EACCES);
         }
@@ -438,16 +438,15 @@ impl Server {
             // stateless backend and is useful for pre-open protocol tests.
             //
             // It opens through the export's descriptors, like every other
-            // opener here (#30). The kernel resolves a cached path string, so
-            // a guest that replaces a parent directory with a symlink steers
-            // that resolution wherever the symlink points. A descriptor walk
-            // chooses every hop itself.
-            // `entry_at` has no final component to give for the root, and a
-            // READ of it is a READ of a directory either way.
+            // opener here (#30). The kernel resolves a cached path string, so a
+            // guest that replaces a parent directory with a symlink steers that
+            // resolution wherever the symlink points. A descriptor walk chooses
+            // every hop itself. `node_entry` has no final component to give for
+            // the root, and a READ of it is a READ of a directory either way.
             if node == FUSE_ROOT_ID {
                 return Err(EISDIR);
             }
-            let (dirfd, name) = self.entry_at(node)?;
+            let (dirfd, name) = self.node_entry(node)?;
             let meta = Stat::at(dirfd, &name)?;
             if !meta.is_file() {
                 return Err(if meta.is_dir() { EISDIR } else { EINVAL });
@@ -540,7 +539,7 @@ impl Server {
                 )))
             }
         };
-        self.note_zero_copy_read();
+        self.record_zero_copy_read();
         match write_direct_out_header(mem, output, unique, (OUT_HEADER_LEN + n) as u32) {
             Ok(()) => Some(Reply::Direct(OUT_HEADER_LEN + n)),
             Err(_) => Some(Reply::Buffered(error_response(unique, EIO))),
@@ -613,7 +612,7 @@ impl Server {
                 )))
             }
         };
-        self.note_zero_copy_write();
+        self.record_zero_copy_write();
         if write_flags & FUSE_WRITE_KILL_SUIDGID != 0 {
             if let Some(handle) = self.handles.get(&fh) {
                 if let Err(errno) = attr::clear_suid_sgid(&handle.path, &handle.file, self.ids) {
@@ -702,11 +701,11 @@ impl Server {
         let Some(path) = handle.temporary() else {
             return Ok(());
         };
-        let relative = self.relative_of_path(&path)?;
+        let relative = self.relative_path(&path)?;
         // The name can have moved out from under the handle, which is the
         // guest's own doing and not something it can act on: RELEASE answers
         // for the descriptor, and the removal is this device's tidying.
-        let (dirfd, name) = match self.at_relative_uncached(&relative) {
+        let (dirfd, name) = match self.path_entry_uncached(&relative) {
             Ok(entry) => entry,
             Err(ENOENT) | Err(ENOTDIR) => return Ok(()),
             Err(err) => return Err(err),
@@ -778,7 +777,7 @@ impl Server {
         self.next_tmpfile = self.next_tmpfile.saturating_add(1).max(1);
         let path = parent_path.join(format!(".hvi-tmp-{}-{id}", std::process::id()));
         let file = {
-            let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
+            let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
             host::open_file_at(
                 dirfd,
                 &name,
@@ -788,12 +787,12 @@ impl Server {
             )?
         };
         {
-            let (dirfd, name) = self.at_relative(&self.relative_of_path(&path)?)?;
+            let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
             attr::initialize_guest_metadata(dirfd, &name, mode, context)?;
         }
         let meta = Stat::of_file(&file)?;
         let node = self.node_for(path.clone(), &meta);
-        self.remember_lookup(node);
+        self.record_lookup(node);
         let mut out = self.entry_out(node, &path, &meta);
         let attrs = HandleAttrs::of(&meta);
         let handle = Handle {
@@ -1115,7 +1114,7 @@ mod tests {
     // O_TRUNC and KILL_SUIDGID need write access to do their work, but an open
     // carrying them is not a request for write access. Marking the handle
     // writable used to be inert, because the host descriptor carried the real
-    // mode -- until `handle_of_node` began preferring a writable handle, which
+    // mode -- until `node_handle` began preferring a writable handle, which
     // made the mismarked one the preferred answer and then failed on it.
     #[test]
     fn a_read_only_open_with_o_trunc_is_not_a_writable_handle() {

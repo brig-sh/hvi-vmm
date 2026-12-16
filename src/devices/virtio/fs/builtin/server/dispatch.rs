@@ -238,7 +238,7 @@ impl Server {
         request: Request,
     ) -> Outcome {
         let max_out: usize = request.output.iter().map(|(_, len)| *len as usize).sum();
-        let reply = self.handle_fuse_desc(
+        let reply = self.dispatch(
             mem,
             &request.input,
             &request.output,
@@ -317,14 +317,15 @@ impl Server {
     /// Descriptor-aware dispatch, called from `serve_ready`. Every opcode other
     /// than READ/WRITE, and any READ/WRITE that does not fit the direct path,
     /// ends up here gathered into one request buffer, which is handed to
-    /// `handle`. `opcode` is the one [`Request::parse`] read. The header is
-    /// read from guest RAM again here, and the guest may have changed it since.
+    /// `dispatch_buffered`. `opcode` is the one [`Request::parse`] read. The
+    /// header is read from guest RAM again here, and the guest may have changed
+    /// it since.
     ///
     /// Only READ and WRITE ever take the direct path below, and only when
     /// the shape is exactly what they need (a real file handle, descriptor
     /// counts under `IOV_MAX`, the declared size matching what the
     /// descriptors actually carry).
-    pub(super) fn handle_fuse_desc(
+    pub(super) fn dispatch(
         &mut self,
         mem: &GuestRam,
         input: &[(u64, u32)],
@@ -351,10 +352,10 @@ impl Server {
         };
         if let Some(reply) = direct {
             // READ and WRITE leave through the direct descriptor path, which
-            // returns before `handle`, so they are recorded here. They are the
-            // two opcodes a data workload is mostly made of.
+            // returns before `dispatch_buffered`, so they are recorded here.
+            // They are the two opcodes a data workload is mostly made of.
             self.count_op(opcode);
-            self.note_op_time(opcode, direct_start);
+            self.record_op_time(opcode, direct_start);
             return reply;
         }
 
@@ -365,10 +366,10 @@ impl Server {
             // the report accounts for the request. A header that could not be
             // gathered at all, above, has no opcode to attribute it to.
             self.count_op(opcode);
-            self.note_op_time(opcode, direct_start);
+            self.record_op_time(opcode, direct_start);
             return Reply::Buffered(error_response(unique, EIO));
         }
-        self.handle(&request, max_out, opcode, slow)
+        self.dispatch_buffered(&request, max_out, opcode, slow)
     }
 
     /// Returns the reply to the request `raw`, served to its end.
@@ -392,7 +393,7 @@ impl Server {
             wait.wait();
         }
         let slow = slow::Kind::of(opcode, get_u32(raw, IN_HEADER_LEN + 24));
-        match self.handle(raw, max_out, opcode, slow) {
+        match self.dispatch_buffered(raw, max_out, opcode, slow) {
             Reply::Buffered(reply) => reply,
             Reply::Direct(_) => unreachable!("a request in a buffer gets its reply in a buffer"),
             Reply::Deferred => {
@@ -432,7 +433,7 @@ impl Server {
     /// it has. A request with slow work is prepared and returns as
     /// [`Reply::Slow`], and one that its handler deferred returns as
     /// [`Reply::Deferred`]. `max_out` is the room the guest left for the reply.
-    fn handle(
+    fn dispatch_buffered(
         &mut self,
         raw: &[u8],
         max_out: usize,
@@ -452,7 +453,7 @@ impl Server {
         };
         if declared < IN_HEADER_LEN || declared > raw.len() {
             self.count_op(opcode);
-            self.note_op_time(opcode, op_start);
+            self.record_op_time(opcode, op_start);
             return Reply::Buffered(error_response(unique, EINVAL));
         }
         let payload = &raw[IN_HEADER_LEN..declared];
@@ -474,7 +475,7 @@ impl Server {
         };
         if no_reply {
             self.count_op(opcode);
-            self.note_op_time(opcode, op_start);
+            self.record_op_time(opcode, op_start);
             return Reply::Buffered(Vec::new());
         }
         // The guest can rename a path between two requests, so a walk left in
@@ -490,7 +491,7 @@ impl Server {
             }
             Some(Ok(Err(payload))) => Ok(payload),
             Some(Err(errno)) => Err(errno),
-            None => self.handle_request(opcode, nodeid, payload, max_out, unique, request_context),
+            None => self.call_handler(opcode, nodeid, payload, max_out, unique, request_context),
         };
         // The budget's own ENFILE comes from `try_reserve_descriptor`, which
         // has already closed everything `shrink_caches` could, so the shrink
@@ -512,7 +513,7 @@ impl Server {
                 work,
             };
         }
-        self.note_op_time(opcode, op_start);
+        self.record_op_time(opcode, op_start);
         if self.lock_to_park.is_some() {
             // A SETLKW on a held lock: answered from `retry_lock_waiters`
             // once the lock is free, so there is no reply yet.
@@ -525,7 +526,7 @@ impl Server {
     }
 
     /// Returns the reply payload or errno of a request that has no slow work.
-    fn handle_request(
+    fn call_handler(
         &mut self,
         opcode: u32,
         nodeid: u64,

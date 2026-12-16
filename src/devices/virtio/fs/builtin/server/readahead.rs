@@ -71,7 +71,7 @@ impl ListingWait {
 
 /// One host entry a readahead worker prepared.
 pub(super) struct PreparedEntry {
-    pub(super) info: DirEntryInfo,
+    pub(super) info: DirEntry,
     pub(super) meta: Stat,
     pub(super) guest: Option<GuestAttr>,
 }
@@ -81,8 +81,8 @@ pub(super) struct PreparedEntry {
 pub(super) struct PreparedDir {
     pub(super) ctime: (i64, i64),
     /// When the worker read the listing, on [`host::continuous_time`]. The
-    /// directory's change time does not move when a child's contents change,
-    /// so the age is what bounds how stale a prepared stat can be.
+    /// directory's change time does not move when a child's contents change, so
+    /// the age is what bounds how stale a prepared stat can be.
     pub(super) read_at: std::time::Duration,
     pub(super) entries: Vec<PreparedEntry>,
 }
@@ -97,8 +97,8 @@ pub(super) struct Shared {
     done: std::sync::Condvar,
     posted: AtomicU64,
     completed: AtomicU64,
-    /// Set with `State::stopped`, for a worker in the middle of a
-    /// directory to read without the lock.
+    /// Set with `State::stopped`, for a worker in the middle of a directory to
+    /// read without the lock.
     stopping: AtomicBool,
 }
 
@@ -280,19 +280,18 @@ impl State {
 /// Prepares directory listings on worker threads ahead of the READDIRPLUS
 /// that asks for them.
 ///
-/// A tree walk lists a directory, then each subdirectory it found. The
-/// serving thread sends those subdirectories here while it answers for the
-/// parent. A worker stats every entry of a directory and reads its stored
-/// guest attribute, then requests the subdirectories it found, so the
-/// workers walk ahead of the guest. At most [`READAHEAD_MAX_QUEUED`]
-/// directories wait to be prepared and [`READAHEAD_MAX_DIRS`] prepared
-/// listings wait to be taken. A prepared listing is used once, and only when
-/// the directory's change time still matches, so a host-side create, unlink
-/// or rename in between discards it. Its stats are served only while they
-/// are younger than the share's attribute timeout; see
-/// [`Server::prepared_is_fresh`]. Every request that changes the share clears
-/// the cache and bumps the generation, and a worker drops a listing it began
-/// under an older generation.
+/// A tree walk lists a directory, then each subdirectory it found. The serving
+/// thread sends those subdirectories here while it answers for the parent. A
+/// worker stats every entry of a directory and reads its stored guest
+/// attribute, then requests the subdirectories it found, so the workers walk
+/// ahead of the guest. At most [`READAHEAD_MAX_QUEUED`] directories wait to be
+/// prepared and [`READAHEAD_MAX_DIRS`] prepared listings wait to be taken. A
+/// prepared listing is used once, and only when the directory's change time
+/// still matches, so a host-side create, unlink or rename in between discards
+/// it. Its stats are served only while they are younger than the share's
+/// attribute timeout; see [`Server::is_prepared_fresh`]. Every request that
+/// changes the share clears the cache and bumps the generation, and a worker
+/// drops a listing it began under an older generation.
 pub(super) struct Readahead {
     state: Arc<Shared>,
     hits: AtomicU64,
@@ -592,7 +591,7 @@ mod tests {
         while pos + 152 <= out.len() {
             let namelen = get_u32(&out, pos + 128 + 16).unwrap() as usize;
             names.push(out[pos + 152..pos + 152 + namelen].to_vec());
-            pos += align8(128 + 24 + namelen);
+            pos += (128 + 24 + namelen).next_multiple_of(8);
         }
         names
     }
@@ -664,7 +663,7 @@ mod tests {
                 // fuse_entry_out: 40 bytes, then fuse_attr's ino and size.
                 return get_u64(&out, pos + 48);
             }
-            pos += align8(128 + 24 + namelen);
+            pos += (128 + 24 + namelen).next_multiple_of(8);
         }
         None
     }
@@ -732,7 +731,7 @@ mod tests {
         req.extend_from_slice(&write);
         req.extend_from_slice(&data);
         mem.write(in_buf, &req).unwrap();
-        let reply = dev.handle_fuse_desc(
+        let reply = dev.dispatch(
             &mem,
             &[(in_buf, req.len() as u32)],
             &[(out_buf, 24)],

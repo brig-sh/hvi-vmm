@@ -66,7 +66,7 @@ pub(super) enum LockCall {
 
 /// One directory entry captured at OPENDIR time.
 #[derive(Clone)]
-pub(super) struct DirEntryInfo {
+pub(super) struct DirEntry {
     pub(super) name: OsString,
     /// `d_ino` from the same dirent; free on both macOS and Linux, unlike a
     /// stat, so plain (non-plus) READDIR never needs one for the inode number
@@ -77,11 +77,6 @@ pub(super) struct DirEntryInfo {
     pub(super) dtype: u32,
 }
 
-/// Reads a symlink relative to a directory descriptor.
-///
-/// The buffer grows rather than trusting one `PATH_MAX`: `readlinkat`
-/// truncates silently when the target does not fit, and a truncated symlink
-/// target handed to a guest is a wrong answer rather than an error.
 /// A `stat` this device can obtain from a path *or* a descriptor.
 ///
 /// `std::fs::Metadata` is the obvious type for this and cannot be used:
@@ -591,6 +586,11 @@ fn record_host_op() {
 #[inline(always)]
 fn record_host_op() {}
 
+/// Reads a symlink relative to a directory descriptor.
+///
+/// The buffer grows rather than trusting one `PATH_MAX`: `readlinkat` truncates
+/// silently when the target does not fit, and a truncated symlink target handed
+/// to a guest is a wrong answer rather than an error.
 pub(super) fn readlinkat(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Vec<u8>, i32> {
     let mut size = 256usize;
     loop {
@@ -669,7 +669,7 @@ pub(super) fn stat_listed(
 ///
 /// A `readdir` failure ends the listing, which is what the `read_dir` form
 /// this replaced did with an entry it could not read.
-pub(super) fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntryInfo>, i32> {
+pub(super) fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntry>, i32> {
     record_host_op();
     // SAFETY: `fd` is an open directory descriptor this call owns.
     let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
@@ -716,7 +716,7 @@ pub(super) fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntryInfo>, i32> {
         if name == b"." || name == b".." {
             continue;
         }
-        entries.push(DirEntryInfo {
+        entries.push(DirEntry {
             name: OsString::from_vec(name),
             ino,
             // A whiteout, and anything a later host adds, is a stat's job.

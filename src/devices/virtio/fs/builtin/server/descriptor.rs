@@ -42,7 +42,7 @@ pub(crate) const UNBUDGETED_DESCRIPTORS: usize =
 /// consults the file's mode, owner and group; if all three still read the same
 /// and the name still leads to the same inode, the open the device is skipping
 /// would have succeeded and returned this descriptor.
-struct ParkedFd {
+struct Parked {
     file: File,
     /// The open flags this descriptor carries, masked to the ones that change
     /// what reads and writes through it do. A descriptor is reused only for an
@@ -67,7 +67,7 @@ struct ParkedFd {
 /// up no other export.
 struct ParkedCache {
     /// The parked descriptors, by node.
-    map: HashMap<u64, ParkedFd>,
+    map: HashMap<u64, Parked>,
     /// The park order, oldest first, which eviction takes from.
     ///
     /// Each entry carries the stamp it was pushed at, as `DirCache::lru` does.
@@ -125,7 +125,7 @@ impl ParkedCache {
         let tick = self.ticks;
         self.map.insert(
             node,
-            ParkedFd {
+            Parked {
                 file,
                 flags,
                 attrs,
@@ -146,11 +146,7 @@ impl ParkedCache {
     /// Takes the descriptor parked for `node` out of the cache, but only if
     /// `predicate` returns `true` for it.
     #[must_use]
-    fn take_if(
-        &mut self,
-        node: u64,
-        predicate: impl FnOnce(&ParkedFd) -> bool,
-    ) -> Option<ParkedFd> {
+    fn take_if(&mut self, node: u64, predicate: impl FnOnce(&Parked) -> bool) -> Option<Parked> {
         if !predicate(self.map.get(&node)?) {
             return None;
         }
@@ -239,7 +235,7 @@ impl Drop for ParkedGuard<'_> {
 }
 
 /// What one export holds, as the other exports of its VM see it.
-pub(super) struct ExportDescriptors {
+pub(super) struct Usage {
     /// The number of descriptors only this export can close.
     ///
     /// They are its open file and directory handles, its cached directories,
@@ -264,7 +260,7 @@ pub(super) struct ExportDescriptors {
     parked_evictions: AtomicU64,
 }
 
-impl ExportDescriptors {
+impl Usage {
     pub(super) fn new(parked_limit: usize) -> Self {
         Self {
             exclusive: AtomicUsize::new(0),
@@ -320,7 +316,7 @@ pub(crate) struct Budget {
     ///
     /// It is locked before an export's parked cache and never after one, so the
     /// order is always the same.
-    exports: Mutex<Vec<Arc<ExportDescriptors>>>,
+    exports: Mutex<Vec<Arc<Usage>>>,
     /// Whether the budget has refused a request, so that is logged once.
     refused: AtomicBool,
     /// The limit that bounds the budget.
@@ -360,11 +356,11 @@ impl Budget {
     }
 
     /// Locks the list of exports.
-    fn exports(&self) -> MutexGuard<'_, Vec<Arc<ExportDescriptors>>> {
+    fn exports(&self) -> MutexGuard<'_, Vec<Arc<Usage>>> {
         self.exports.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn register(&self, export: Arc<ExportDescriptors>) {
+    pub(super) fn register(&self, export: Arc<Usage>) {
         self.exports().push(export);
     }
 
@@ -387,7 +383,7 @@ impl Budget {
     /// that only it can close. Its own parked descriptors are closed first,
     /// then the other exports', one at a time and only while the budget is
     /// spent.
-    pub(super) fn reclaim(&self, own: &Arc<ExportDescriptors>, exclusive: usize) -> bool {
+    pub(super) fn reclaim(&self, own: &Arc<Usage>, exclusive: usize) -> bool {
         own.exclusive.store(exclusive, Ordering::Relaxed);
         while self.held_count() >= self.limit {
             let evicted = own.with_parked(ParkedCache::evict_one);
@@ -403,7 +399,7 @@ impl Budget {
     /// Returns whether it closed one. The export with the most parked gives one
     /// up first, so no export loses its whole cache before another has lost
     /// any.
-    fn evict_other(&self, own: &Arc<ExportDescriptors>) -> bool {
+    fn evict_other(&self, own: &Arc<Usage>) -> bool {
         let evicted = {
             let exports = self.exports();
             let others = || exports.iter().filter(|export| !Arc::ptr_eq(export, own));
@@ -519,7 +515,7 @@ impl Server {
     }
 
     /// Returns the number of descriptors only this export can close; see
-    /// [`ExportDescriptors::exclusive`].
+    /// [`Usage::exclusive`].
     pub(super) fn exclusive_count(&self) -> usize {
         self.open_handle_count() + self.dirs.held_count() + usize::from(self.claimed)
     }
@@ -566,7 +562,7 @@ impl Server {
     /// Records the high-water mark, so the stop report can name it. The issue
     /// asks for the measurement before the limit is tightened, and this is
     /// where the number comes from.
-    pub(super) fn note_handle_peak(&mut self) {
+    pub(super) fn record_handle_peak(&mut self) {
         self.peak_handles = self.peak_handles.max(self.open_handle_count());
     }
 
@@ -600,7 +596,7 @@ impl Server {
     /// is parked: that policy's contract is that the host is consulted for
     /// every request, and a descriptor opened a while ago is the opposite of
     /// that.
-    pub(super) fn may_reuse_descriptor(&self, flags: u32, open_flags: u32) -> bool {
+    pub(super) fn can_reuse_descriptor(&self, flags: u32, open_flags: u32) -> bool {
         self.cache_policy != CachePolicy::None
             && flags & LINUX_O_TRUNC == 0
             && open_flags & FUSE_OPEN_KILL_SUIDGID == 0
@@ -630,7 +626,7 @@ impl Server {
         // is closed rather than parked again. As for the type check in `open`,
         // the directory is resolved without taking room in the budget. It is
         // cached only for an open that is served, from the walk the check made.
-        let matched = self.relative_of(node).and_then(|relative| {
+        let matched = self.node_relative_path(node).and_then(|relative| {
             let (parent, name) = host::split_entry(&relative)?;
             let meta = Stat::at(self.dirs.dir_fd_uncached(parent)?, &name)?;
             if HandleAttrs::of(&meta) != parked.attrs {
@@ -710,7 +706,7 @@ impl Server {
         let node = handle.node;
         self.handles.insert(fh, handle);
         self.hold_node(node);
-        self.note_handle_peak();
+        self.record_handle_peak();
         fh
     }
 }
@@ -1239,9 +1235,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The exports of one VM draw on one budget; see `Budget` for why.
-    // An export that needs room takes it from what another keeps only for
-    // speed, and the VM as a whole never holds more than the budget.
+    // The exports of one VM draw on one budget; see `Budget` for why. An export
+    // that needs room takes it from what another keeps only for speed, and the
+    // VM as a whole never holds more than the budget.
     #[test]
     fn exports_draw_on_one_budget() {
         const LIMIT: usize = 8;
