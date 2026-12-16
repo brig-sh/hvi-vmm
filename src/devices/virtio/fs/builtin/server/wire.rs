@@ -23,8 +23,8 @@ use crate::memory::GuestRam;
 /// Writes a success `fuse_out_header` (`total_len`, error 0, `unique`)
 /// scattered across `output`'s leading `OUT_HEADER_LEN` bytes.
 ///
-/// `direct_buffers(..., OUT_HEADER_LEN, ...)` excludes those bytes, so this
-/// never overlaps the direct-path payload it is called after.
+/// `dispatch::direct_buffers(..., OUT_HEADER_LEN, ...)` excludes those bytes,
+/// so this never overlaps the direct-path payload it is called after.
 pub(super) fn write_direct_out_header(
     mem: &GuestRam,
     output: &[(u64, u32)],

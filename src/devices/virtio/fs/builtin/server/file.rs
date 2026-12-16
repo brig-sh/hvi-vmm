@@ -168,7 +168,7 @@ impl Server {
         let flags = get_u32(input, 0).ok_or(EINVAL)?;
         let mode = get_u32(input, 4).ok_or(EINVAL)?;
         let open_flags = get_u32(input, 12).ok_or(EINVAL)?;
-        let name = nul_name(input, CREATE_NAME_OFFSET)?;
+        let name = dispatch::nul_name(input, CREATE_NAME_OFFSET)?;
         let path = self.child_path(parent, name)?;
         let truncation = self.truncation(flags);
         if truncation == Truncation::Deferred {
@@ -517,7 +517,7 @@ impl Server {
             return None;
         }
         let mut args = [0u8; 20];
-        gather(mem, input, IN_HEADER_LEN, &mut args).ok()?;
+        dispatch::gather(mem, input, IN_HEADER_LEN, &mut args).ok()?;
         let fh = get_u64(&args, 0)?;
         if fh == 0 {
             return None;
@@ -528,7 +528,8 @@ impl Server {
 
         let capacity = max_out.saturating_sub(OUT_HEADER_LEN);
         let want = requested.min(capacity).min(MAX_WRITE as usize);
-        let (buffers, _covered) = direct_buffers(mem, output, OUT_HEADER_LEN, want).ok()?;
+        let (buffers, _covered) =
+            dispatch::direct_buffers(mem, output, OUT_HEADER_LEN, want).ok()?;
 
         let n = match read_vectored_at_volatile(&handle.file, &buffers, offset) {
             Ok(n) => n,
@@ -573,7 +574,7 @@ impl Server {
         // fuse_write_in: fh(8) offset(8) size(4) write_flags(4), matching
         // `write`'s own field offsets below.
         let mut args = [0u8; 24];
-        gather(mem, input, IN_HEADER_LEN, &mut args).ok()?;
+        dispatch::gather(mem, input, IN_HEADER_LEN, &mut args).ok()?;
         let fh = get_u64(&args, 0)?;
         let offset = get_u64(&args, 8)?;
         let size = get_u32(&args, 16)? as usize;
@@ -593,7 +594,8 @@ impl Server {
         if !handle.writable {
             return None;
         }
-        let (buffers, covered) = direct_buffers(mem, input, IN_HEADER_LEN + 40, size).ok()?;
+        let (buffers, covered) =
+            dispatch::direct_buffers(mem, input, IN_HEADER_LEN + 40, size).ok()?;
         if covered < size {
             return None;
         }

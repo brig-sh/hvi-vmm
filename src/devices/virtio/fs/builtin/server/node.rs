@@ -148,7 +148,7 @@ impl Server {
     /// question. A directory symlink inside the export is expanded by that
     /// walk, so a mutation below one still lands where the guest means.
     pub(super) fn child_path(&self, parent: u64, name: &[u8]) -> Result<PathBuf, i32> {
-        validate_mutation_name(name)?;
+        dispatch::validate_mutation_name(name)?;
         let parent = self.node_path(parent)?;
         Ok(parent.join(OsStr::from_bytes(name)))
     }
@@ -173,7 +173,7 @@ impl Server {
     ) -> Result<Vec<u8>, i32> {
         self.require_writable()?;
         let mode = get_u32(input, 0).ok_or(EINVAL)?;
-        let name = nul_name(input, 16)?;
+        let name = dispatch::nul_name(input, 16)?;
         let path = self.child_path(parent, name)?;
         let host_mode = host::host_creation_mode(mode, false);
         match mode & S_IFMT {
@@ -277,7 +277,7 @@ impl Server {
     ) -> Result<Vec<u8>, i32> {
         self.require_writable()?;
         let mode = get_u32(input, 0).ok_or(EINVAL)?;
-        let name = nul_name(input, 8)?;
+        let name = dispatch::nul_name(input, 8)?;
         let path = self.child_path(parent, name)?;
         let host_mode = host::host_creation_mode(mode, true);
         let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
@@ -296,8 +296,8 @@ impl Server {
         context: RequestContext,
     ) -> Result<Vec<u8>, i32> {
         self.require_writable()?;
-        let (name, next) = nul_name_with_end(input, 0)?;
-        let target = nul_name(input, next)?;
+        let (name, next) = dispatch::nul_name_with_end(input, 0)?;
+        let target = dispatch::nul_name(input, next)?;
         let path = self.child_path(parent, name)?;
         let (dirfd, entry) = self.at_relative(&self.relative_of_path(&path)?)?;
         host::symlink_at(target, dirfd, &entry)?;
@@ -311,7 +311,7 @@ impl Server {
     pub(super) fn link(&mut self, new_parent: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
         self.require_writable()?;
         let old_node = get_u64(input, 0).ok_or(EINVAL)?;
-        let name = nul_name(input, 8)?;
+        let name = dispatch::nul_name(input, 8)?;
         let old_path = self.node_path(old_node)?.to_owned();
         let new_path = self.child_path(new_parent, name)?;
         let (old_fd, old_name, new_fd, new_name) = self.two_entries_at(&old_path, &new_path)?;
@@ -326,7 +326,7 @@ impl Server {
         directory: bool,
     ) -> Result<Vec<u8>, i32> {
         self.require_writable()?;
-        let name = nul_name(input, 0)?;
+        let name = dispatch::nul_name(input, 0)?;
         let path = self.child_path(parent, name)?;
         // Unlinking a socket takes it out of this device and leaves the host
         // alone, because putting it there was never part of creating it.
@@ -371,8 +371,8 @@ impl Server {
         {
             return Err(EOPNOTSUPP);
         }
-        let (old_name, next) = nul_name_with_end(input, names_at)?;
-        let new_name = nul_name(input, next)?;
+        let (old_name, next) = dispatch::nul_name_with_end(input, names_at)?;
+        let new_name = dispatch::nul_name(input, next)?;
         let old_path = self.child_path(old_parent, old_name)?;
         let new_path = self.child_path(new_parent, new_name)?;
         let (old_fd, old_name, new_fd, new_name) = self.two_entries_at(&old_path, &new_path)?;

@@ -408,7 +408,7 @@ impl Server {
     /// Updates the server after the last step of a slow request with `opcode`.
     pub(super) fn finish_slow_work(&mut self, opcode: u32, started: std::time::Instant) {
         // The readahead workers could stat the file while the work changed it.
-        if !request_is_read_only(opcode, &[]) {
+        if !dispatch::request_is_read_only(opcode, &[]) {
             self.drop_prepared();
         }
         self.slow_target = None;
