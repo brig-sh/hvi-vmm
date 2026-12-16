@@ -1252,7 +1252,7 @@ mod tests {
     // build in the guest can run out of them. That must reach the guest as
     // EMFILE, which names the cause, and not as EIO.
     #[test]
-    fn errnos_that_used_to_collapse_to_eio_are_named() {
+    fn resource_errnos_are_not_reported_as_eio() {
         for (code, want, what) in [
             (libc::EMFILE, EMFILE, "per-process fd limit"),
             (libc::ENFILE, ENFILE, "system-wide fd limit"),
@@ -1279,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn the_existing_errno_mapping_is_unchanged() {
+    fn common_errnos_are_mapped() {
         for (code, want) in [
             (libc::ENOENT, ENOENT),
             (libc::EACCES, EACCES),
@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_errno_still_becomes_eio() {
+    fn unknown_errno_becomes_eio() {
         assert_eq!(guest_errno(io::Error::from_raw_os_error(libc::EPROTO)), EIO);
     }
 
@@ -1302,7 +1302,7 @@ mod tests {
     // every behavior test while it reports a wrong value to the guest. So each
     // accessor is checked against the answer std gives for the same file.
     #[test]
-    fn stat_agrees_with_the_metadata_it_replaced() {
+    fn stat_agrees_with_std_metadata() {
         let dir = outside_path("stat-equiv");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("f");
@@ -1363,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn the_final_component_is_never_a_followed_symlink() {
+    fn final_component_is_never_a_followed_symlink() {
         let (dir, dev) = fixture_with_access(true);
         fs::write(dir.join("target"), b"host-side").unwrap();
         std::os::unix::fs::symlink("target", dir.join("link")).unwrap();

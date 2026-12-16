@@ -913,7 +913,7 @@ mod tests {
     // filesystem only for an inode of the right type, because the guest kernel
     // handles the rendezvous and the data.
     #[test]
-    fn a_guest_socket_is_served_without_touching_the_host() {
+    fn guest_socket_is_served_without_touching_the_host() {
         let (dir, mut dev) = fixture_with_access(true);
         let mut payload = Vec::new();
         put_u32(&mut payload, S_IFSOCK | 0o700);
@@ -946,7 +946,7 @@ mod tests {
 
     // A zero time would date every socket to 1 January 1970 in a listing.
     #[test]
-    fn a_socket_is_stamped_with_a_real_time() {
+    fn socket_is_stamped_with_a_real_time() {
         let (dir, mut dev) = fixture_with_access(true);
         let before = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -979,7 +979,7 @@ mod tests {
     // A guest that drops its cache and looks the path up again must arrive at
     // the same inode, or the socket its server is bound to becomes unreachable.
     #[test]
-    fn a_socket_keeps_its_identity_across_lookups() {
+    fn socket_keeps_its_identity_across_lookups() {
         let (dir, mut dev) = fixture_with_access(true);
         let mut payload = Vec::new();
         put_u32(&mut payload, S_IFSOCK | 0o700);
@@ -1113,7 +1113,7 @@ mod tests {
     // does not must not inherit that: the guest cannot create it to drop the
     // dentry, so nothing shortens the window from its side.
     #[test]
-    fn a_missing_name_is_cached_for_the_same_short_window_on_both_share_modes() {
+    fn missing_name_is_cached_for_the_same_short_window_on_both_share_modes() {
         for writable in [true, false] {
             let (dir, mut dev) = fixture_with_cache(writable, CachePolicy::Auto);
             let out = dev.handle_fuse(&request(LOOKUP, FUSE_ROOT_ID, b"nope\0"), 4096);
@@ -1317,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn mknod_still_refuses_a_device_node() {
+    fn mknod_refuses_a_device_node() {
         let (dir, mut dev) = fixture_with_access(true);
         // S_IFCHR, a kind this device does not create.
         let mut mknod = vec![0u8; 16];
@@ -1377,7 +1377,7 @@ mod tests {
     // /etc/ssl/certs`, whose target names the guest's root, which is the
     // export, and never the host's.
     #[test]
-    fn an_absolute_symlink_target_is_rooted_at_the_export() {
+    fn absolute_symlink_target_is_rooted_at_the_export() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::create_dir_all(dir.join("usr/lib/ssl")).unwrap();
         fs::create_dir_all(dir.join("etc/ssl/certs")).unwrap();
@@ -1402,7 +1402,7 @@ mod tests {
     }
 
     #[test]
-    fn a_climbing_symlink_target_is_clamped_at_the_export_root() {
+    fn climbing_symlink_target_is_clamped_at_the_export_root() {
         let (dir, mut dev) = fixture_with_access(true);
         let outside = outside_path("climb-target");
         fs::create_dir_all(&outside).unwrap();
@@ -1435,7 +1435,7 @@ mod tests {
     }
 
     #[test]
-    fn a_symlink_loop_is_refused_rather_than_walked_forever() {
+    fn symlink_loop_is_refused_rather_than_walked_forever() {
         let (dir, mut dev) = fixture_with_access(true);
         std::os::unix::fs::symlink("b", dir.join("a")).unwrap();
         std::os::unix::fs::symlink("a", dir.join("b")).unwrap();
@@ -1496,7 +1496,7 @@ mod tests {
     // other order, a node held by a descriptor must outlive the FORGET and go
     // at the last RELEASE.
     #[test]
-    fn a_forget_before_the_last_release_leaves_nothing_behind() {
+    fn forget_before_the_last_release_leaves_nothing_behind() {
         let (dir, mut dev, issue, fh) = orphan_fixture();
         let lookups = dev.nodes.get(&issue).unwrap().lookups;
         let mut forget = Vec::new();
@@ -1654,7 +1654,7 @@ mod tests {
     // the removed directory. The guest makes the change itself here, so the
     // device sees it.
     #[test]
-    fn a_directory_the_guest_removed_does_not_leave_a_live_descriptor() {
+    fn directory_the_guest_removed_does_not_leave_a_live_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
 
         let mut mkdir = vec![0u8; 8];
@@ -1707,7 +1707,7 @@ mod tests {
     // request. Under `Auto` the guest already holds attributes for
     // `cache_seconds`, so a host-side change is not seen at once.
     #[test]
-    fn a_host_side_replacement_is_seen_when_the_policy_promises_it() {
+    fn host_side_replacement_is_seen_when_the_policy_promises_it() {
         let (dir, mut dev) = fixture_with_cache(true, CachePolicy::None);
         fs::create_dir_all(dir.join("work")).unwrap();
         fs::write(dir.join("work/before"), b"1").unwrap();
@@ -1755,7 +1755,7 @@ mod tests {
         assert_eq!(
             get_u32(&out, OUT_HEADER_LEN + 100).map(|m| m & S_IFMT),
             Some(S_IFDIR),
-            "the root must come back stated as a directory"
+            "the root must be stat'd as a directory"
         );
 
         // `..` from a subdirectory climbs to the root and no further.
@@ -1869,7 +1869,7 @@ mod tests {
     // directory. The mutation resolves through the walk, which expands that
     // absolute target inside the export.
     #[test]
-    fn a_symlinked_directory_cannot_take_a_mutation_outside_the_export() {
+    fn symlinked_directory_cannot_take_a_mutation_outside_the_export() {
         let (dir, mut dev) = fixture_with_access(true);
         let outside = outside_path("dir");
         fs::create_dir_all(&outside).unwrap();
@@ -2099,7 +2099,7 @@ mod tests {
     // name up records the alias. A guest can do that in a loop, so LINK is what
     // grows the list.
     #[test]
-    fn a_nodes_alias_list_is_bounded() {
+    fn node_alias_list_is_bounded() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("target"), b"x").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"target");
@@ -2134,7 +2134,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_alias_is_evicted_before_a_live_one() {
+    fn stale_alias_is_evicted_before_a_live_one() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("target"), b"x").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"target");
@@ -2173,7 +2173,7 @@ mod tests {
     // parent directory with a symlink out of the share, then write through the
     // handle that is still open.
     #[test]
-    fn a_write_after_the_parent_is_swapped_stays_on_the_pinned_fd() {
+    fn write_after_the_parent_is_swapped_stays_on_the_pinned_fd() {
         let (dir, mut dev) = fixture_with_access(true);
         let outside = outside_path("sailor-write");
         fs::create_dir_all(&outside).unwrap();
@@ -2236,7 +2236,7 @@ mod tests {
     // An absolute symlink target names the guest's root, so a mutation below
     // one resolves inside the export.
     #[test]
-    fn a_mutation_below_a_swapped_parent_is_clamped() {
+    fn mutation_below_a_swapped_parent_is_clamped() {
         let (dir, mut dev) = fixture_with_access(true);
         let outside = outside_path("sailor-create");
         fs::create_dir_all(&outside).unwrap();
@@ -2275,7 +2275,7 @@ mod tests {
     // The swap happens host-side here, so a forgotten node or a removed entry
     // cannot mask the answer the way it can when the guest drives every step.
     #[test]
-    fn a_cached_path_through_a_swapped_directory_reaches_nothing() {
+    fn cached_path_through_a_swapped_directory_reaches_nothing() {
         let (dir, mut dev) = fixture_with_access(true);
         let outside = outside_path("sailor-primitive");
         fs::create_dir_all(&outside).unwrap();
@@ -2344,9 +2344,16 @@ mod tests {
             |name: &str| fs::symlink_metadata(outside.join(name)).unwrap().mode() & 0o777;
         let planted_mode = outside_mode("f");
 
-        // OPENDIR, which this caching fixture answers with ENOSYS.
-        let out = dev.handle_fuse(&request(OPENDIR, d, &[0u8; 8]), 4096);
-        assert_ne!(status(&out), 0, "OPENDIR opened the swapped directory");
+        // READDIR with fh 0, as the kernel lists a caching share. The server
+        // still has the removed directory open, so the listing is empty.
+        let mut readdir = vec![0u8; 40];
+        readdir[16..20].copy_from_slice(&4096u32.to_le_bytes());
+        let out = dev.handle_fuse(&request(READDIR, d, &readdir), 8192);
+        assert_eq!(status(&out), 0);
+        assert!(
+            !out.windows(7).any(|w| w == b"witness"),
+            "READDIR listed the directory outside the export"
+        );
 
         // SETATTR, which changes a mode. `mode` is at offset 68 of
         // fuse_setattr_in.

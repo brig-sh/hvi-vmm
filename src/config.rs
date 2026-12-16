@@ -1452,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn an_export_may_not_have_more_queues_than_vcpus() {
+    fn export_may_not_have_more_queues_than_vcpus() {
         let export = socket("tag=t,socket=/s,num_queues=4");
         check_fs(std::slice::from_ref(&export), 4).expect("one queue per vCPU");
         let err = check_fs(&[export], 2).expect_err("four queues on two vCPUs");

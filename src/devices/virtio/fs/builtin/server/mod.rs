@@ -591,8 +591,10 @@ pub(super) mod testing {
     ///
     /// The two phases are kept apart because only `listing` also follows the
     /// shape of the directory.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub(super) struct RoundCost {
+        /// The requests the round sent.
+        pub(super) requests: u64,
         /// Host operations spent on the READDIRPLUS pages.
         ///
         /// The first page reads the directory, and each page stats every entry
@@ -616,11 +618,13 @@ pub(super) mod testing {
         // kernel reads with fh 0 after the first ENOSYS.
         let fh = 0u64;
         let mut offset = 0u64;
+        let mut requests = 2 * files as u64;
         loop {
             let mut input = vec![0u8; 40];
             input[0..8].copy_from_slice(&fh.to_le_bytes());
             input[8..16].copy_from_slice(&offset.to_le_bytes());
             input[16..20].copy_from_slice(&4096u32.to_le_bytes());
+            requests += 1;
             let out = dev.handle_fuse(&request(READDIRPLUS, tree_node, &input), 4096 + 16);
             if out.len() <= OUT_HEADER_LEN {
                 break;
@@ -653,6 +657,7 @@ pub(super) mod testing {
         let lookups = spent() - lookups_start;
         if files == 0 {
             return RoundCost {
+                requests,
                 listing,
                 per_file: 0,
             };
@@ -666,6 +671,7 @@ pub(super) mod testing {
              which is not a whole number each; per-file cost is no longer uniform"
         );
         RoundCost {
+            requests,
             listing,
             per_file: lookups / files as u64,
         }
@@ -794,7 +800,7 @@ pub(super) mod testing {
             let _ = send.send((dev, remaining));
         });
         recv.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the drain blocked on a held lock instead of parking the request")
+            .expect("the drain should park the request rather than block on the lock")
     }
 
     /// Queues a SETLKW through handle `waiter` on `node`, whose lock another
@@ -1015,7 +1021,7 @@ mod tests {
     // do not lower the cost of serving one.
     //
     // The rounds come from the same helper as
-    // `the_metadata_workload_spends_a_pinned_host_budget`, so the test and this
+    // `metadata_workload_spends_a_pinned_host_budget`, so the test and this
     // benchmark always measure one workload.
     //
     // Read the host operations first. That count is exact, while the time
@@ -1042,17 +1048,12 @@ mod tests {
         metadata_round_cost(&mut dev, tree_node, FILES);
 
         let start = std::time::Instant::now();
-        let mut cost = RoundCost {
-            listing: 0,
-            per_file: 0,
-        };
+        let mut cost = RoundCost::default();
         for _ in 0..ROUNDS {
             cost = metadata_round_cost(&mut dev, tree_node, FILES);
         }
         let elapsed = start.elapsed();
-        // Two requests for the listing, plus one LOOKUP and one GETATTR for
-        // each file.
-        let requests = (2 * FILES + 2) as u64 * ROUNDS as u64;
+        let requests = cost.requests * ROUNDS as u64;
         println!(
             "BENCH metadata: {} requests in {:.3} ms => {:.2} us/request",
             requests,
@@ -1212,10 +1213,7 @@ mod tests {
 
         // Pass one: read a directory that nothing changes.
         let quiet_start = std::time::Instant::now();
-        let mut quiet_cost = RoundCost {
-            listing: 0,
-            per_file: 0,
-        };
+        let mut quiet_cost = RoundCost::default();
         for _ in 0..ROUNDS {
             quiet_cost = metadata_round_cost(&mut dev, tree_node, FILES);
         }
@@ -1224,10 +1222,7 @@ mod tests {
         // Pass two: the same reads, with a mutation after each round.
         let mut busy = std::time::Duration::ZERO;
         let mut mutate = std::time::Duration::ZERO;
-        let mut busy_cost = RoundCost {
-            listing: 0,
-            per_file: 0,
-        };
+        let mut busy_cost = RoundCost::default();
         let mut mutate_ops = 0u64;
         for _ in 0..ROUNDS {
             let t = std::time::Instant::now();
@@ -1239,7 +1234,7 @@ mod tests {
             mutate += t.elapsed();
         }
 
-        let reads = (2 * FILES + 2) as u64 * ROUNDS as u64;
+        let reads = quiet_cost.requests * ROUNDS as u64;
         let writes = (FILES / MUTATE_EVERY * 4) as u64 * ROUNDS as u64;
         let quiet_us = quiet.as_secs_f64() * 1e6 / reads as f64;
         let busy_us = busy.as_secs_f64() * 1e6 / reads as f64;
@@ -1705,7 +1700,7 @@ mod tests {
     // If a change lowers either number, measure again, set the new value here,
     // and say in the commit why the path is cheaper.
     #[test]
-    fn the_metadata_workload_spends_a_pinned_host_budget() {
+    fn metadata_workload_spends_a_pinned_host_budget() {
         const FILES: usize = 25;
         // One entry open and one stat for the LOOKUP, then one stat for the
         // GETATTR, less the descriptor that the lookup leaves in the cache.
@@ -1747,7 +1742,7 @@ mod tests {
             "a LOOKUP/GETATTR pair now spends {} host operations, not the \
              pinned {PER_FILE_BUDGET}. This number does not depend on the \
              fixture, so a change here is a per-request regression unless the \
-             commit says why it is cheaper (#38)",
+             commit says why it is cheaper",
             steady.per_file
         );
         assert_eq!(
@@ -1755,7 +1750,7 @@ mod tests {
             "listing {FILES} entries now spends {} host operations, not the \
              pinned {LISTING_BUDGET}. This number moves with the fixture too, \
              so check the file count, the name length and the reply budget \
-             before concluding the serving path got more expensive (#38)",
+             before concluding the serving path got more expensive",
             steady.listing
         );
 
