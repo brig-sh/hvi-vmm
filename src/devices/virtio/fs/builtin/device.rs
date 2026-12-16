@@ -18,24 +18,22 @@
 //!
 //! A request is served by the vCPU that notified its queue when the FUSE server
 //! is free and the request's host work is quick, and by the device's worker
-//! otherwise; see [`serve_next`]. A vCPU's notification only tries the server's
-//! lock, and does not wait for the worker. The vCPU takes a slow request off
-//! the queue too and defers it to the worker, so the chains behind it are
-//! served. The worker runs a slow request's host work with no lock held; see
-//! [`slow::Request`](super::server::slow::Request). The request stays in flight
-//! meanwhile. A reset waits for it until the step in progress ends, and the
-//! worker abandons the request there.
+//! otherwise; see [`ServeContext`]. A vCPU's notification only tries the
+//! server's lock, and does not wait for the worker. The vCPU takes a slow
+//! request off the queue too and defers it to the worker, so the chains behind
+//! it are served. The worker runs a slow request's host work with no lock held;
+//! see [`slow::Request`](super::server::slow::Request). The request stays in
+//! flight meanwhile. A reset waits for it until the step in progress ends, and
+//! the worker abandons the request there.
 
 use std::io;
 #[cfg(test)]
 use std::os::fd::{AsFd, AsRawFd};
 #[cfg(test)]
 use std::sync::MutexGuard;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 
-use super::queues::{
-    has_chain, raise_interrupt, retry_lock_waiters, serve_next, Active, Shared, Step,
-};
+use super::queues::{Active, ChainOutcome, ServeContext, Shared};
 use super::server::Server;
 use super::worker::Worker;
 use crate::devices::virtio::fs::config_space::{self, TAG_LEN};
@@ -108,6 +106,11 @@ impl VirtioFs {
         Worker::new(&self.server, &self.shared, ram)
     }
 
+    /// Returns what the queues are served with.
+    fn serve_context<'a>(&'a self, ram: &'a GuestRam) -> ServeContext<'a> {
+        ServeContext::new(&self.server, &self.shared, ram)
+    }
+
     /// Takes the queues back for the worker to end the session.
     ///
     /// It returns once no request is in flight, as [`Shared::reset`] describes.
@@ -167,42 +170,39 @@ impl virtio::Device for VirtioFs {
         if queue_idx >= NUM_QUEUES {
             return;
         }
-        let mut server = match self.server.try_lock() {
-            Ok(server) => server,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                self.shared.wake(0).signal();
-                return;
-            }
+        let context = self.serve_context(ram);
+        let Some(mut locked) = context.try_lock_server() else {
+            self.shared.wake(0).signal();
+            return;
         };
-        let session = server.session();
+        let session = locked.session();
         let mut served = false;
         let mut left = false;
         for _ in 0..INLINE_BUDGET {
-            match serve_next(&self.shared, &mut server, ram, queue_idx, true) {
-                Step::Served => served = true,
+            match locked.serve_next_quick(queue_idx) {
+                ChainOutcome::Served => served = true,
                 // The worker retries a parked lock request on its tick.
-                Step::Deferred | Step::Parked => left = true,
+                ChainOutcome::Deferred | ChainOutcome::Parked => left = true,
                 // The chain and the ones behind it wait for the worker.
-                Step::Full => {
+                ChainOutcome::Full => {
                     left = true;
                     break;
                 }
-                Step::Idle => break,
+                ChainOutcome::Idle => break,
                 // A request with slow work is deferred to the worker before it
                 // is served, and only the worker waits for a listing.
-                Step::Slow(_) => unreachable!("a vCPU served a request with slow work"),
+                ChainOutcome::Slow(_) => unreachable!("a vCPU served a request with slow work"),
             }
         }
         // The parked lock requests are retried in every exit that gets the
         // server. A guest holder's unlock is then answered at once, and a host
         // process's unlock is seen during a slow request too.
-        retry_lock_waiters(&self.shared, &mut server, ram);
-        drop(server);
+        locked.retry_lock_waiters();
+        drop(locked);
         if served {
-            raise_interrupt(&self.shared, session);
+            self.shared.raise_interrupt(session);
         }
-        if left || has_chain(&self.shared, ram, queue_idx) {
+        if left || self.shared.has_chain(ram, queue_idx) {
             self.shared.wake(0).signal();
         }
     }
@@ -225,12 +225,7 @@ impl VirtioFs {
     /// Serves the queues as the worker does, and returns whether a SETLKW is
     /// left parked.
     pub(super) fn drain_notified(&self, ram: &GuestRam) -> bool {
-        super::queues::ServeContext {
-            server: &self.server,
-            shared: &self.shared,
-            ram,
-        }
-        .serve()
+        self.serve_context(ram).serve()
     }
 
     /// Returns the server and the shared state, for a thread that serves the

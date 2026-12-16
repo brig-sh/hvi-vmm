@@ -17,7 +17,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::queues::{wait_for_last_pass, ServeContext, Shared};
+use super::queues::{ServeContext, Shared};
 use super::server::Server;
 use crate::io_threads::HostWork;
 use crate::memory::GuestRam;
@@ -80,7 +80,7 @@ impl Worker {
         let shared = Arc::clone(&self.shared);
         let stop_session = Arc::clone(&self.stop_session);
         move || {
-            let session = shared.take_at_stop().map(|active| active.session());
+            let session = shared.take_at_stop().map(|active| active.session);
             let _ = stop_session.set(session);
         }
     }
@@ -94,7 +94,7 @@ impl Worker {
         let server = Arc::clone(&self.server);
         self.shared
             .queue_last_pass_wait(host, &self.ram, move |shared, ram| {
-                wait_for_last_pass(shared, &server, ram)
+                shared.wait_for_last_requests(&server, ram)
             });
         host.on_vcpu_stop(self.vcpu_stop_hook());
         host.spawn("virtio-fs worker", Thread::Vmm, move |stop| self.run(&stop));
@@ -126,23 +126,19 @@ impl Worker {
         // the activation the device was stopped in stays, and the exit of the
         // process closes the guest's files.
         if let Some(stop_session) = self.stop_session.get() {
-            self.serving().end_stale_session(*stop_session);
+            self.serve_context().end_stale_session(*stop_session);
         }
     }
 
     /// Serves the queues until they are empty, and returns whether a SETLKW is
     /// left parked.
     fn serve(&self) -> bool {
-        self.serving().serve()
+        self.serve_context().serve()
     }
 
-    /// Returns what the worker serves the queues with.
-    fn serving(&self) -> ServeContext<'_> {
-        ServeContext {
-            server: &self.server,
-            shared: &self.shared,
-            ram: &self.ram,
-        }
+    /// Returns what the queues are served with.
+    fn serve_context(&self) -> ServeContext<'_> {
+        ServeContext::new(&self.server, &self.shared, &self.ram)
     }
 }
 
