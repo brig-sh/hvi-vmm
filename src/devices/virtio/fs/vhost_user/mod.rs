@@ -31,5 +31,5 @@
 mod device;
 
 pub use device::{
-    attach, connect_waiting, shut_down, Export, ShutdownFds, VhostUserFs, SOCKET_WAIT,
+    attach, connect_timeout, shutdown, Export, ShutdownFds, VhostUserFs, CONNECT_TIMEOUT,
 };

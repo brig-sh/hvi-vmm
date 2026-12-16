@@ -363,7 +363,7 @@ impl<C: irq::Chip> DeviceManager<C> {
         // no kick reaches it. Ending the connections at the stop frees it.
         self.devices
             .host
-            .on_vcpu_stop(move || vhost_user::shut_down(&exports));
+            .on_vcpu_stop(move || vhost_user::shutdown(&exports));
         Ok(())
     }
 
