@@ -38,7 +38,7 @@ const ZERO_STEP_LEN: u64 = 64 << 20;
 /// the result under the lock again and returns the reply or the next step. A
 /// request whose activation ended is abandoned between two steps, with
 /// [`Server::abandon`] or [`Server::abandon_output`].
-pub(in super::super) struct SlowRequest {
+pub(in super::super) struct Request {
     /// The request's `unique`, for its reply.
     pub(super) unique: u64,
     /// The request's opcode, for the statistics.
@@ -48,11 +48,11 @@ pub(in super::super) struct SlowRequest {
     /// The buffers the reply goes to.
     pub(super) output: Vec<(u64, u32)>,
     /// What is left to do.
-    pub(super) work: SlowWork,
+    pub(super) work: Work,
 }
 
-/// The host work of a [`SlowRequest`] request.
-pub(super) enum SlowWork {
+/// The host work of a [`Request`] request.
+pub(super) enum Work {
     /// A sync of one file, for an FSYNC or an FSYNCDIR.
     Sync { file: Arc<File>, flags: u32 },
     /// A sync of one open file of a SYNCFS, with the handles still to sync.
@@ -78,7 +78,7 @@ pub(super) enum SlowWork {
     /// READDIRPLUS in `request` from queue `queue_idx`.
     Listing {
         wait: ListingWait,
-        request: Request,
+        request: dispatch::Request,
         queue_idx: usize,
         queue_size: u16,
         head: u16,
@@ -128,8 +128,8 @@ pub(super) struct Syncfs {
     volume: bool,
 }
 
-/// The result of a [`SlowRequest`]'s host work, with what its reply needs.
-pub(in super::super) struct SlowOutput {
+/// The result of a [`Request`]'s host work, with what its reply needs.
+pub(in super::super) struct Output {
     /// The request's `unique`.
     unique: u64,
     /// The request's opcode.
@@ -142,7 +142,7 @@ pub(in super::super) struct SlowOutput {
     pub(super) step: WorkOutput,
 }
 
-/// What a step of a [`SlowRequest`]'s host work produced.
+/// What a step of a [`Request`]'s host work produced.
 pub(super) enum WorkOutput {
     /// The request's reply payload or errno.
     Finished(Result<Vec<u8>, i32>),
@@ -159,17 +159,17 @@ pub(super) enum WorkOutput {
     },
     /// The end of the wait for a listing, with the READDIRPLUS to serve.
     Listed {
-        request: Request,
+        request: dispatch::Request,
         queue_idx: usize,
         queue_size: u16,
         head: u16,
     },
 }
 
-impl SlowRequest {
+impl Request {
     /// Makes the host calls of the next step of the request.
-    pub(in super::super) fn run(self) -> SlowOutput {
-        let SlowRequest {
+    pub(in super::super) fn run(self) -> Output {
+        let Request {
             unique,
             opcode,
             started,
@@ -177,16 +177,16 @@ impl SlowRequest {
             work,
         } = self;
         let step = match work {
-            SlowWork::Sync { file, flags } => {
+            Work::Sync { file, flags } => {
                 WorkOutput::Finished(host::sync_file(&file, flags).map(|()| Vec::new()))
             }
-            SlowWork::SyncHandle { file, mut syncfs } => {
+            Work::SyncHandle { file, mut syncfs } => {
                 if let Err(err) = file.sync_all() {
                     syncfs.failed.get_or_insert(host::guest_errno(err));
                 }
                 WorkOutput::HandleSynced(syncfs)
             }
-            SlowWork::SyncVolume { root, mut syncfs } => {
+            Work::SyncVolume { root, mut syncfs } => {
                 let synced = match sync_volume(root.as_fd()) {
                     Ok(()) => true,
                     Err(err) => {
@@ -196,7 +196,7 @@ impl SlowRequest {
                 };
                 WorkOutput::VolumeSynced { synced, syncfs }
             }
-            SlowWork::Copy {
+            Work::Copy {
                 source,
                 target,
                 source_offset,
@@ -209,7 +209,7 @@ impl SlowRequest {
                 target_offset,
                 len,
             )),
-            SlowWork::Zero { file, start, end } => {
+            Work::Zero { file, start, end } => {
                 let step_end = end.min(start.saturating_add(ZERO_STEP_LEN));
                 match host::zero_range(&file, start, step_end) {
                     Ok(()) if step_end < end => WorkOutput::Zeroed {
@@ -220,7 +220,7 @@ impl SlowRequest {
                     result => WorkOutput::Finished(result.map(|()| Vec::new())),
                 }
             }
-            SlowWork::Listing {
+            Work::Listing {
                 wait,
                 request,
                 queue_idx,
@@ -236,7 +236,7 @@ impl SlowRequest {
                 }
             }
         };
-        SlowOutput {
+        Output {
             unique,
             opcode,
             started,
@@ -248,7 +248,7 @@ impl SlowRequest {
 
 /// The kind of slow host work a request has.
 #[derive(Clone, Copy)]
-pub(super) enum SlowKind {
+pub(super) enum Kind {
     Fsync,
     FsyncDir,
     Syncfs,
@@ -256,7 +256,7 @@ pub(super) enum SlowKind {
     Copy,
 }
 
-impl SlowKind {
+impl Kind {
     /// Returns the kind of a request with `opcode`, or `None` for a request
     /// that is served whole under the server's lock.
     ///
@@ -281,7 +281,7 @@ impl Server {
     ///
     /// That is a sync, a copy, the zeroing of a range, or a READDIRPLUS of a
     /// directory whose listing a readahead worker is still preparing.
-    pub(in super::super) fn has_slow_work(&self, request: &Request) -> bool {
+    pub(in super::super) fn has_slow_work(&self, request: &dispatch::Request) -> bool {
         request.slow.is_some()
             || self
                 .listing_in_flight(request.nodeid, request.listing)
@@ -320,8 +320,8 @@ impl Server {
     /// Continues a slow request after a step of its host work.
     ///
     /// Returns the request answered, or with its next step of work.
-    pub(in super::super) fn resume(&mut self, mem: &GuestRam, slow: SlowOutput) -> Outcome {
-        let SlowOutput {
+    pub(in super::super) fn resume(&mut self, mem: &GuestRam, slow: Output) -> Outcome {
+        let Output {
             unique,
             opcode,
             started,
@@ -342,7 +342,7 @@ impl Server {
         };
         let response = match next {
             Ok(Ok(work)) => {
-                return Outcome::Slow(SlowRequest {
+                return Outcome::Slow(Request {
                     unique,
                     opcode,
                     started,
@@ -358,18 +358,18 @@ impl Server {
     }
 
     /// Ends a slow request before a step of its host work, with no reply.
-    pub(in super::super) fn abandon(&mut self, slow: SlowRequest) {
+    pub(in super::super) fn abandon(&mut self, slow: Request) {
         let unsynced = match &slow.work {
-            SlowWork::SyncHandle { syncfs, .. } => syncfs.volume,
-            SlowWork::SyncVolume { .. } => true,
+            Work::SyncHandle { syncfs, .. } => syncfs.volume,
+            Work::SyncVolume { .. } => true,
             _ => false,
         };
-        let listing = matches!(slow.work, SlowWork::Listing { .. });
+        let listing = matches!(slow.work, Work::Listing { .. });
         self.abandon_slow_work(slow.opcode, slow.started, unsynced, listing);
     }
 
     /// Ends a slow request after a step of its host work, with no reply.
-    pub(in super::super) fn abandon_output(&mut self, slow: SlowOutput) {
+    pub(in super::super) fn abandon_output(&mut self, slow: Output) {
         let unsynced = match &slow.step {
             WorkOutput::HandleSynced(syncfs) => syncfs.volume,
             WorkOutput::VolumeSynced { synced, .. } => {
@@ -417,13 +417,13 @@ impl Server {
 
     /// Returns the step of slow work after `step`, the request's reply payload
     /// as the inner error when none is left, or the request's errno.
-    pub(super) fn next_step(&mut self, step: WorkOutput) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+    pub(super) fn next_step(&mut self, step: WorkOutput) -> Result<Result<Work, Vec<u8>>, i32> {
         match step {
             // `resume` serves the request that waited for a listing.
             WorkOutput::Listed { .. } => unreachable!("a listing wait has no next step"),
             WorkOutput::Finished(result) => result.map(Err),
             WorkOutput::HandleSynced(syncfs) => self.next_syncfs_step(syncfs),
-            WorkOutput::Zeroed { file, start, end } => Ok(Ok(SlowWork::Zero { file, start, end })),
+            WorkOutput::Zeroed { file, start, end } => Ok(Ok(Work::Zero { file, start, end })),
             WorkOutput::VolumeSynced { synced, syncfs } => {
                 self.host_syncs.fetch_add(1, Ordering::Relaxed);
                 // See `begin_syncfs`.
@@ -443,25 +443,25 @@ impl Server {
     /// the reply payload of a request that has no slow work.
     pub(super) fn prepare_slow_work(
         &mut self,
-        kind: SlowKind,
+        kind: Kind,
         node: u64,
         input: &[u8],
-    ) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+    ) -> Result<Result<Work, Vec<u8>>, i32> {
         match kind {
-            SlowKind::Fsync => self.begin_fsync(input).map(Ok),
-            SlowKind::FsyncDir => self.begin_fsync_dir(node, input).map(Ok),
-            SlowKind::ZeroRange => self.begin_fallocate(input),
-            SlowKind::Copy => self.begin_copy_file_range(input).map(Ok),
-            SlowKind::Syncfs => self.begin_syncfs(),
+            Kind::Fsync => self.begin_fsync(input).map(Ok),
+            Kind::FsyncDir => self.begin_fsync_dir(node, input).map(Ok),
+            Kind::ZeroRange => self.begin_fallocate(input),
+            Kind::Copy => self.begin_copy_file_range(input).map(Ok),
+            Kind::Syncfs => self.begin_syncfs(),
         }
     }
 
     /// Returns the sync of the file an FSYNC names.
-    fn begin_fsync(&self, input: &[u8]) -> Result<SlowWork, i32> {
+    fn begin_fsync(&self, input: &[u8]) -> Result<Work, i32> {
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let flags = get_u32(input, 8).ok_or(EINVAL)?;
         let handle = self.handles.get(&fh).ok_or(EBADF)?;
-        Ok(SlowWork::Sync {
+        Ok(Work::Sync {
             file: Arc::clone(&handle.file),
             flags,
         })
@@ -471,12 +471,12 @@ impl Server {
     ///
     /// The directory is synced through its handle, or through a descriptor of
     /// its own when the request has none.
-    fn begin_fsync_dir(&mut self, node: u64, input: &[u8]) -> Result<SlowWork, i32> {
+    fn begin_fsync_dir(&mut self, node: u64, input: &[u8]) -> Result<Work, i32> {
         let fh = get_u64(input, 0).ok_or(EINVAL)?;
         let flags = get_u32(input, 8).ok_or(EINVAL)?;
         if fh != 0 {
             let handle = self.dir_handles.get(&fh).ok_or(EBADF)?;
-            return Ok(SlowWork::Sync {
+            return Ok(Work::Sync {
                 file: Arc::clone(&handle.file),
                 flags,
             });
@@ -486,7 +486,7 @@ impl Server {
         let dir = self.node_path(node)?.to_owned();
         let relative = self.relative_of_path(&dir)?;
         let file = Arc::new(File::from(self.dir_fd_owned(&relative)?));
-        Ok(SlowWork::Sync { file, flags })
+        Ok(Work::Sync { file, flags })
     }
 
     /// Returns the FALLOCATE in `input`, checked against the export and the
@@ -512,8 +512,9 @@ impl Server {
     /// Serves a FALLOCATE that zeroes no range.
     ///
     /// The request is read from guest RAM again here. A mode that zeroes a
-    /// range means the guest rewrote the request after [`Request::parse`] read
-    /// it, and such a request is refused, since only slow work zeroes a range.
+    /// range means the guest rewrote the request after
+    /// [`dispatch::Request::parse`] read it, and such a request is refused,
+    /// since only slow work zeroes a range.
     pub(super) fn fallocate(&mut self, input: &[u8]) -> Result<Vec<u8>, i32> {
         let request = self.parse_fallocate(input)?;
         if request.mode & FALLOC_FL_ZERO_RANGE != 0 {
@@ -528,7 +529,7 @@ impl Server {
     ///
     /// The inner error is the reply of a request that zeroes no range at this
     /// read.
-    fn begin_fallocate(&mut self, input: &[u8]) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+    fn begin_fallocate(&mut self, input: &[u8]) -> Result<Result<Work, Vec<u8>>, i32> {
         let Fallocate {
             file,
             offset,
@@ -547,7 +548,7 @@ impl Server {
         let (_, _, end) = host::fallocate_range(offset, length, mode)?;
         let (end, key) = host::prepare_zero_range(&file, end, mode)?;
         self.slow_target = Some(key);
-        Ok(Ok(SlowWork::Zero {
+        Ok(Ok(Work::Zero {
             file,
             start: offset,
             end,
@@ -556,7 +557,7 @@ impl Server {
 
     /// Returns the copy that a COPY_FILE_RANGE asks for, of at most
     /// [`MAX_COPY_LEN`] bytes.
-    fn begin_copy_file_range(&mut self, input: &[u8]) -> Result<SlowWork, i32> {
+    fn begin_copy_file_range(&mut self, input: &[u8]) -> Result<Work, i32> {
         self.require_writable()?;
         let source_fh = get_u64(input, 0).ok_or(EINVAL)?;
         let source_offset = get_u64(input, 8).ok_or(EINVAL)?;
@@ -580,7 +581,7 @@ impl Server {
         {
             return Err(EINVAL);
         }
-        let work = SlowWork::Copy {
+        let work = Work::Copy {
             source: Arc::clone(&source.file),
             target: Arc::clone(&target.file),
             source_offset,
@@ -596,7 +597,7 @@ impl Server {
     ///
     /// The steps sync the guest's open files one at a time, and then the volume
     /// when the export was written since the last sync.
-    fn begin_syncfs(&mut self) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+    fn begin_syncfs(&mut self) -> Result<Result<Work, Vec<u8>>, i32> {
         let rest = self
             .handles
             .keys()
@@ -643,7 +644,7 @@ impl Server {
 
     /// Returns the next step of a SYNCFS: the next handle the guest still holds
     /// open, then the volume, then the reply.
-    fn next_syncfs_step(&mut self, mut syncfs: Syncfs) -> Result<Result<SlowWork, Vec<u8>>, i32> {
+    fn next_syncfs_step(&mut self, mut syncfs: Syncfs) -> Result<Result<Work, Vec<u8>>, i32> {
         while let Some((is_dir, fh)) = syncfs.rest.pop() {
             let file = if is_dir {
                 self.dir_handles.get(&fh).map(|handle| &handle.file)
@@ -654,13 +655,13 @@ impl Server {
             // through it.
             if let Some(file) = file {
                 let file = Arc::clone(file);
-                return Ok(Ok(SlowWork::SyncHandle { file, syncfs }));
+                return Ok(Ok(Work::SyncHandle { file, syncfs }));
             }
         }
         if syncfs.volume {
             syncfs.volume = false;
             match self.dirs.root_fd().try_clone_to_owned() {
-                Ok(root) => return Ok(Ok(SlowWork::SyncVolume { root, syncfs })),
+                Ok(root) => return Ok(Ok(Work::SyncVolume { root, syncfs })),
                 // With no descriptor left for the duplicate, the volume is
                 // synced here, with the server locked.
                 Err(_) => {
@@ -1311,7 +1312,7 @@ mod tests {
     /// Returns a zeroing of 8192 bytes through `fh`, prepared and not yet run.
     ///
     /// The file has its new length already, which a truncation would undo.
-    fn begin_zeroing(dev: &mut Server, mem: &GuestRam, at: u64, node: u64, fh: u64) -> SlowRequest {
+    fn begin_zeroing(dev: &mut Server, mem: &GuestRam, at: u64, node: u64, fh: u64) -> Request {
         let zero = fallocate_request(node, fh, 8192, FALLOC_FL_ZERO_RANGE);
         match dev.serve(mem, 0, 16, 0, request_at(mem, at, &zero), true) {
             Outcome::Slow(slow) => slow,

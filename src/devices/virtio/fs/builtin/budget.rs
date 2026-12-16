@@ -112,7 +112,7 @@ impl VmOpenFiles {
     ///
     /// The number is derived from the limit in force. A constant would be
     /// either so low that it breaks a real build or so high that it is not a
-    /// limit. `server::DescriptorBudget` says why the VM's exports share it.
+    /// limit. `server::descriptor::Budget` says why the VM's exports share it.
     #[must_use]
     pub(crate) fn budget(self) -> usize {
         self.limit

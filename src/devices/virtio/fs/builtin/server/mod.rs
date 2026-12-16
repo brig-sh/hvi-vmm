@@ -30,7 +30,7 @@
 //! - `dispatch` takes a request from its descriptor chain to its reply.
 //! - `node`, `file`, `dir`, `attr` and `lock` serve the requests on the tree of
 //!   nodes, open files, directories, attributes and locks.
-//! - `slow_work` runs the requests with slow host work in steps.
+//! - `slow` runs the requests with slow host work in steps.
 //! - `descriptor` counts the guest's handles and the host descriptors behind
 //!   them, and `readahead` prepares the listings of directories.
 //! - `host` makes the calls on the host's file system, `dir_cache` keeps the
@@ -63,40 +63,36 @@ use crate::memory::{read_vectored_at_volatile, write_vectored_at_volatile, Guest
 use crate::LOG_PREFIX;
 
 mod attr;
-mod descriptor;
+pub(super) mod descriptor;
 mod dir;
 mod dir_cache;
-mod dispatch;
+pub(super) mod dispatch;
 mod file;
 mod fuse;
 mod host;
-mod lock;
+pub(super) mod lock;
 mod node;
 mod readahead;
-mod slow_work;
+pub(super) mod slow;
 mod wire;
 
 // The modules of the server import each other through this one.
 use attr::GuestAttr;
 pub use attr::GuestIds;
 use descriptor::ExportDescriptors;
-pub(crate) use descriptor::{DescriptorBudget, UNBUDGETED_DESCRIPTORS};
-use dir::{DirHandle, Fh0Listing};
+pub(crate) use descriptor::UNBUDGETED_DESCRIPTORS;
+use dir::Fh0Listing;
 use dir_cache::DirCache;
-pub(super) use dispatch::{Deferred, Outcome, Request};
+pub(super) use dispatch::{Deferred, Outcome};
 use dispatch::{Reply, RequestContext};
-use file::{FileHandle, HandleAttrs};
+use file::HandleAttrs;
 pub use fuse::opcode_name;
 use fuse::*;
 pub(crate) use host::{sync_volume, FSIOC_SYNC_VOLUME};
 use host::{DirEntryInfo, LockCall, Stat};
-pub(super) use lock::LockAnswer;
-use lock::{LockWaiter, PendingLock};
 use node::{Node, SocketNode};
-pub use readahead::ReadaheadStop;
 use readahead::{ListingWait, Readahead};
-pub(super) use slow_work::SlowRequest;
-use slow_work::{SlowKind, SlowWork, Truncation};
+use slow::Truncation;
 use wire::{
     align8, error_response, get_u32, get_u64, put_i32, put_i64, put_u16, put_u32, put_u64,
     success_response, write_direct_out_header,
@@ -173,9 +169,9 @@ pub struct Server {
     /// The inode number the next bound socket gets.
     next_socket_ino: u64,
     /// The open file handles, by fh.
-    handles: HashMap<u64, FileHandle>,
+    handles: HashMap<u64, file::Handle>,
     /// The open directory handles, by fh.
-    dir_handles: HashMap<u64, DirHandle>,
+    dir_handles: HashMap<u64, dir::Handle>,
     /// Listings guests page through with fh 0, by node. A guest that stopped
     /// opening directories pages through a listing over several requests, and a
     /// walk reads a subdirectory before it finishes its parent, so several are
@@ -202,9 +198,9 @@ pub struct Server {
     /// `dir_handles`, released by RELEASEDIR. Without a limit the guest alone
     /// would decide how many of the process's descriptors it takes. See
     /// [`VmOpenFiles::budget`](super::budget::VmOpenFiles::budget) for why the
-    /// number is derived and not written down, and [`DescriptorBudget`] for why
-    /// it is shared.
-    budget: Arc<DescriptorBudget>,
+    /// number is derived and not written down, and [`descriptor::Budget`] for
+    /// why it is shared.
+    budget: Arc<descriptor::Budget>,
     /// Whether the request holds a descriptor that no handle or cache counts.
     ///
     /// The descriptor is one the request made room for, or a parked one it took
@@ -262,8 +258,8 @@ pub struct Server {
     /// a test cannot tell a working guard from one that never fires.
     host_syncs: AtomicU64,
     /// SETLKW requests waiting for a lock another holder has, oldest first.
-    /// See [`LockWaiter`].
-    lock_waiters: Vec<LockWaiter>,
+    /// See [`lock::Waiter`].
+    lock_waiters: Vec<lock::Waiter>,
     /// The `(dev, ino)` of the file that the slow request in progress writes
     /// with the server unlocked, or `None` when no slow request writes a file.
     ///
@@ -278,7 +274,7 @@ pub struct Server {
     /// The SETLKW `lock` has just declined to answer. `serve_ready` takes it
     /// before it returns, with the chain it belongs to; nothing else runs in
     /// between, since both happen inside one request.
-    lock_to_park: Option<PendingLock>,
+    lock_to_park: Option<lock::Pending>,
 }
 
 impl Server {
@@ -295,7 +291,7 @@ impl Server {
             reserve: vmm_reserve(0, 1, false),
             bound: Bound::Process,
         };
-        let budget = Arc::new(DescriptorBudget::with_bound(
+        let budget = Arc::new(descriptor::Budget::with_bound(
             open_files.budget(),
             open_files.bound,
         ));
@@ -320,7 +316,7 @@ impl Server {
         root: PathBuf,
         writable: bool,
         cache_policy: CachePolicy,
-        budget: &Arc<DescriptorBudget>,
+        budget: &Arc<descriptor::Budget>,
         exports: usize,
     ) -> io::Result<Self> {
         // The export root, asked once before a guest exists and the only
@@ -470,7 +466,9 @@ impl Server {
     /// starts them after it confines the process and joins them with its other
     /// helper threads. Until then a READDIRPLUS finds nothing prepared and
     /// reads the host.
-    pub(crate) fn readahead_workers(&self) -> (Vec<impl FnOnce() + Send + 'static>, ReadaheadStop) {
+    pub(crate) fn readahead_workers(
+        &self,
+    ) -> (Vec<impl FnOnce() + Send + 'static>, readahead::Stop) {
         let workers = if self.readahead_enabled() {
             self.readahead.workers()
         } else {
@@ -536,7 +534,7 @@ impl Server {
         self.slow_target = None;
         // The handles are drained first, because removing a tmpfile borrows the
         // whole device to resolve its directory.
-        let handles: Vec<FileHandle> = self.handles.drain().map(|(_, handle)| handle).collect();
+        let handles: Vec<file::Handle> = self.handles.drain().map(|(_, handle)| handle).collect();
         for handle in handles {
             let _ = self.remove_temporary(handle);
         }
@@ -974,9 +972,9 @@ pub(super) mod testing {
 
     /// Returns `req` as a request laid out in `mem` at `at`, with its reply at
     /// `at + 0x1000`.
-    pub(super) fn request_at(mem: &GuestRam, at: u64, req: &[u8]) -> Request {
+    pub(super) fn request_at(mem: &GuestRam, at: u64, req: &[u8]) -> dispatch::Request {
         mem.write(at, req).unwrap();
-        Request {
+        dispatch::Request {
             input: vec![(at, req.len() as u32)],
             output: vec![(at + 0x1000, 0x1000)],
             opcode: get_u32(req, 4).unwrap(),
@@ -988,7 +986,7 @@ pub(super) mod testing {
                     get_u64(req, IN_HEADER_LEN + 8).unwrap(),
                 )
             }),
-            slow: SlowKind::of(get_u32(req, 4).unwrap(), get_u32(req, IN_HEADER_LEN + 24)),
+            slow: slow::Kind::of(get_u32(req, 4).unwrap(), get_u32(req, IN_HEADER_LEN + 24)),
         }
     }
 
@@ -1002,7 +1000,7 @@ pub(super) mod testing {
     /// Runs the host work of `slow` to its reply, as the worker does.
     ///
     /// Returns the number of steps the work took.
-    pub(super) fn finish(dev: &mut Server, mem: &GuestRam, mut slow: SlowRequest) -> usize {
+    pub(super) fn finish(dev: &mut Server, mem: &GuestRam, mut slow: slow::Request) -> usize {
         let mut steps = 0;
         loop {
             steps += 1;

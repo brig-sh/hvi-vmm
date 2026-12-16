@@ -21,7 +21,7 @@ use super::*;
 pub(super) const FH0_LISTINGS_MAX: usize = 64;
 
 /// An open directory of the guest, with the entries its READDIR pages through.
-pub(super) struct DirHandle {
+pub(super) struct Handle {
     /// The descriptor that FSYNCDIR syncs, which a slow request in progress can
     /// keep open after the handle is released.
     pub(super) file: Arc<File>,
@@ -225,7 +225,7 @@ impl Server {
         let fh = self.next_handle();
         self.dir_handles.insert(
             fh,
-            DirHandle {
+            Handle {
                 file: Arc::new(file),
                 entries,
             },

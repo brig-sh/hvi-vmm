@@ -80,8 +80,8 @@ pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
              anyway"
         );
     }
-    // One budget for every export; see `server::DescriptorBudget`.
-    let budget = Arc::new(server::DescriptorBudget::with_bound(
+    // One budget for every export; see `server::descriptor::Budget`.
+    let budget = Arc::new(server::descriptor::Budget::with_bound(
         open_files.budget(),
         open_files.bound,
     ));
