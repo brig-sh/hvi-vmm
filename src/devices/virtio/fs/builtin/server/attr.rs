@@ -1040,7 +1040,7 @@ mod tests {
     // The private attribute decides what the guest sees as ownership, so a
     // wrong answer reads as a permissions problem rather than a crash.
     #[test]
-    fn the_guests_ownership_survives_a_descriptor_round_trip() {
+    fn guest_ownership_survives_a_descriptor_round_trip() {
         let (dir, mut dev) = fixture_with_access(true);
 
         // CREATE runs initialize_guest_metadata, which writes the attribute.
@@ -1085,7 +1085,7 @@ mod tests {
     // the link itself. The attribute must land on the link, not on the file it
     // names.
     #[test]
-    fn a_symlink_carries_its_own_xattrs_through_a_descriptor() {
+    fn symlink_carries_its_own_xattrs_through_a_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("target"), b"x").unwrap();
         std::os::unix::fs::symlink("target", dir.join("link")).unwrap();
@@ -1120,7 +1120,7 @@ mod tests {
 
     // The guest can neither write the private attribute nor list it.
     #[test]
-    fn the_private_xattr_is_still_hidden_from_the_guest() {
+    fn private_xattr_is_hidden_from_the_guest() {
         let (dir, mut dev) = fixture_with_access(true);
         let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
         let issue = lookup_node(&mut dev, etc, b"issue");
@@ -1338,7 +1338,7 @@ mod tests {
     // reuses an inode number for a new file while the guest still holds a
     // lookup of the unlinked one, and then the cached value is wrong.
     #[test]
-    fn a_new_path_for_a_known_inode_drops_the_cached_guest_attribute() {
+    fn new_path_for_a_known_inode_drops_the_cached_guest_attribute() {
         let (dir, mut dev) = fixture_with_access(true);
         let etc_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
         let issue_node = lookup_node(&mut dev, etc_node, b"issue");
@@ -1554,8 +1554,8 @@ mod tests {
         let mut chown = vec![0u8; 88];
         chown[0..4].copy_from_slice(&(FATTR_UID | FATTR_GID | FATTR_MODE).to_le_bytes());
         chown[68..72].copy_from_slice(&0o600u32.to_le_bytes());
-        chown[72..76].copy_from_slice(&1000u32.to_le_bytes());
         chown[76..80].copy_from_slice(&1000u32.to_le_bytes());
+        chown[80..84].copy_from_slice(&1000u32.to_le_bytes());
         let out = dev.handle_fuse(&request(SETATTR, issue, &chown), 4096);
         assert_eq!(get_u32(&out, 4), Some(0), "chown/chmod of an orphan");
 
@@ -1579,6 +1579,11 @@ mod tests {
             get_u32(&out, OUT_HEADER_LEN + 16 + 68),
             Some(1000),
             "and so does every reply after it"
+        );
+        assert_eq!(
+            get_u32(&out, OUT_HEADER_LEN + 16 + 72),
+            Some(1000),
+            "with the guest's gid"
         );
         let _ = fs::remove_dir_all(dir);
     }
@@ -1738,7 +1743,7 @@ mod tests {
     // guest's answer. Serving it from a descriptor would report success for a
     // path the guest cannot reach.
     #[test]
-    fn a_stat_error_that_is_not_enoent_is_not_masked_by_a_handle() {
+    fn stat_error_that_is_not_enoent_is_not_masked_by_a_handle() {
         let (dir, mut dev) = fixture_with_access(true);
         let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
         let issue = lookup_node(&mut dev, etc, b"issue");
@@ -1774,7 +1779,7 @@ mod tests {
     // size branch refuses a handle that was not opened for writing. Which
     // handle answers must not depend on hash-map order.
     #[test]
-    fn a_truncate_on_an_orphan_finds_the_writable_handle() {
+    fn truncate_on_an_orphan_finds_the_writable_handle() {
         let (dir, mut dev) = fixture_with_access(true);
         let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
         let issue = lookup_node(&mut dev, etc, b"issue");
@@ -1805,7 +1810,7 @@ mod tests {
     // O_NONBLOCK, and a guest that asks about a pipe nobody opens cannot stall
     // its share and that vCPU.
     #[test]
-    fn a_fifos_attributes_do_not_block_the_device() {
+    fn fifo_attributes_do_not_block_the_device() {
         let (dir, mut dev) = fixture_with_access(true);
         let mut mknod = vec![0u8; 16];
         mknod[0..4].copy_from_slice(&(S_IFIFO | 0o600).to_le_bytes());

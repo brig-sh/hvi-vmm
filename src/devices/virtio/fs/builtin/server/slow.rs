@@ -785,7 +785,7 @@ mod tests {
     // The writes a failed sync was for stay pending, so the next SYNCFS syncs
     // again rather than treating the batch as done.
     #[test]
-    fn a_failed_volume_sync_is_reported_and_retried() {
+    fn failed_volume_sync_is_reported_and_retried() {
         let (_dir, mut dev) = fixture_with_access(true);
         write_and_close(&mut dev, "file", b"hello");
 

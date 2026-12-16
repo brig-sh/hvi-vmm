@@ -918,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn init_always_negotiates_parallel_diroops() {
+    fn init_always_negotiates_parallel_dirops() {
         const PARALLEL_DIROPS: u32 = 1 << 18;
         for (writable, cache) in [
             (false, CachePolicy::Auto),

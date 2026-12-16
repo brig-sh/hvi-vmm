@@ -1067,7 +1067,7 @@ mod tests {
     // through whatever the open asked, so the handle's own flag is the only
     // thing left holding an O_RDONLY open to reading.
     #[test]
-    fn a_read_only_orphan_open_that_truncates_cannot_write() {
+    fn read_only_orphan_open_that_truncates_cannot_write() {
         let (dir, mut dev, issue, _fh) = orphan_fixture();
         let mut input = vec![0u8; 8];
         input[0..4].copy_from_slice(&LINUX_O_TRUNC.to_le_bytes());
@@ -1094,7 +1094,7 @@ mod tests {
     // The ordinary open strips setuid and setgid when the guest asks for it,
     // and so must the open of an orphan.
     #[test]
-    fn an_orphan_open_that_kills_suid_clears_the_bits() {
+    fn orphan_open_that_kills_suid_clears_the_bits() {
         let (dir, mut dev, issue, _fh) = orphan_fixture();
         let mut chmod = vec![0u8; 88];
         chmod[0..4].copy_from_slice(&FATTR_MODE.to_le_bytes());
@@ -1124,7 +1124,7 @@ mod tests {
     // carrying them is not a request for write access. `node_handle` prefers a
     // writable handle, so a mismarked one would be chosen and then fail.
     #[test]
-    fn a_read_only_open_with_o_trunc_is_not_a_writable_handle() {
+    fn read_only_open_with_o_trunc_is_not_a_writable_handle() {
         let (dir, mut dev) = fixture_with_access(true);
         let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
         let issue = lookup_node(&mut dev, etc, b"issue");
@@ -1195,7 +1195,7 @@ mod tests {
 
     // Linux reserves the fourth O_ACCMODE value.
     #[test]
-    fn a_reserved_access_mode_is_refused() {
+    fn reserved_access_mode_is_refused() {
         let (dir, dev) = fixture_with_access(true);
         let name = CString::new("bad").unwrap();
         let err = host::open_file_at(dev.dirs.root_fd(), &name, LINUX_O_ACCMODE, true, 0o600)
@@ -1261,7 +1261,7 @@ mod tests {
         });
         let errno = rx
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("opening a FIFO blocked the device");
+            .expect("opening a FIFO should not block the device");
         assert_eq!(errno, -EPERM);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1269,7 +1269,7 @@ mod tests {
     // A lock file is opened `O_CREAT|O_RDONLY`, since the caller wants an inode
     // to lock, not the bytes.
     #[test]
-    fn a_read_only_create_can_take_a_lock() {
+    fn read_only_create_can_take_a_lock() {
         let (dir, mut dev) = fixture_with_access(true);
         let mut create = vec![0u8; 16];
         // Access mode O_RDONLY, which is what those callers send.

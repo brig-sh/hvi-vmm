@@ -346,7 +346,7 @@ mod tests {
     // The waiter's SETLKW must not hold the device: the holder's RELEASE has to
     // get through, and the waiter is then answered in that same drain.
     #[test]
-    fn a_setlkw_on_a_lock_the_guest_holds_parks_and_is_answered_at_the_release() {
+    fn setlkw_on_a_lock_the_guest_holds_parks_and_is_answered_at_the_release() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("f"), b"").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
@@ -390,7 +390,7 @@ mod tests {
     // `handle_fuse` directly, so the drain that answers the waiter has no new
     // chain. It is the retry on its own, which the worker runs on its tick.
     #[test]
-    fn a_setlkw_on_a_posix_lock_parks_and_a_bare_drain_answers_it() {
+    fn setlkw_on_a_posix_lock_parks_and_a_bare_drain_answers_it() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("f"), b"").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
@@ -428,7 +428,7 @@ mod tests {
     // A host process holds the lock. Nothing on the device moves when it lets
     // go, so the waiter is answered by whichever drain comes next.
     #[test]
-    fn a_setlkw_on_a_lock_a_host_process_holds_parks_until_it_is_given_up() {
+    fn setlkw_on_a_lock_a_host_process_holds_parks_until_it_is_given_up() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("f"), b"").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
@@ -457,7 +457,7 @@ mod tests {
     // entries. The SETLKW that would take more is answered ENOLCK, and the ones
     // already parked still get their lock.
     #[test]
-    fn a_ring_a_quarter_full_of_waiters_refuses_the_next_with_enolck() {
+    fn ring_a_quarter_full_of_waiters_refuses_the_next_with_enolck() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("f"), b"").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
@@ -634,7 +634,7 @@ mod tests {
     // but a waiter whose handle is gone has nothing to lock, and an answer is
     // better than a chain that is never completed.
     #[test]
-    fn a_waiter_whose_handle_is_released_is_answered_ebadf() {
+    fn waiter_whose_handle_is_released_is_answered_ebadf() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("f"), b"").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
@@ -905,7 +905,7 @@ mod tests {
     // with the session. One left behind would complete into a ring the rebooted
     // guest laid out anew.
     #[test]
-    fn a_reset_drops_the_parked_lock_waiters() {
+    fn reset_drops_the_parked_lock_waiters() {
         let (dir, mut dev) = fixture_with_access(true);
         fs::write(dir.join("f"), b"").unwrap();
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");

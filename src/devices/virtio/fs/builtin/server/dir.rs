@@ -1097,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn opendir_below_a_swapped_directory_lists_nothing_outside() {
+    fn readdir_below_a_swapped_directory_lists_nothing_outside() {
         let (dir, mut dev) = fixture_with_access(true);
         let outside = outside_path("listing");
         fs::create_dir_all(outside.join("sub")).unwrap();
@@ -1115,20 +1115,15 @@ mod tests {
              below would prove nothing"
         );
 
-        let out = dev.handle_fuse(&request(OPENDIR, sub, &[0u8; 8]), 4096);
-        let status = i32::from_le_bytes(out[4..8].try_into().unwrap());
-        assert_ne!(status, 0, "OPENDIR opened a directory outside the export");
-        if status == 0 {
-            let fh = get_u64(&out, OUT_HEADER_LEN).unwrap();
-            let mut readdir = vec![0u8; 40];
-            readdir[0..8].copy_from_slice(&fh.to_le_bytes());
-            readdir[16..20].copy_from_slice(&4096u32.to_le_bytes());
-            let out = dev.handle_fuse(&request(READDIR, sub, &readdir), 8192);
-            assert!(
-                !out.windows(7).any(|w| w == b"witness"),
-                "READDIR listed a host directory outside the export"
-            );
-        }
+        // The kernel lists a caching share with fh 0, and sends no OPENDIR.
+        let mut readdir = vec![0u8; 40];
+        readdir[16..20].copy_from_slice(&4096u32.to_le_bytes());
+        let out = dev.handle_fuse(&request(READDIR, sub, &readdir), 8192);
+        assert_eq!(
+            get_u32(&out, 4),
+            Some(-ENOENT as u32),
+            "READDIR listed a directory that the export does not hold"
+        );
 
         let _ = fs::remove_file(dir.join("d"));
         let _ = fs::remove_dir_all(&outside);

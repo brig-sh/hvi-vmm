@@ -1403,7 +1403,7 @@ mod tests {
         fs::write(dir.join("f"), b"x").unwrap();
         let node = lookup_node(dev, FUSE_ROOT_ID, b"f");
         let fh = try_open(dev, node, 0)
-            .expect("refused while the other exports held only cached directories");
+            .expect("an open should succeed while the other exports hold only cached directories");
         release_handle(dev, node, fh);
 
         for (dir, _) in exports {
@@ -2004,7 +2004,7 @@ mod tests {
         for _ in 0..2 {
             let worst = done_rx
                 .recv_timeout(std::time::Duration::from_secs(60))
-                .expect("a worker did not finish: deadlock or panic");
+                .expect("each worker should finish");
             assert!(
                 worst <= LIMIT + 2,
                 "the VM held {worst} descriptors against a budget of {LIMIT}"
@@ -2159,7 +2159,7 @@ mod tests {
         }
         for node in &nodes {
             let fh = open_again_once(&mut dev, *node)
-                .expect("refused twice after the handles were released");
+                .expect("an open should succeed once the handles are released");
             release_handle(&mut dev, *node, fh);
         }
         assert!(refused > 0, "the host never refused, so nothing was tested");
