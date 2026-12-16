@@ -1,6 +1,6 @@
 # Measuring performance
 
-The unit tests in `src/devices/virtio/fs/builtin/server.rs` drive the FUSE
+The unit tests in `src/devices/virtio/fs/builtin/server/` drive the FUSE
 handlers directly: no guest, no virtqueue, no VM exits. That is the right shape
 for correctness, and it is blind to everything that decides how fast the
 filesystem feels. A change that made small writes 2.6 times slower passed every
