@@ -74,6 +74,9 @@ pub(super) struct SocketNode {
     /// socket to 1 January 1970, which misleads anything that ages or sorts
     /// what it finds in a directory.
     pub(super) time: (u64, u32),
+    /// The time the guest bound the socket, as seconds and nanoseconds since
+    /// the epoch, reported as the birth time in a STATX reply.
+    pub(super) btime: (u64, u32),
 }
 
 /// A host inode the guest knows by a node id.
@@ -237,12 +240,14 @@ impl Server {
         }
         let ino = self.next_socket_ino;
         self.next_socket_ino = self.next_socket_ino.saturating_add(1);
+        let now = host::now_parts();
         let socket = SocketNode {
             mode: S_IFSOCK | (mode & 0o7777),
             uid: context.uid,
             gid: context.gid,
             ino,
-            time: host::now_parts(),
+            time: now,
+            btime: now,
         };
         self.sockets.insert(path.clone(), socket);
         let node = self.socket_node_id(&path, ino);

@@ -366,6 +366,9 @@ impl Server {
     }
 
     pub(super) fn statx(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
+        if let Some((_, socket)) = self.socket_at(node) {
+            return Ok(socket_statx_out(node, socket));
+        }
         let flags = get_u32(input, 0).ok_or(EINVAL)?;
         let fh = get_u64(input, 8).ok_or(EINVAL)?;
         // The guest sends STATX in place of GETATTR when a program asks for
@@ -937,6 +940,43 @@ fn statx_out(node: u64, meta: &Stat, cache_seconds: u64, guest: GuestAttr) -> Ve
     put_statx_time(&mut out, birth_seconds, birth_nanos as i64);
     put_statx_time(&mut out, meta.ctime(), meta.ctime_nsec());
     put_statx_time(&mut out, meta.mtime(), meta.mtime_nsec());
+    for _ in 0..4 {
+        put_u32(&mut out, 0);
+    }
+    for _ in 0..14 {
+        put_u64(&mut out, 0);
+    }
+    debug_assert_eq!(out.len(), 288);
+    out
+}
+
+/// Returns the STATX reply for a socket this device holds.
+///
+/// Like its GETATTR reply it is never cached.
+fn socket_statx_out(node: u64, socket: SocketNode) -> Vec<u8> {
+    let mut out = Vec::with_capacity(288);
+    put_u64(&mut out, 0);
+    put_u32(&mut out, 0);
+    put_u32(&mut out, 0);
+    put_u64(&mut out, 0);
+    put_u64(&mut out, 0);
+
+    put_u32(&mut out, STATX_BASIC_STATS | STATX_BTIME);
+    put_u32(&mut out, 4096);
+    put_u64(&mut out, 0);
+    put_u32(&mut out, 1);
+    put_u32(&mut out, socket.uid);
+    put_u32(&mut out, socket.gid);
+    put_u16(&mut out, socket.mode as u16);
+    put_u16(&mut out, 0);
+    put_u64(&mut out, node);
+    put_u64(&mut out, 0);
+    put_u64(&mut out, 0);
+    put_u64(&mut out, 0);
+    // Access, birth, change and modification time, in that order.
+    for (seconds, nanos) in [socket.time, socket.btime, socket.time, socket.time] {
+        put_statx_time(&mut out, seconds as i64, i64::from(nanos));
+    }
     for _ in 0..4 {
         put_u32(&mut out, 0);
     }
@@ -2395,6 +2435,71 @@ mod tests {
         truncate[8..16].copy_from_slice(&fh.to_le_bytes());
         let out = dev.handle_fuse(&request(SETATTR, issue, &truncate), 4096);
         assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), -EBADF);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The guest kernel checks the type in a STATX reply against the inode it
+    // holds, and a program that asks for the creation time reaches a socket
+    // through STATX alone.
+    #[test]
+    fn statx_of_socket_agrees_with_getattr() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let mut payload = Vec::new();
+        put_u32(&mut payload, S_IFSOCK | 0o700);
+        put_u32(&mut payload, 0);
+        put_u32(&mut payload, 0);
+        put_u32(&mut payload, 0);
+        payload.extend_from_slice(b"control.sock\0");
+        let out = dev.handle_fuse(&request(MKNOD, FUSE_ROOT_ID, &payload), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "MKNOD");
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"control.sock");
+        let mut chown = vec![0u8; 88];
+        chown[0..4].copy_from_slice(&(FATTR_UID | FATTR_GID).to_le_bytes());
+        chown[76..80].copy_from_slice(&1000u32.to_le_bytes());
+        chown[80..84].copy_from_slice(&1001u32.to_le_bytes());
+        let out = dev.handle_fuse(&request(SETATTR, node, &chown), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+
+        let attr = dev.handle_fuse(&request(GETATTR, node, &[0u8; 16]), 4096);
+        assert_eq!(get_u32(&attr, 4), Some(0), "GETATTR");
+        let statx = dev.handle_fuse(&request(STATX, node, &[0u8; 24]), 4096);
+        assert_eq!(get_u32(&statx, 4), Some(0), "STATX");
+        assert_eq!(statx.len(), OUT_HEADER_LEN + 288);
+
+        let mask = get_u32(&statx, OUT_HEADER_LEN + 32).unwrap();
+        assert_eq!(mask, STATX_BASIC_STATS | STATX_BTIME);
+        let mode = u32::from(u16::from_le_bytes(
+            statx[OUT_HEADER_LEN + 60..OUT_HEADER_LEN + 62]
+                .try_into()
+                .unwrap(),
+        ));
+        assert_eq!(mode, S_IFSOCK | 0o700);
+        assert_eq!(Some(mode), get_u32(&attr, OUT_HEADER_LEN + 16 + 60));
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 64), Some(node), "ino");
+        assert_eq!(
+            get_u64(&statx, OUT_HEADER_LEN + 64),
+            get_u64(&attr, OUT_HEADER_LEN + 16),
+        );
+        assert_eq!(get_u32(&statx, OUT_HEADER_LEN + 52), Some(1000), "uid");
+        assert_eq!(get_u32(&statx, OUT_HEADER_LEN + 56), Some(1001), "gid");
+        // Birth time, then the modification time that GETATTR reports too.
+        let seconds = get_u64(&attr, OUT_HEADER_LEN + 16 + 32);
+        assert_ne!(seconds, Some(0));
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 32 + 80), seconds, "btime");
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 32 + 112), seconds, "mtime");
+
+        // A `touch` moves the other times and leaves the birth time.
+        let mut touch = vec![0u8; 88];
+        touch[0..4].copy_from_slice(&FATTR_MTIME.to_le_bytes());
+        touch[40..48].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+        let out = dev.handle_fuse(&request(SETATTR, node, &touch), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+        let statx = dev.handle_fuse(&request(STATX, node, &[0u8; 24]), 4096);
+        let touched = Some(1_000_000_000);
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 32 + 64), touched, "atime");
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 32 + 80), seconds, "btime");
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 32 + 96), touched, "ctime");
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 32 + 112), touched, "mtime");
         let _ = fs::remove_dir_all(dir);
     }
 }
