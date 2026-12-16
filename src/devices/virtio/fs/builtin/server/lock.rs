@@ -262,13 +262,6 @@ impl Server {
     }
 }
 
-pub(super) fn ranges_overlap(left: u64, right: u64, length: u64) -> bool {
-    if length == 0 {
-        return false;
-    }
-    left < right.saturating_add(length) && right < left.saturating_add(length)
-}
-
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
