@@ -14,8 +14,8 @@
 
 //! The tree of an export as the guest knows it.
 //!
-//! The methods here map a node to its host path and directory, serve LOOKUP
-//! and FORGET, and serve the requests that add, remove and rename entries.
+//! The methods here map a node to its host path and directory, serve LOOKUP and
+//! FORGET, and serve the requests that add, remove and rename entries.
 
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -31,31 +31,29 @@ use super::{file, Server};
 
 /// The `st_dev` synthetic inodes are numbered under.
 ///
-/// `inode_ids` is keyed by the host's `(dev, ino)`, so a synthetic node needs
-/// a device number no `stat` can return. macOS `dev_t` is 32-bit, so the top
-/// of the 64-bit space cannot collide.
+/// `inode_ids` is keyed by the host's `(dev, ino)`, so a synthetic node needs a
+/// device number no `stat` can return. macOS `dev_t` is 32-bit, so the top of
+/// the 64-bit space cannot collide.
 const SOCKET_DEV: u64 = u64::MAX;
 
-/// Most paths one node will remember at once (#34).
+/// The most paths one node remembers at once.
 ///
 /// A node keeps every path that resolves to its inode, because a hard link
 /// gives the same file another name and the guest may use any of them.
-/// Nothing removed one, so the list only ever grew, and `node_path` walks it
-/// on every resolution.
+/// `node_path` checks the paths in turn whenever a node has more than one.
 ///
-/// A guest reaches this by hard-linking one inode under many names and
-/// looking each one up. A guest *rename* does not: `rewrite_node_paths`
-/// updates the existing entry in place. Host-side churn inside the export
-/// reaches it too, since a new name for a known inode is a new alias however
-/// it was made.
+/// A guest grows the list by hard-linking one inode under many names and
+/// looking each one up. A guest *rename* does not, since it updates the
+/// existing entry in place. Host-side links inside the export grow it too,
+/// since a new name for a known inode is a new alias however it was made.
 ///
-/// Sixteen is well past what a real tree needs -- a file with sixteen live
-/// hard links is already unusual -- and small enough that the walk stays
+/// The bound is well past what a real tree needs, since a file with that many
+/// live hard links is already unusual, and small enough that the check stays
 /// cheap.
 const MAX_NODE_ALIASES: usize = 16;
 
-/// A guest-created Unix socket, held in the device rather than on the host. See
-/// `Server::sockets`.
+/// A guest-created Unix socket, held in the device rather than on the host (see
+/// `Server::sockets`).
 #[derive(Clone, Copy)]
 pub(super) struct SocketNode {
     /// `S_IFSOCK` and the permission bits. Kept here so `chmod` on a socket
@@ -63,34 +61,40 @@ pub(super) struct SocketNode {
     pub(super) mode: u32,
     pub(super) uid: u32,
     pub(super) gid: u32,
-    /// Stable for the socket's whole life. A guest that looks the path up
-    /// again after its cache is dropped has to arrive at the same inode, or
-    /// the socket the server is bound to becomes unreachable.
+    /// The inode number, stable for the socket's whole life.
+    ///
+    /// A guest that looks the path up again after its cache is dropped has to
+    /// arrive at the same inode, or the socket its server is bound to becomes
+    /// unreachable.
     pub(super) ino: u64,
     /// Seconds and nanoseconds since the epoch, reported for all three of
     /// atime, mtime and ctime.
     ///
-    /// There is no host file to read a time off, and reporting zero -- which
-    /// this did at first -- dates every socket to 1 January 1970. That is
-    /// visibly wrong in a listing and worse than cosmetic for anything that
-    /// ages or sorts what it finds in a directory, `/tmp` reapers being the
-    /// obvious example.
+    /// There is no host file to read a time from. A zero time would date every
+    /// socket to 1 January 1970, which misleads anything that ages or sorts
+    /// what it finds in a directory.
     pub(super) time: (u64, u32),
 }
 
+/// A host inode the guest knows by a node id.
 pub(super) struct Node {
+    /// The host `(dev, ino)` of the inode.
     pub(super) key: (u64, u64),
+    /// The paths known to lead to the inode, at most [`MAX_NODE_ALIASES`], and
+    /// empty once the guest unlinked the last of them.
     pub(super) paths: Vec<PathBuf>,
+    /// The lookups the guest has not yet given back with FORGET.
     pub(super) lookups: u64,
-    /// How many open file handles name this node. FORGET is the most frequent
-    /// request a build sends, and both it and every unlink ask whether the
-    /// node is still held; counting here answers that without walking the
-    /// handle table each time.
+    /// The number of open file handles that name this node, so FORGET and
+    /// unlink can tell whether the node is held without walking the handle
+    /// table.
     pub(super) open_handles: u64,
-    /// Cached `com.nofire.hvi.linux-attr`. `Some(None)` means "checked, not
-    /// present" so a miss costs no syscall either. Invalidated whenever this
-    /// module writes the xattr or changes ownership/mode. macOS only; on
-    /// Linux `guest_attr` has no xattr path, so this is simply never filled.
+    /// The cached `com.nofire.hvi.linux-attr` xattr, or `None` when it has not
+    /// been read.
+    ///
+    /// `Some(None)` records that the xattr is absent, so a miss costs no
+    /// syscall either. The cache is cleared when the server writes the xattr or
+    /// changes ownership or mode, and when the node gains a path.
     pub(super) guest_attr: Option<Option<GuestAttr>>,
 }
 
@@ -120,8 +124,8 @@ impl Server {
         } else {
             parent_path.join(OsStr::from_bytes(name))
         };
-        // A socket this device holds has no host entry to stat, so it is
-        // looked for before the error is reported rather than after.
+        // A socket this device holds has no host entry to stat, so it is looked
+        // for before the host is asked.
         if let Some(socket) = self.sockets.get(&path).copied() {
             let node = self.socket_node_id(&path, socket.ino);
             self.record_lookup(node);
@@ -138,8 +142,8 @@ impl Server {
             //
             // The cost is a name created on the host that stays invisible to
             // the guest until the entry expires, which is why this validity is
-            // capped rather than taken from `cache_seconds`. See
-            // [`attr::NEGATIVE_CACHE_SECS`].
+            // capped at `attr::NEGATIVE_CACHE_SECS` rather than taken from
+            // `cache_seconds`.
             Err(ENOENT) if self.negative_cache_seconds() > 0 => {
                 return Ok(attr::negative_entry_out(self.negative_cache_seconds()))
             }
@@ -152,17 +156,18 @@ impl Server {
 
     /// Returns the path of a name the guest asked for below `parent`.
     ///
-    /// Naming a child is all this does. The walk each caller runs next is
-    /// what decides whether the parent is a directory inside the export, and
-    /// answering that here as well would be a second walk for the same
-    /// question. A directory symlink inside the export is expanded by that
-    /// walk, so a mutation below one still lands where the guest means.
+    /// Only the name is checked. The caller must resolve the parent through the
+    /// directory cache, whose walk decides whether it is a directory inside the
+    /// export and expands a directory symlink on the way.
     pub(super) fn child_path(&self, parent: u64, name: &[u8]) -> Result<PathBuf, i32> {
         dispatch::validate_mutation_name(name)?;
         let parent = self.node_path(parent)?;
         Ok(parent.join(OsStr::from_bytes(name)))
     }
 
+    /// Returns the entry reply for `path`, which the request just created.
+    ///
+    /// Counts the guest's lookup of the new entry.
     fn new_entry(&mut self, path: PathBuf) -> Result<Vec<u8>, i32> {
         let meta = self.stat_path(&path)?;
         let node = self.node_for(path.clone(), &meta);
@@ -195,9 +200,8 @@ impl Server {
                 let (dirfd, name) = self.path_entry(&self.relative_path(&path)?)?;
                 host::mkfifoat(dirfd, &name, host_mode)?;
             }
-            // A socket is served from this device rather than created on the
-            // host: see `Server::sockets`. `bind(2)` in the guest is what lands
-            // here, and it expects the entry to exist afterwards.
+            // `bind(2)` in the guest sends this, and expects the entry to exist
+            // afterwards.
             S_IFSOCK => return self.create_socket(path, mode, context),
             // Never create host device nodes from a guest.
             _ => return Err(EPERM),
@@ -240,8 +244,8 @@ impl Server {
         Ok(attr::socket_entry_out(node, socket))
     }
 
-    /// The node id for a socket, allocated once and then remembered, so a
-    /// lookup after the guest dropped its cache lands on the same inode.
+    /// Returns the node id of the socket at `path`, allocated on first use, so
+    /// a lookup after the guest dropped its cache lands on the same inode.
     pub(super) fn socket_node_id(&mut self, path: &Path, ino: u64) -> u64 {
         let key = (SOCKET_DEV, ino);
         if let Some(node) = self.inode_ids.get(&key) {
@@ -263,7 +267,8 @@ impl Server {
         node
     }
 
-    /// The socket at `node`, if that node is one.
+    /// Returns the path and record of the socket at `node`, or `None` when the
+    /// node is not a socket.
     pub(super) fn socket_at(&self, node: u64) -> Option<(PathBuf, SocketNode)> {
         let remembered = self.nodes.get(&node)?;
         if remembered.key.0 != SOCKET_DEV {
@@ -323,6 +328,7 @@ impl Server {
         self.new_entry(new_path)
     }
 
+    /// Serves UNLINK, or RMDIR when `directory` is set.
     pub(super) fn remove(
         &mut self,
         parent: u64,
@@ -332,8 +338,8 @@ impl Server {
         self.require_writable()?;
         let name = dispatch::nul_name(input, 0)?;
         let path = self.child_path(parent, name)?;
-        // Unlinking a socket takes it out of this device and leaves the host
-        // alone, because putting it there was never part of creating it.
+        // A socket exists only in this device, so unlinking it leaves the host
+        // alone.
         if !directory && self.sockets.remove(&path).is_some() {
             let stale: Vec<u64> = self
                 .nodes
@@ -356,6 +362,7 @@ impl Server {
         Ok(Vec::new())
     }
 
+    /// Serves RENAME, or RENAME2 when `version2` is set.
     pub(super) fn rename(
         &mut self,
         old_parent: u64,
@@ -406,22 +413,19 @@ impl Server {
     /// Moves the recorded paths of whatever was renamed.
     ///
     /// Renaming a directory moves every path beneath it, and finding those
-    /// means looking at all of them. Renaming anything else moves exactly one
-    /// path of one node, and that node is the one the inode index already
-    /// names -- so the common case, a compiler renaming a temporary over its
-    /// object, does not walk the table. The walk cost 15 ms per rename on a
-    /// tree of 87,101 files, which was the most expensive request the macro
-    /// workload made.
+    /// means looking at all of them. Renaming anything else moves one path of
+    /// the node the inode index names, so the common case, a compiler renaming
+    /// a temporary over its object, does not walk the node table.
     fn rewrite_renamed_paths(&mut self, old: &Path, new: &Path, old_meta: &Stat) {
         if old_meta.is_dir() {
             self.rewrite_node_paths(old, new);
             return;
         }
-        // The stat above reads whatever the old name led to at that moment,
+        // `old_meta` is what the old name led to when the caller stat'd it,
         // which is not always the file the guest looked up: a host process can
         // replace it within the guest's attribute validity window. The index
         // then names no node for this inode, and the node that still records
-        // the old path would keep it and answer ENOENT.
+        // the old path would keep it and answer ENOENT, so the table is walked.
         let node_id = self
             .inode_ids
             .get(&(old_meta.dev(), old_meta.ino()))
@@ -437,6 +441,8 @@ impl Server {
         }
     }
 
+    /// Moves every recorded path at or below `old` to the same place below
+    /// `new`.
     fn rewrite_node_paths(&mut self, old: &Path, new: &Path) {
         for node in self.nodes.values_mut() {
             for path in &mut node.paths {
@@ -452,6 +458,8 @@ impl Server {
         }
     }
 
+    /// Swaps the recorded paths at or below `left` with those at or below
+    /// `right`.
     fn exchange_node_paths(&mut self, left: &Path, right: &Path) {
         for node in self.nodes.values_mut() {
             for path in &mut node.paths {
@@ -472,22 +480,20 @@ impl Server {
         }
     }
 
-    /// Reads a symlink through the export's descriptors (#30).
+    /// Reads the target of the symlink `node` through the export's descriptors.
     ///
-    /// The explicit "is it a symlink" check is gone rather than lost:
-    /// `readlinkat` answers EINVAL for anything that is not one, which is the
-    /// errno the check was producing by hand, and it answers it without a
-    /// second syscall that could disagree with the first.
+    /// `readlinkat` answers EINVAL for anything that is not a symlink, so no
+    /// stat is taken first, and no second syscall can disagree with it.
     pub(super) fn readlink(&mut self, node: u64) -> Result<Vec<u8>, i32> {
         let (dirfd, name) = self.node_entry(node)?;
         host::readlinkat(dirfd, &name)
     }
 
-    /// A node's path relative to the export root.
+    /// Returns the path of `node` relative to the export root.
     ///
-    /// The node map still stores absolute paths, so this is the bridge between
-    /// it and the descriptor cache while the call sites move over (#30). The
-    /// root itself yields an empty path, which the cache reads as "the root".
+    /// The node map stores absolute paths, and the descriptor cache takes
+    /// relative ones. The root itself yields an empty path, which the cache
+    /// reads as the root.
     pub(super) fn node_relative_path(&self, node: u64) -> Result<PathBuf, i32> {
         let path = self.node_path(node)?;
         // A node path that is not below the root is a bug in the node
@@ -499,8 +505,8 @@ impl Server {
             .to_owned())
     }
 
-    /// The path form of [`Self::node_relative_path`], for the mutations that
-    /// have built a child path but have no node for it yet.
+    /// Returns `path`, an absolute path inside the export, relative to the
+    /// export root, as [`Self::node_relative_path`] does for a node.
     pub(super) fn relative_path(&self, path: &Path) -> Result<PathBuf, i32> {
         Ok(path
             .strip_prefix(&self.root)
@@ -508,20 +514,21 @@ impl Server {
             .to_owned())
     }
 
-    /// The parent's directory descriptor and the final component, which is the
-    /// pair every `*at()` call takes.
+    /// Returns the parent's directory descriptor and the final component of
+    /// `node`, the pair an `*at()` call takes.
     ///
-    /// Errors for the export root, which has no final component. Callers that
-    /// can be handed the root deal with it before asking.
+    /// Fails with EINVAL for the export root, which has no final component, so
+    /// a caller that can be given the root handles it first.
     pub(super) fn node_entry(&mut self, node: u64) -> Result<(BorrowedFd<'_>, CString), i32> {
         let relative = self.node_relative_path(node)?;
         self.path_entry(&relative)
     }
 
-    /// The same pair for a path already known relative to the export root.
+    /// Returns the same pair as [`node_entry`](Self::node_entry) for
+    /// `relative`, a path below the export root.
     ///
-    /// LOOKUP needs this rather than the node form: the entry it is asked
-    /// about has no node yet, which is the whole point of the request.
+    /// A path serves an entry that has no node yet, such as the name a LOOKUP
+    /// or a creation asks for.
     pub(super) fn path_entry(&mut self, relative: &Path) -> Result<(BorrowedFd<'_>, CString), i32> {
         let (parent, name) = host::split_entry(relative)?;
         let dirfd = self.dir_fd(parent)?;
@@ -541,10 +548,11 @@ impl Server {
         Ok((dirfd, name))
     }
 
-    /// Both ends of a two-path operation, resolved together.
+    /// Returns the parent's descriptor and the final component of both `old`
+    /// and `new`, for a two-path operation.
     ///
-    /// Returns each parent's descriptor owned rather than borrowed, because
-    /// the borrowed form can only hand out one at a time.
+    /// Each parent's descriptor is owned rather than borrowed, because the
+    /// borrowed form can only hand out one at a time.
     fn path_entries(
         &mut self,
         old: &Path,
@@ -565,16 +573,13 @@ impl Server {
 
     /// Opens the entry a node names, for attribute work.
     ///
-    /// The export root has no parent to be asked through, so it is opened
-    /// from its own descriptor; everything else goes through its parent's.
+    /// The export root has no parent to be asked through, so it is opened from
+    /// its own descriptor; everything else goes through its parent's.
     ///
-    /// A node the guest unlinked while holding it open has no parent entry
-    /// left to open, and every caller here -- the xattr handlers and the
-    /// cached guest-attribute read -- would otherwise fail with ENOENT for a
-    /// file the guest can still reach through its descriptor. Such a node
-    /// resolves to a dup of one of its handles instead. Putting the fallback
-    /// in the resolver rather than in each handler is what keeps the next
-    /// descriptor-reachable request working without a fifth copy of it.
+    /// A node the guest unlinked while holding it open has no parent entry left
+    /// to open, and would fail with ENOENT for a file the guest can still reach
+    /// through its descriptor. Such a node resolves to a duplicate of one of
+    /// its handles instead, so no caller needs a fallback of its own.
     pub(super) fn open_node(&mut self, node: u64) -> Result<OwnedFd, i32> {
         if self.is_orphan(node) {
             let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
@@ -589,9 +594,9 @@ impl Server {
 
     /// Stats an absolute path inside the export by descriptor.
     ///
-    /// The export root is the case that has no parent to be asked through, so
-    /// it is stated from the root descriptor itself. Everything below it is a
-    /// `fstatat` on its parent.
+    /// The export root has no parent to be asked through, so it is stat'd
+    /// through the root descriptor itself. Everything below it is an `fstatat`
+    /// on its parent.
     pub(super) fn stat_path(&mut self, path: &Path) -> Result<Stat, i32> {
         let relative = path
             .strip_prefix(&self.root)
@@ -622,13 +627,15 @@ impl Server {
         }
     }
 
+    /// Returns a path of `node`, one that still leads to its inode when the
+    /// node has more than one.
     pub(super) fn node_path(&self, node: u64) -> Result<&Path, i32> {
         let remembered = self.nodes.get(&node).ok_or(ENOENT)?;
-        // With one alias there is nothing to disambiguate: a stale path still
-        // fails at the caller's real syscall with the same errno, so skipping
-        // the validating stat here does not change observable behaviour. Only
-        // hard links / concurrent renames leave more than one path, and only
-        // then is the scan below needed.
+        // With one alias there is nothing to choose between: a stale path still
+        // fails at the caller's own syscall with the same errno, so skipping
+        // the stat here changes no observable behavior. Only hard links and
+        // concurrent renames leave more than one path, and only then is the
+        // scan below needed.
         if let [only] = remembered.paths.as_slice() {
             return Ok(only.as_path());
         }
@@ -644,6 +651,8 @@ impl Server {
             .ok_or(ENOENT)
     }
 
+    /// Returns the node of the inode `meta` describes, found at `path`,
+    /// creating the node or recording `path` as an alias of it.
     pub(super) fn node_for(&mut self, path: PathBuf, meta: &Stat) -> u64 {
         let key = (meta.dev(), meta.ino());
         if let Some(node) = self.inode_ids.get(&key).copied() {
@@ -654,8 +663,8 @@ impl Server {
                 None => false,
             };
             // Copied only here, where the list is about to be shortened: the
-            // scan below resolves through `&self`, which the borrow of the
-            // node entry would otherwise hold.
+            // scan below resolves through `&self`, which the borrow of the node
+            // entry would otherwise hold.
             let stale = if crowded {
                 let candidates = self
                     .nodes
@@ -675,30 +684,20 @@ impl Server {
             };
             if let Some(remembered) = self.nodes.get_mut(&node) {
                 if !remembered.paths.contains(&path) {
-                    // A path we have not seen before resolving to an inode we
-                    // already know is either a new alias or, after an unlink
-                    // whose FORGET has not arrived yet, the host reusing the
-                    // inode number for a different file. The cached xattr
-                    // described the old occupant, so drop it: this is the one
-                    // place a node can start referring to something the cache
-                    // does not describe. A repeat lookup of an already-known
-                    // path keeps its cache, which is the hot path.
-                    // Bounded (#34). A guest that hard-links one inode under
-                    // many names, then looks each up, reaches this push every
-                    // time and nothing ever shrank the list. `node_path`
-                    // walks it on every resolution, so it costs lookups as
-                    // well as memory.
-                    //
-                    // Evict a name that no longer resolves to this inode
-                    // before one that does: a stale entry is already skipped
-                    // by `node_path`, so losing it costs nothing, while
-                    // losing a live one takes away a name the guest may still
-                    // be using. Only when every name is live does the oldest
-                    // go.
+                    // The list is bounded by `MAX_NODE_ALIASES`. A name that no
+                    // longer resolves to this inode goes before one that does:
+                    // `node_path` already skips a stale name, while a live one
+                    // may still be in use. When every name is live, the oldest
+                    // goes.
                     if let Some(stale) = stale {
                         remembered.paths.remove(stale);
                     }
                     remembered.paths.push(path);
+                    // A new path for a known inode is either a new alias or,
+                    // after an unlink whose FORGET has not arrived yet, the
+                    // host reusing the inode number for another file. The
+                    // cached xattr may describe the old file, so it is dropped.
+                    // A repeat lookup of a known path keeps it.
                     remembered.guest_attr = None;
                 }
             }
@@ -745,6 +744,9 @@ impl Server {
         }
     }
 
+    /// Takes `count` lookups off `node`.
+    ///
+    /// Drops the node once nothing holds it.
     fn forget_count(&mut self, node: u64, count: u64) {
         if node == FUSE_ROOT_ID {
             return;
@@ -760,8 +762,8 @@ impl Server {
         // stays: the handle answers requests that name the node, and the
         // descriptor outlives the guest's dentry either way. Its inode key
         // stays with it so a fresh lookup of the same file lands back on this
-        // node rather than minting a second one for the same inode. RELEASE
-        // of the last handle removes both.
+        // node rather than creating a second one for the same inode. RELEASE of
+        // the last handle removes both.
         if remembered.open_handles != 0 {
             return;
         }
@@ -770,10 +772,10 @@ impl Server {
         if self.inode_ids.get(&key) == Some(&node) {
             self.inode_ids.remove(&key);
         }
-        // Node ids are never reissued, so a descriptor parked under this one
-        // could not be matched again, and it would pin the inode until the
-        // cache filled. A later lookup of the same file mints a new id
-        // and would not reach it. The same holds for a listing.
+        // Node ids are not reused within a session, so a later lookup of the
+        // same file gets a new id and cannot reach a descriptor parked under
+        // this one, or its listing. A parked descriptor left here would keep
+        // the inode open until the cache filled.
         self.drop_parked(node);
         self.drop_fh0_listing(node);
     }
@@ -785,8 +787,8 @@ impl Server {
         }
     }
 
-    /// Records that a handle naming `node` has gone, and drops the node if
-    /// that was the last thing referring to it.
+    /// Records that a handle naming `node` has gone, and drops the node if that
+    /// was the last thing referring to it.
     ///
     /// This is the other half of the rule in `forget_count`: whichever of the
     /// two arrives last does the removal. The kernel takes an `igrab` across
@@ -807,13 +809,15 @@ impl Server {
         }
     }
 
+    /// Removes `path`, which no longer leads to the inode `meta` describes,
+    /// from that inode's node.
     fn forget_node_path(&mut self, path: &Path, meta: &Stat) {
         let key = (meta.dev(), meta.ino());
         let Some(node_id) = self.inode_ids.get(&key).copied() else {
             return;
         };
-        // Whatever happens to the node below, the name this descriptor was
-        // parked under no longer leads to the file it refers to.
+        // Whatever happens to the node below, a descriptor parked for it was
+        // parked under a name that no longer leads to its file.
         self.drop_parked(node_id);
         let mut empty = false;
         if let Some(node) = self.nodes.get_mut(&node_id) {
@@ -822,13 +826,13 @@ impl Server {
         }
         if empty && node_id != FUSE_ROOT_ID {
             // The host inode may be reused by a later file, which must get a
-            // node of its own, so the key goes now. The node itself stays
-            // while the guest still refers to it (an open handle, or lookups
-            // the kernel has not forgotten): FUSE names inodes by node id,
-            // and an unlinked-but-open file is still an inode to the guest.
-            // FORGET, or the release of the last handle once forgotten,
-            // removes it. A directory's listing goes now: the guest cannot
-            // read a directory that is gone.
+            // node of its own, so the key goes now. The node itself stays while
+            // the guest still refers to it (an open handle, or lookups the
+            // kernel has not forgotten): FUSE names inodes by node id, and an
+            // unlinked-but-open file is still an inode to the guest. FORGET, or
+            // the release of the last handle once forgotten, removes it. A
+            // directory's listing goes now: the guest cannot read a directory
+            // that is gone.
             self.inode_ids.remove(&key);
             self.drop_fh0_listing(node_id);
             let held = self
@@ -855,15 +859,14 @@ impl Server {
     /// Returns some open handle of `node`, for requests that name an orphan by
     /// node.
     ///
-    /// A writable handle is preferred over a read-only one. The choice
-    /// matters for exactly one caller: a size change arrives with FATTR_SIZE
-    /// and no FATTR_FH when the guest truncates through a path rather than a
-    /// descriptor (`truncate("/proc/self/fd/N")`), and the size branch
-    /// refuses a handle that was not opened for writing. Everything else a
-    /// handle answers here -- fstat, times, mode, ownership, xattrs -- is
-    /// inode-scoped and works on any of them. Hash-map order is otherwise
-    /// arbitrary, so without this the same request would succeed or fail
-    /// depending on which handle came out first.
+    /// A writable handle is preferred over a read-only one. An open of an
+    /// orphan for writing refuses a read-only handle, and so does a size change
+    /// that arrives with FATTR_SIZE and no FATTR_FH, which is how the guest
+    /// truncates through a path rather than a descriptor
+    /// (`truncate("/proc/self/fd/N")`). The rest of what a handle answers here,
+    /// such as fstat, times, mode, ownership and xattrs, is inode-scoped and
+    /// works on any of them. Without the preference, hash-map order would
+    /// decide whether the same request succeeds.
     pub(super) fn node_handle(&self, node: u64) -> Option<(u64, &file::Handle)> {
         let mut any = None;
         for (fh, handle) in &self.handles {
@@ -895,8 +898,8 @@ mod tests {
     use crate::devices::virtio::fs::builtin::device::VirtioFs;
     use crate::memory::GuestRam;
 
-    /// The root node's key comes from the descriptor the walks start from,
-    /// not from a second look at the path.
+    // The root node's key comes from the descriptor the walks start from, not
+    // from a second look at the path.
     #[test]
     fn root_node_key_is_the_root_descriptor() {
         let (_dir, dev) = fixture();
@@ -905,12 +908,10 @@ mod tests {
         assert_eq!(dev.inode_ids[&(stat.dev(), stat.ino())], FUSE_ROOT_ID);
     }
 
-    /// A guest binding a Unix socket sends MKNOD with S_IFSOCK. It has to
-    /// succeed, and nothing may appear on the host: a socket needs the
-    /// filesystem only for an inode of the right type, because the rendezvous
-    /// and the data are the guest kernel's own business. Proven on Linux
-    /// against a FUSE filesystem whose sockets were backed by nothing at all --
-    /// bind, connect and a round trip between two processes all worked.
+    // A guest binding a Unix socket sends MKNOD with S_IFSOCK. It has to
+    // succeed, and nothing may appear on the host: a socket needs the
+    // filesystem only for an inode of the right type, because the guest kernel
+    // handles the rendezvous and the data.
     #[test]
     fn a_guest_socket_is_served_without_touching_the_host() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -928,7 +929,6 @@ mod tests {
             "MKNOD of a socket was refused"
         );
 
-        // The host has nothing, which is the whole point.
         assert!(
             !dir.join("control.sock").exists(),
             "a socket reached the host filesystem"
@@ -944,10 +944,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A socket reported zero for atime, mtime and ctime when it was first
-    /// served from here, which dates every one of them to 1 January 1970 in
-    /// a listing -- visible in `ls -l`, and worse than cosmetic for anything
-    /// that ages what it finds in a directory.
+    // A zero time would date every socket to 1 January 1970 in a listing.
     #[test]
     fn a_socket_is_stamped_with_a_real_time() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -966,8 +963,8 @@ mod tests {
 
         let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"dated.sock\0");
         let attrs = dev.handle_fuse(&request(GETATTR, node, &[0u8; 16]), 4096);
-        // put_attr's layout: the out header is 16 bytes, attr_out adds 16,
-        // then ino/size/blocks precede the three timestamps.
+        // put_attr's layout: the out header is 16 bytes, attr_out adds 16, then
+        // ino/size/blocks precede the three timestamps.
         let atime = u64::from_le_bytes(attrs[56..64].try_into().unwrap());
         let mtime = u64::from_le_bytes(attrs[64..72].try_into().unwrap());
         let ctime = u64::from_le_bytes(attrs[72..80].try_into().unwrap());
@@ -979,10 +976,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// The identity requirement. A guest that drops its cache and looks the
-    /// path up again must arrive at the same inode, or the socket its server
-    /// is bound to becomes unreachable. Verified on Linux by dropping the
-    /// kernel's dentry cache under a live bind and reconnecting.
+    // A guest that drops its cache and looks the path up again must arrive at
+    // the same inode, or the socket its server is bound to becomes unreachable.
     #[test]
     fn a_socket_keeps_its_identity_across_lookups() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1001,8 +996,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Unlinking takes the socket out of the device, and the host -- which
-    /// never had it -- is left alone.
     #[test]
     fn unlinking_a_socket_removes_it() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1033,10 +1026,8 @@ mod tests {
     // What a compiler does at the end of every object it writes: rename a
     // temporary over the previous one.
     //
-    // The macro workload's report has RENAME at 118 requests and 1,816 ms --
-    // 15 ms each, the most expensive call in it by a wide margin. The cost is
-    // not the host rename; it is what the device does to its own node table
-    // afterwards, which is why this benchmark fills that table first.
+    // What a rename costs beyond the host call is the device's update of its
+    // own node table, so this benchmark fills that table first.
     //
     // Run with:
     //   cargo test --release -- --ignored --nocapture bench_rename_workload
@@ -1181,10 +1172,11 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The fast path stats the old name, which is not always the file the guest
-    // looked up: a host process can replace it inside the attribute validity
-    // window. The index then names no node for that inode, and the node that
-    // still records the old path has to be found by the walk instead.
+    // `rename` stats the old name for the fast path, which is not always the
+    // file the guest looked up: a host process can replace it inside the
+    // attribute validity window. The index then names no node for that inode,
+    // and the node that still records the old path has to be found by the walk
+    // instead.
     #[test]
     fn rename_of_a_replaced_name_still_moves_the_node() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1211,9 +1203,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // Moving a directory away drops the cached descriptors of the
-    // directories under it, so a path rebuilt at the same name does not
-    // resolve through the descriptor of the directory that used to be there.
+    // Moving a directory away drops the cached descriptors of the directories
+    // under it, so a path rebuilt at the same name does not resolve through the
+    // descriptor of the directory that used to be there.
     #[test]
     fn renaming_a_directory_retires_the_cached_descriptors_beneath_it() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1243,8 +1235,8 @@ mod tests {
         let out = dev.handle_fuse(&request(LOOKUP, b, &payload), 4096);
         assert_eq!(get_u32(&out, 4), Some(0), "LOOKUP failed");
         // Under a caching policy a name that is not there comes back as a
-        // successful reply with node zero, so the node is what says whether
-        // the name resolved.
+        // successful reply with node zero, so the node is what says whether the
+        // name resolved.
         assert_ne!(
             get_u64(&out, OUT_HEADER_LEN),
             Some(0),
@@ -1254,11 +1246,11 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // Renaming a directory moves the recorded path of everything under it,
-    // not just its own.
+    // Renaming a directory moves the recorded path of everything under it, not
+    // just its own.
     //
-    // A file rename takes a fast path that touches one node; a directory
-    // rename cannot, and this is what says so.
+    // A file rename takes a fast path that touches one node; a directory rename
+    // cannot, and this is what says so.
     #[test]
     fn renaming_a_directory_moves_the_paths_of_the_nodes_beneath_it() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1324,13 +1316,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A device node is refused, and stays refused now that MKNOD creates
-    /// through a descriptor. Letting a guest make one on the host is the thing
-    /// this handler exists to prevent.
     #[test]
     fn mknod_still_refuses_a_device_node() {
         let (dir, mut dev) = fixture_with_access(true);
-        // S_IFCHR, which is not one of the three kinds this device serves.
+        // S_IFCHR, a kind this device does not create.
         let mut mknod = vec![0u8; 16];
         mknod[0..4].copy_from_slice(&(0o020000u32 | 0o666).to_le_bytes());
         mknod.extend_from_slice(b"null\0");
@@ -1344,11 +1333,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Every mutation below a directory symlink, not just CREATE.
-    ///
-    /// `writable_operations_follow_directory_symlinks` covers CREATE alone,
-    /// and that gap let the descriptor walk refuse MKDIR, SYMLINK and UNLINK
-    /// there with ENOTDIR while the suite stayed green.
+    // `writable_operations_follow_directory_symlinks` covers CREATE, and this
+    // covers the other mutations below a directory symlink.
     #[test]
     fn every_mutation_works_below_a_directory_symlink() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1387,13 +1373,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// An absolute symlink target names the guest's root, which is the export,
-    /// and never the host's.
-    ///
-    /// This is the shape every container rootfs is full of --
-    /// `/usr/lib/ssl/certs -> /etc/ssl/certs` -- and reading it the host's way
-    /// is what made the removed containment check refuse ordinary paths and
-    /// hang a boot.
+    // A container rootfs holds many links such as `/usr/lib/ssl/certs ->
+    // /etc/ssl/certs`, whose target names the guest's root, which is the
+    // export, and never the host's.
     #[test]
     fn an_absolute_symlink_target_is_rooted_at_the_export() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1408,8 +1390,8 @@ mod tests {
         let ssl = lookup_node(&mut dev, lib, b"ssl");
         let certs = lookup_node(&mut dev, ssl, b"certs");
 
-        // Reading through it lands inside the export, on the guest's own
-        // /etc rather than the host's.
+        // Reading through it lands inside the export, on the guest's own /etc
+        // rather than the host's.
         let out = dev.handle_fuse(&request(LOOKUP, certs, b"ca.pem\0"), 4096);
         assert_eq!(
             get_u32(&out, 4),
@@ -1419,8 +1401,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A target that climbs cannot climb out: the export is the guest's whole
-    /// world, so `..` at its root has nowhere above to reach.
     #[test]
     fn a_climbing_symlink_target_is_clamped_at_the_export_root() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1454,7 +1434,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Two symlinks naming each other terminate rather than spinning.
     #[test]
     fn a_symlink_loop_is_refused_rather_than_walked_forever() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1512,10 +1491,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // Whichever of FORGET and RELEASE arrives last removes the node. The
-    // kernel takes an `igrab` across RELEASE and so sends FORGET afterwards,
-    // but a node held by a descriptor must survive the other order too --
-    // and must not survive it for good.
+    // Whichever of FORGET and RELEASE arrives last removes the node. The kernel
+    // takes an `igrab` across RELEASE and so sends FORGET afterwards. In the
+    // other order, a node held by a descriptor must outlive the FORGET and go
+    // at the last RELEASE.
     #[test]
     fn a_forget_before_the_last_release_leaves_nothing_behind() {
         let (dir, mut dev, issue, fh) = orphan_fixture();
@@ -1564,9 +1543,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// The two-path operations resolve both ends through descriptors, so a
-    /// symlinked parent refuses them for the same structural reason a
-    /// one-path mutation does.
+    // The two-path operations resolve both parents through the descriptor walk,
+    // so a symlink to a host directory resolves inside the export, as it does
+    // for a one-path mutation.
     #[test]
     fn link_and_rename_cannot_reach_through_a_symlinked_directory() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1603,12 +1582,12 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Returns the path descriptor `fd` refers to, or `None` when it is
-    /// closed or the host cannot say.
+    /// Returns the path descriptor `fd` refers to, or `None` when it is closed
+    /// or the host cannot say.
     fn descriptor_path(fd: RawFd) -> Option<PathBuf> {
         let mut buf = vec![0u8; libc::PATH_MAX as usize];
-        // SAFETY: F_GETPATH writes at most PATH_MAX bytes into `buf`, which
-        // is that long.
+        // SAFETY: F_GETPATH writes at most PATH_MAX bytes into `buf`, which is
+        // that long.
         if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
             return None;
         }
@@ -1631,8 +1610,8 @@ mod tests {
     }
 
     // Each two-path operation duplicates two descriptors. Duplicates that are
-    // not released are how this device reaches EMFILE and reports nonsense on
-    // unrelated files (#34), so the count must come back to where it started.
+    // not closed take this device to EMFILE, which then fails requests on
+    // unrelated files, so the count must come back to where it started.
     #[test]
     fn two_path_operations_do_not_leak_descriptors() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1659,10 +1638,9 @@ mod tests {
             assert_eq!(get_u32(&out, 4), Some(0), "rename {round} failed");
         }
         let after = open_now();
-        // Only descriptors into this fixture count, so the tests running
-        // beside it cannot move the number. A leak is one duplicate per
-        // operation or more, sixty at least, which the bound leaves far below
-        // it.
+        // Only descriptors into this fixture count, so the tests running beside
+        // it cannot move the number. A leak is one duplicate per operation or
+        // more, sixty at least, which the bound leaves far below it.
         let growth = after.saturating_sub(before);
         assert!(
             growth < 20,
@@ -1671,15 +1649,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A descriptor cached for a directory must not outlive that directory.
-    ///
-    /// Remove the directory and make a new one by the same name and the path
-    /// string is unchanged while the inode behind it is not. A descriptor kept
-    /// from before still refers to the dead one, so everything asked through
-    /// it is answered about a directory that no longer exists. Caching this
-    /// without invalidating was a real bug, and this is the case that finds
-    /// it: the guest does the removal itself, so the device sees it and has no
-    /// excuse.
+    // Removing a directory and making a new one by the same name keeps the path
+    // and changes the inode. A descriptor cached from before would answer for
+    // the removed directory. The guest makes the change itself here, so the
+    // device sees it.
     #[test]
     fn a_directory_the_guest_removed_does_not_leave_a_live_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1728,14 +1701,11 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// The same replacement done *host-side*, which the device cannot observe.
-    ///
-    /// `CachePolicy::None` is the policy whose contract is that every lookup
-    /// reaches the host, so under it the descriptor cache is bypassed and a
-    /// host-side replacement is picked up on the next request. Under `Auto`
-    /// it would not be, and that is not a bug: `cache_seconds` already tells
-    /// the guest to hold attributes, so a host-side change is not immediately
-    /// visible there by design.
+    // The same replacement done host-side, which the device cannot observe.
+    // Under `CachePolicy::None` every lookup reaches the host, so the
+    // descriptor cache is bypassed and the replacement is seen on the next
+    // request. Under `Auto` the guest already holds attributes for
+    // `cache_seconds`, so a host-side change is not seen at once.
     #[test]
     fn a_host_side_replacement_is_seen_when_the_policy_promises_it() {
         let (dir, mut dev) = fixture_with_cache(true, CachePolicy::None);
@@ -1745,7 +1715,7 @@ mod tests {
         let work = lookup_node(&mut dev, FUSE_ROOT_ID, b"work");
         lookup_node(&mut dev, work, b"before");
 
-        // Entirely behind the device's back.
+        // Entirely host-side.
         fs::remove_file(dir.join("work/before")).unwrap();
         fs::remove_dir(dir.join("work")).unwrap();
         fs::create_dir(dir.join("work")).unwrap();
@@ -1761,10 +1731,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// `.` and `..` do not resolve to `parent/name`, so they take a different
-    /// route to a descriptor than every other lookup: `..` at the export root
-    /// is the root, which has no parent to be asked through and is stated from
-    /// its own descriptor.
+    // `.` and `..` do not resolve to `parent/name`, so they take a different
+    // route to a descriptor than every other lookup: `..` at the export root is
+    // the root, which has no parent to be asked through and is stat'd through
+    // its own descriptor.
     #[test]
     fn lookup_of_dot_and_dotdot_resolves_by_descriptor() {
         let (dir, mut dev) = fixture();
@@ -1777,11 +1747,11 @@ mod tests {
         let out = dev.handle_fuse(&request(LOOKUP, FUSE_ROOT_ID, b"..\0"), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
         assert_eq!(get_u64(&out, OUT_HEADER_LEN), Some(FUSE_ROOT_ID));
-        // The device reports node ids as inodes, never host ones, so the
-        // stat is checked by its mode instead: fuse_entry_out is nodeid,
-        // generation and the two validity pairs, then fuse_attr, whose mode
-        // sits at +100. A directory here means the root descriptor really was
-        // stated rather than a zeroed attr going out.
+        // The device reports node ids as inodes, never host ones, so the stat
+        // is checked by its mode instead: fuse_entry_out is nodeid, generation
+        // and the two validity pairs, then fuse_attr, whose mode sits at +100.
+        // A directory here means the root descriptor was stat'd rather than a
+        // zeroed attr sent.
         assert_eq!(
             get_u32(&out, OUT_HEADER_LEN + 100).map(|m| m & S_IFMT),
             Some(S_IFDIR),
@@ -1796,14 +1766,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Descending through a symlinked directory works, and lands inside.
-    ///
-    /// I wrote this test the other way round in the stage that moved LOOKUP
-    /// onto descriptors, asserting the refusal as a deliberate change and
-    /// arguing a guest would never ask. A guest does ask: `child_path` has
-    /// always followed a symlinked parent on purpose, and the CREATE case had
-    /// a test for it that the change did not run. The refusal was a
-    /// regression wearing a comment.
     #[test]
     fn descending_through_a_symlinked_directory_lands_inside() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1828,9 +1790,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// READLINK had no test at all, so moving it onto `readlinkat` would have
-    /// been covered by nothing. The target is read back exactly, including one
-    /// long enough to force the buffer to grow past its first guess.
+    // The long target forces the read buffer to grow past its first size.
     #[test]
     fn readlink_returns_the_target_through_a_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1854,9 +1814,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// `readlinkat` answers EINVAL for a non-symlink, which is the errno the
-    /// removed hand-rolled check produced. Pinned so the simplification is not
-    /// a behaviour change.
     #[test]
     fn readlink_on_a_regular_file_is_einval() {
         let (dir, mut dev) = fixture();
@@ -1867,10 +1824,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Hard linking a symlink must link the symlink, never the file it names.
-    /// macOS `link(2)` follows symlinks, so a guest that pointed a symlink at
-    /// a host file and then hard linked it got a real directory entry inside
-    /// the export sharing that file's inode.
+    // macOS `link(2)` follows symlinks, so a guest that pointed a symlink at a
+    // host file and then hard linked it would get a directory entry inside the
+    // export that shares that file's inode.
     #[test]
     fn hard_linking_a_symlink_does_not_capture_its_target() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1892,8 +1848,8 @@ mod tests {
 
         assert_eq!(get_u32(&out, 4), Some(0));
 
-        // The link is to the symlink inode, so the new name is itself a
-        // symlink and shares nothing with the file outside the export.
+        // The link is to the symlink inode, so the new name is itself a symlink
+        // and shares nothing with the file outside the export.
         let captured = fs::symlink_metadata(dir.join("captured")).unwrap();
         assert!(
             captured.file_type().is_symlink(),
@@ -1908,23 +1864,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A mutation whose parent resolves through a symlink must not land
-    /// outside the export. `child_path` follows the parent on purpose, so the
-    /// joined path can sit under the root as a string while the syscall
-    /// resolves somewhere else entirely.
-    ///
-    /// Live again, and by a different mechanism than the one that first
-    /// satisfied it. That one resolved the parent host-side and compared the
-    /// result to the root, which refused ordinary guest paths too -- an
-    /// absolute symlink in a container rootfs names the guest's filesystem,
-    /// not ours -- and broke booting a stock image, so it was removed in #40
-    /// and this test was ignored rather than deleted.
-    ///
-    /// It passes now without any check at all. The mutation resolves through
-    /// its parent's descriptor, and the walk that produced that descriptor
-    /// opened every component with `O_NOFOLLOW`, so a symlinked directory
-    /// cannot be descended in the first place. Containment stopped being
-    /// something asked and became something true (#30).
+    // `child_path` joins the name to the parent's path as a string, so the path
+    // sits under the root even when the parent is a symlink to a host
+    // directory. The mutation resolves through the walk, which expands that
+    // absolute target inside the export.
     #[test]
     fn a_symlinked_directory_cannot_take_a_mutation_outside_the_export() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1973,9 +1916,9 @@ mod tests {
         let out = dev.handle_fuse(&request(UNLINK, FUSE_ROOT_ID, b"primary\0"), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
 
-        // Exercises the multi-alias validating scan in node_path: the
-        // single-alias fast path (2a) must not be taken while `primary` is
-        // still a (now stale) entry in this node's path list.
+        // Exercises the multi-alias scan in `node_path`: the single-alias
+        // shortcut must not be taken while `primary` is still a stale entry in
+        // this node's path list.
         assert_eq!(
             dev.node_path(secondary).unwrap(),
             dev.root().join("secondary")
@@ -2013,9 +1956,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // RELEASE answers for the handle, not for the name its tmpfile was
-    // created under. A RENAME of the parent leaves that name unresolvable,
-    // which is the guest's own doing and not an error it can act on.
+    // RELEASE answers for the handle, not for the name its tmpfile was created
+    // under. A RENAME of the parent leaves that name unresolvable, which is the
+    // guest's own doing and not an error it can act on.
     #[test]
     fn release_after_the_tmpfile_parent_is_renamed_still_succeeds() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -2060,11 +2003,12 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The test above this one calls `handle_fuse` directly, so it never reaches
-    // the check in `dispatch::Request::parse` that refuses a chain with nowhere
-    // to put a reply. This one goes through the queue. The device serves every
-    // queue through `serve`, so this is the same path a FORGET takes on the
-    // hiprio queue Linux sends it on.
+    // `forget_releases_inode_state_and_a_new_lookup_gets_a_fresh_node` calls
+    // `handle_fuse` directly, so it never reaches the check in
+    // `dispatch::Request::parse` that refuses a chain with nowhere to put a
+    // reply. This one goes through the queue. The device serves every queue
+    // through `serve`, so this is the same path a FORGET takes on the hiprio
+    // queue Linux sends it on.
     #[test]
     fn forget_arrives_without_a_writable_descriptor() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -2151,12 +2095,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A node's alias list is bounded, driven the way a guest reaches it.
-    ///
-    /// Every hard link is another name for the same inode, and looking the
-    /// new name up is what records the alias. A guest can do that in a loop.
-    /// A guest *rename* cannot: `rewrite_node_paths` updates the existing
-    /// entry in place, so LINK is what grows this list.
+    // Every hard link is another name for the same inode, and looking the new
+    // name up records the alias. A guest can do that in a loop, so LINK is what
+    // grows the list.
     #[test]
     fn a_nodes_alias_list_is_bounded() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -2192,8 +2133,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Eviction drops a name that no longer resolves before one that does,
-    /// so a cap cannot take away the name a guest is still using.
     #[test]
     fn a_stale_alias_is_evicted_before_a_live_one() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -2212,8 +2151,7 @@ mod tests {
         for i in 0..(MAX_NODE_ALIASES - 1) {
             link(&mut dev, &format!("keep-{i:04}"));
         }
-        // Break one behind the device's back: still remembered, no longer
-        // resolving.
+        // Break one host-side: still remembered, no longer resolving.
         fs::remove_file(dir.join("keep-0003")).unwrap();
         // One more alias forces an eviction.
         link(&mut dev, "one-more");
@@ -2232,8 +2170,8 @@ mod tests {
     }
 
     // The sequence from CVE-2026-77179: open a file, delete it, replace its
-    // parent directory with a symlink out of the share, then write through
-    // the handle that is still open.
+    // parent directory with a symlink out of the share, then write through the
+    // handle that is still open.
     #[test]
     fn a_write_after_the_parent_is_swapped_stays_on_the_pinned_fd() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -2264,7 +2202,7 @@ mod tests {
         let out = dev.handle_fuse(&request(RMDIR, FUSE_ROOT_ID, b"pv\0"), 4096);
         assert_eq!(get_u32(&out, 4), Some(0), "RMDIR pv");
 
-        // ln -s /Users/Shared pv
+        // ln -s <outside> pv
         let mut link = Vec::new();
         link.extend_from_slice(b"pv\0");
         link.extend_from_slice(outside.as_os_str().as_bytes());
@@ -2348,7 +2286,7 @@ mod tests {
         let d = lookup_node(&mut dev, FUSE_ROOT_ID, b"d");
         let f = lookup_node(&mut dev, d, b"f");
 
-        // The swap, behind the device's back.
+        // The swap, host-side.
         fs::remove_file(dir.join("d/f")).unwrap();
         fs::remove_dir(dir.join("d")).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("d")).unwrap();
@@ -2359,7 +2297,7 @@ mod tests {
              below would prove nothing"
         );
 
-        // The one READ that used to resolve that string.
+        // A READ with no handle, which resolves the node's path.
         let mut read = vec![0u8; 24];
         read[16..20].copy_from_slice(&64u32.to_le_bytes());
         let out = dev.handle_fuse(&request(READ, f, &read), 4096);
@@ -2368,8 +2306,8 @@ mod tests {
             "the stateless read followed the swapped directory out of the export"
         );
 
-        // The root has no final component, so it answers for the directory it
-        // is rather than for the entry it has not got.
+        // The root has no final component, so a READ of it with no handle
+        // answers EISDIR.
         let out = dev.handle_fuse(&request(READ, FUSE_ROOT_ID, &read), 4096);
         assert_eq!(
             i32::from_le_bytes(out[4..8].try_into().unwrap()),
@@ -2382,9 +2320,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // Every handler that takes a node id, asked whether it reaches outside
-    // the export once that node's cached path runs through a swapped
-    // directory.
+    // Every handler that takes a node id, asked whether it reaches outside the
+    // export once that node's cached path runs through a swapped directory.
     #[test]
     fn no_handler_reaches_outside_through_a_swapped_directory() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -2407,8 +2344,7 @@ mod tests {
             |name: &str| fs::symlink_metadata(outside.join(name)).unwrap().mode() & 0o777;
         let planted_mode = outside_mode("f");
 
-        // OPENDIR, which lists a directory, and READDIR through whatever it
-        // returns.
+        // OPENDIR, which this caching fixture answers with ENOSYS.
         let out = dev.handle_fuse(&request(OPENDIR, d, &[0u8; 8]), 4096);
         assert_ne!(status(&out), 0, "OPENDIR opened the swapped directory");
 

@@ -62,7 +62,7 @@ pub(in super::super) struct Request {
     pub(super) work: Work,
 }
 
-/// The host work of a [`Request`] request.
+/// The host work of a [`Request`].
 pub(super) enum Work {
     /// A sync of one file, for an FSYNC or an FSYNCDIR.
     Sync { file: Arc<File>, flags: u32 },
@@ -522,8 +522,8 @@ impl Server {
 
     /// Serves a FALLOCATE that zeroes no range.
     ///
-    /// The request is read from guest RAM again here. A mode that zeroes a
-    /// range means the guest rewrote the request after
+    /// `input` is read from guest RAM again for this handler. A mode that
+    /// zeroes a range means the guest rewrote the request after
     /// [`dispatch::Request::parse`] read it, and such a request is refused,
     /// since only slow work zeroes a range.
     pub(super) fn fallocate(&mut self, input: &[u8]) -> Result<Vec<u8>, i32> {
@@ -624,8 +624,8 @@ impl Server {
         // A sync of the export's volume is what reaches them; see
         // `sync_volume`. A second volume mounted inside the export is not
         // covered, and the device does not stop at mount points, so the guest
-        // can write through one. The guest waits for this reply -- one
-        // shutting down cannot power off until it has it -- so the sync covers
+        // can write through one. The guest waits for this reply, and one
+        // shutting down cannot power off until it has it, so the sync covers
         // one volume and not every mount the host has.
         //
         // XNU drops the writeback's own errors. A failure here comes from the
@@ -633,13 +633,12 @@ impl Server {
         // (`EINVAL`), from the volume's mount being gone (an ejected volume),
         // or from the cache flush.
         //
-        // The cost is still the volume's, so it is only spent for a guest
-        // that can write, and only once per batch of writes. A sync that
-        // fails leaves the batch pending, so the next SYNCFS tries again --
-        // and one that keeps failing is attempted on every SYNCFS. That opens
-        // nothing new: a guest that writes one byte between syncs already
-        // gets a volume sync per SYNCFS, which is all the dirty bit is there
-        // to stop a guest that has written nothing from getting.
+        // The cost is still the volume's, so it is only spent for a guest that
+        // can write, and only once per batch of writes. A sync that fails
+        // leaves the batch pending, so the next SYNCFS tries again, and one
+        // that keeps failing is attempted on every SYNCFS. A guest that writes
+        // one byte between syncs gets a volume sync per SYNCFS in any case. The
+        // dirty bit only saves the sync for a guest that has written nothing.
         let volume = self.writable && self.dirty;
         if volume {
             // Cleared before the sync and not after it, so a write that the
@@ -688,6 +687,8 @@ impl Server {
     }
 }
 
+/// Returns whether the ranges of `length` bytes at `left` and at `right`
+/// overlap.
 fn ranges_overlap(left: u64, right: u64, length: u64) -> bool {
     if length == 0 {
         return false;
@@ -714,7 +715,7 @@ mod tests {
     use crate::devices::virtio::Device as _;
 
     /// Creates `name` under the root and writes `bytes` into it, leaving the
-    /// handle closed -- the case SYNCFS exists to cover.
+    /// handle closed, which is the case SYNCFS exists to cover.
     fn write_and_close(dev: &mut Server, name: &str, bytes: &[u8]) {
         let mut create = vec![0u8; 16];
         create[0..4].copy_from_slice(&LINUX_O_WRONLY.to_le_bytes());
@@ -739,12 +740,11 @@ mod tests {
         assert_eq!(get_u32(&out, 4), Some(0));
     }
 
-    /// SYNCFS on a writable export ends in a full sync of the export's
-    /// volume, drive cache included, whose cost lands on everything else on
-    /// that volume. A guest holding only read-only exports has written
-    /// nothing to flush, and it reaches SYNCFS on every `sync` it runs and
-    /// once more when it powers off. It must not be able to spend the host's
-    /// disk that way.
+    // SYNCFS on a writable export ends in a full sync of the export's volume,
+    // drive cache included, whose cost lands on everything else on that volume.
+    // A guest holding only read-only exports has written nothing to flush, and
+    // it sends SYNCFS on every `sync` it runs and once more when it powers off.
+    // It must not be able to spend the host's disk that way.
     #[test]
     fn read_only_export_does_not_sync_the_host() {
         let (_dir, mut dev) = fixture_with_access(false);
@@ -753,8 +753,6 @@ mod tests {
         assert_eq!(dev.host_sync_count(), 0);
     }
 
-    /// The same for a writable export the guest has not written to: the cost
-    /// is owed to writes, not to holding the share.
     #[test]
     fn writable_export_with_no_writes_does_not_sync_the_host() {
         let (_dir, mut dev) = fixture_with_access(true);
@@ -763,9 +761,8 @@ mod tests {
         assert_eq!(dev.host_sync_count(), 0);
     }
 
-    /// And once a write has landed the sync does happen -- once. A guest
-    /// running `sync` in a loop pays for the first one and nothing after it,
-    /// until it writes again.
+    // A guest running `sync` in a loop pays for the first volume sync and for
+    // nothing after it, until it writes again.
     #[test]
     fn syncfs_syncs_the_host_once_per_batch_of_writes() {
         let (_dir, mut dev) = fixture_with_access(true);
@@ -785,23 +782,23 @@ mod tests {
         assert_eq!(dev.host_sync_count(), 2);
     }
 
-    /// A volume sync that fails is reported to the guest, and the writes it
-    /// was for stay pending: the next SYNCFS syncs again rather than treating
-    /// the batch as done.
+    // The writes a failed sync was for stay pending, so the next SYNCFS syncs
+    // again rather than treating the batch as done.
     #[test]
     fn a_failed_volume_sync_is_reported_and_retried() {
         let (_dir, mut dev) = fixture_with_access(true);
         write_and_close(&mut dev, "file", b"hello");
 
         // The root descriptor stays on the export's volume whatever happens to
-        // the root's path, so a pipe takes its place to make the sync fail.
-        // The EINVAL comes from XNU's handling of the injected pipe, which the
+        // the root's path, so a pipe takes its place to make the sync fail. The
+        // EINVAL comes from XNU's handling of the injected pipe, which the
         // device cannot meet; the test is about the retry and the dirty bit.
         let (reader, _writer) = std::io::pipe().unwrap();
         let root = std::mem::replace(&mut dev.dirs.root, reader.into());
-        // A stale ENOSYS passed through would turn SYNCFS off in the guest
-        // for the rest of the mount.
-        // Safety: `__error` returns this thread's errno slot.
+        // A stale ENOSYS passed through would turn SYNCFS off in the guest for
+        // the rest of the mount.
+        //
+        // SAFETY: `__error` returns this thread's errno slot.
         unsafe { *libc::__error() = libc::ENOSYS };
         let out = dev.handle_fuse(&request(SYNCFS, FUSE_ROOT_ID, &[0u8; 8]), 4096);
         dev.dirs.root = root;
@@ -842,10 +839,10 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// A reset drops every handle without flushing it, so writes made before
-    /// it are still only in the host's page cache. The bit that says so has
-    /// to outlive the reset, or the SYNCFS that follows the driver rebinding
-    /// skips them.
+    // A reset drops every handle without flushing it, so writes made before it
+    // are still only in the host's page cache. The bit that says so has to
+    // outlive the reset, or the SYNCFS that follows the driver rebinding skips
+    // them.
     #[test]
     fn reset_keeps_a_pending_host_sync() {
         let (_dir, mut dev) = fixture_with_access(true);

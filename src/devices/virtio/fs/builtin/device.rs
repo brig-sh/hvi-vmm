@@ -534,8 +534,8 @@ impl VirtioFs {
     ///
     /// # Errors
     ///
-    /// Errors if `tag` is empty, longer than 36 bytes or holds a NUL, or the
-    /// worker's wake cannot be made.
+    /// Errors if `tag` is empty, longer than [`TAG_LEN`] bytes or holds a NUL,
+    /// or the worker's wake cannot be made.
     pub(crate) fn new(server: Server, tag: &str) -> io::Result<Self> {
         let bytes = tag.as_bytes();
         if bytes.is_empty() || bytes.len() > TAG_LEN || bytes.contains(&0) {
@@ -559,7 +559,7 @@ impl VirtioFs {
         &self.server
     }
 
-    /// Returns the worker that serves the requests in `ram` deferred to it.
+    /// Returns the worker that serves the device's queues in `ram`.
     pub(crate) fn worker(&self, ram: &Arc<GuestRam>) -> Worker {
         Worker::new(&self.server, &self.shared, ram)
     }
@@ -667,8 +667,8 @@ impl virtio::Device for VirtioFs {
         self.end_activation();
     }
 
-    // The worker serves the queues from its own wake, which the transport's
-    // refusal of a notification does not reach.
+    // The transport passes a failed driver's notifications on no more, but the
+    // worker serves the queues on its own wake.
     fn driver_failed(&mut self) {
         self.end_activation();
     }

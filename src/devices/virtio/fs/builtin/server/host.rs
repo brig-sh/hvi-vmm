@@ -31,8 +31,8 @@ use super::MAX_WRITE;
 /// XNU's `sys/fsctl.h`, which the SDK does not ship.
 ///
 /// The sandbox grants this one command and no other; see `sandbox::seatbelt`.
-/// Libc sends it with the size field cleared, as `0x8000_4101`, and the
-/// sandbox matches that form against this rule too.
+/// Libc sends it with the size field cleared, as `0x8000_4101`, and the sandbox
+/// matches that form against this rule too.
 pub(crate) const FSIOC_SYNC_VOLUME: u32 = 0x8004_4101;
 
 const SYNC_VOLUME_FULLSYNC: libc::c_int = 0x01;
@@ -74,26 +74,21 @@ pub(super) enum LockCall {
     Posix(libc::flock),
 }
 
-/// One directory entry captured at OPENDIR time.
+/// One entry of a directory listing.
 #[derive(Clone)]
 pub(super) struct DirEntry {
     pub(super) name: OsString,
-    /// `d_ino` from the same dirent; free on both macOS and Linux, unlike a
-    /// stat, so plain (non-plus) READDIR never needs one for the inode number
-    /// it reports.
+    /// The `d_ino` of the entry, which a plain READDIR reports without a stat.
     pub(super) ino: u64,
-    /// The readdir type byte from `d_type` at opendir time, and `0`
-    /// (DT_UNKNOWN) when the host had none and a stat is genuinely required.
+    /// The `d_type` of the entry, or `DT_UNKNOWN` when only a stat can tell.
     pub(super) dtype: u32,
 }
 
-/// A `stat` this device can obtain from a path *or* a descriptor.
+/// A `stat` this device can obtain from a path or a descriptor.
 ///
-/// `std::fs::Metadata` is the obvious type for this and cannot be used:
-/// there is no way to build one from `fstatat`, and moving the device onto
-/// descriptors (#30) is exactly that call. So the fields it needs are carried
-/// here instead. Same values, same meanings, same accessor names and return
-/// types as `MetadataExt` -- the difference is only where it can come from.
+/// `std::fs::Metadata` cannot be built from `fstatat`, so this carries the
+/// `stat` itself. Its accessors have the names, values and return types of
+/// `MetadataExt`.
 #[derive(Clone, Copy)]
 pub(super) struct Stat {
     raw: libc::stat,
@@ -102,12 +97,13 @@ pub(super) struct Stat {
 impl Stat {
     /// Stats a path without following it if it is a symlink.
     ///
-    /// The path form, which only tests use: the export root is stat'ed
-    /// through its descriptor, and everything below it through its parent.
+    /// Only tests use the path form. The server stats the export root through
+    /// its descriptor, and everything below it through its parent.
     #[cfg(test)]
     pub(super) fn lstat(path: &Path) -> Result<Self, i32> {
         let path = path_cstring(path)?;
         record_host_op();
+        // SAFETY: `stat` is plain data, for which all zeroes is valid.
         let mut raw: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `path` is NUL-terminated and outlives the call; `raw` is a
         // valid, fully owned `stat` for the kernel to fill.
@@ -121,6 +117,7 @@ impl Stat {
     /// Stats an entry relative to a directory descriptor, following nothing.
     pub(super) fn at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Self, i32> {
         record_host_op();
+        // SAFETY: `stat` is plain data, for which all zeroes is valid.
         let mut raw: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `dirfd` is open for the call, `name` is NUL-terminated, and
         // `raw` is a valid `stat` for the kernel to fill.
@@ -147,6 +144,7 @@ impl Stat {
     /// only form available: it has no parent to be asked through.
     pub(super) fn of_fd(fd: BorrowedFd<'_>) -> Result<Self, i32> {
         record_host_op();
+        // SAFETY: `stat` is plain data, for which all zeroes is valid.
         let mut raw: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: the descriptor is open for the call and `raw` is a valid
         // `stat` for the kernel to fill.
@@ -184,8 +182,9 @@ impl Stat {
     pub(super) fn blksize(&self) -> u64 {
         nonnegative(i64::from(self.raw.st_blksize))
     }
-    /// Unused until device nodes need it; kept so the type covers a `stat`
-    /// rather than only the fields today's callers happen to read.
+    /// Returns the device number of a device node.
+    ///
+    /// No caller reads it. It is kept so the type covers all of a `stat`.
     #[allow(dead_code)]
     fn rdev(&self) -> u64 {
         self.raw.st_rdev as u64
@@ -298,11 +297,10 @@ pub(super) fn copy_range(
     Ok(out)
 }
 
-/// Now, as a `(seconds, nanoseconds)` pair since the epoch.
+/// Returns the current time as `(seconds, nanoseconds)` since the epoch.
 ///
-/// A clock that is somehow before the epoch reports zero rather than
-/// panicking: a socket with a strange timestamp is not worth failing a
-/// `bind` over.
+/// A clock set before the epoch gives zero rather than an error, so a bad clock
+/// does not fail the request that stamps a socket.
 pub(super) fn now_parts() -> (u64, u32) {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => (d.as_secs(), d.subsec_nanos()),
@@ -310,20 +308,20 @@ pub(super) fn now_parts() -> (u64, u32) {
     }
 }
 
-/// Returns the time since an arbitrary point, counting the time the host
-/// spent asleep.
+/// Returns the time since an arbitrary point, counting the time the host spent
+/// asleep.
 ///
 /// A prepared stat is aged on this clock. `Instant` on macOS stops while the
-/// host sleeps, so a listing prepared before a lid close would come back
-/// from it no older than it went in.
+/// host sleeps, so a listing prepared before a lid close would come back from
+/// it no older than it went in.
 pub(super) fn continuous_time() -> std::time::Duration {
     const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: `now` is a valid `timespec` for the call to fill, and `CLOCK`
-    // is a clock this platform has, so the call cannot fail.
+    // SAFETY: `now` is a valid `timespec` for the call to fill, and `CLOCK` is
+    // a clock this platform has, so the call cannot fail.
     unsafe { libc::clock_gettime(CLOCK, &mut now) };
     std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
@@ -337,7 +335,8 @@ pub(super) fn continuous_time() -> std::time::Duration {
 /// The volume is the one the descriptor was opened on, whatever has happened
 /// since to the path it was opened by, so a rename of the root or a symlink put
 /// in its place leaves the sync on the export's volume. XNU drops the
-/// writeback's own errors; see `SYNCFS` for where a failure can come from.
+/// writeback's own errors; see `begin_syncfs` for where a failure can come
+/// from.
 pub(crate) fn sync_volume(fd: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: `fd` is open for the call.
     let rc = unsafe { fsync_volume_np(fd.as_raw_fd(), SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) };
@@ -384,13 +383,12 @@ pub(super) fn mkdirat(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(
 
 /// Creates a symlink relative to a directory descriptor.
 ///
-/// The target is stored exactly as the guest gave it. It names something in
-/// the guest's namespace, not ours, so it is not ours to interpret -- which is
-/// the same reason the walk refuses to follow one.
+/// The target is stored exactly as the guest gave it, since it names a path in
+/// the guest's namespace and the host does not interpret it.
 pub(super) fn symlinkat(target: &[u8], dirfd: BorrowedFd<'_>, name: &CStr) -> Result<(), i32> {
     let target = CString::new(target).map_err(|_| EINVAL)?;
-    // SAFETY: both strings are NUL-terminated and outlive the call, and
-    // `dirfd` is open for it.
+    // SAFETY: both strings are NUL-terminated and outlive the call, and `dirfd`
+    // is open for it.
     let result = unsafe { libc::symlinkat(target.as_ptr(), dirfd.as_raw_fd(), name.as_ptr()) };
     if result != 0 {
         return Err(guest_errno(io::Error::last_os_error()));
@@ -411,16 +409,11 @@ pub(super) fn unlinkat(dirfd: BorrowedFd<'_>, name: &CStr, directory: bool) -> R
 
 /// Opens an entry for attribute work, following nothing.
 ///
-/// Two macOS details make this possible at all, and both were measured rather
-/// than assumed:
+/// `O_NOFOLLOW` refuses to open a symlink, so a symlink is opened again with
+/// the macOS `O_SYMLINK`, which opens the link itself. A link's own attributes
+/// are then reachable by descriptor.
 ///
-/// `O_SYMLINK` opens a symlink *itself*, so a link's own attributes are
-/// reachable by descriptor rather than only by path. Without it a symlink
-/// would have to stay on the path form, since `O_NOFOLLOW` refuses to open
-/// one at all -- that is what the plan in #30 expected, and it turned out not
-/// to be the case.
-///
-/// `O_NONBLOCK` is not optional. Opening a FIFO blocks until the other end is
+/// `O_NONBLOCK` is required. Opening a FIFO blocks until the other end is
 /// opened, and this call runs with the share's server locked, often on a vCPU.
 /// Without it, a guest could stall its share and that vCPU by asking for the
 /// attributes of a pipe it never opens.
@@ -494,8 +487,8 @@ pub(super) fn fgetxattr(fd: BorrowedFd<'_>, name: &[u8]) -> Result<Vec<u8>, i32>
 
 /// Writes an extended attribute to an open descriptor.
 ///
-/// A read-only descriptor is enough, which was also measured: the guest's
-/// request may name a file this device has no reason to open for writing.
+/// A read-only descriptor is enough, so the server does not open the file for
+/// writing to change its attributes.
 pub(super) fn fsetxattr(
     fd: BorrowedFd<'_>,
     name: &[u8],
@@ -583,10 +576,7 @@ pub(super) fn fchmodat(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<
 
 /// Creates a FIFO relative to a directory descriptor.
 ///
-/// `mkfifoat` is what this wants and macOS does not have it, so it is
-/// `mknodat` with `S_IFIFO`, which is the same call underneath. The guest
-/// never reaches a device node here: `mknod` refuses everything but a regular
-/// file, a FIFO and a socket before it gets this far.
+/// macOS has no `mkfifoat`, so this calls `mknodat` with `S_IFIFO`.
 pub(super) fn mkfifoat(dirfd: BorrowedFd<'_>, name: &CStr, mode: u32) -> Result<(), i32> {
     let kind = libc::S_IFIFO | (mode & 0o7777) as libc::mode_t;
     // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated. The
@@ -643,8 +633,8 @@ pub(super) fn readlinkat(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<Vec<u8>, 
     }
 }
 
-/// Reports whether an entry exists relative to a directory descriptor,
-/// without following it if it is a symlink.
+/// Checks that an entry exists relative to a directory descriptor, without
+/// following it if it is a symlink.
 pub(super) fn exists_at(dirfd: BorrowedFd<'_>, name: &CStr) -> Result<(), i32> {
     // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated.
     let result = unsafe {
@@ -685,12 +675,12 @@ pub(super) fn stat_listed(
 
 /// Lists a directory through a descriptor, without naming it again.
 ///
-/// `fdopendir` takes the descriptor over and `closedir` releases it, so the
-/// one passed in is handed across rather than closed here. `.` and `..` are
+/// `fdopendir` takes the descriptor over and `closedir` releases it, so the one
+/// passed in is handed across rather than closed here. `.` and `..` are
 /// dropped: the caller has its own records for them.
 ///
-/// A `readdir` failure ends the listing, which is what the `read_dir` form
-/// this replaced did with an entry it could not read.
+/// A `readdir` failure part way through returns its errno rather than a partial
+/// listing, which would hide entries from the guest.
 pub(super) fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntry>, i32> {
     record_host_op();
     // SAFETY: `fd` is an open directory descriptor this call owns.
@@ -698,26 +688,25 @@ pub(super) fn read_dir_at(fd: OwnedFd) -> Result<Vec<DirEntry>, i32> {
     if stream.is_null() {
         return Err(guest_errno(io::Error::last_os_error()));
     }
-    // The stream owns the descriptor now, so dropping `fd` would close it
-    // under `closedir`.
+    // The stream owns the descriptor now, so dropping `fd` would close it under
+    // `closedir`.
     let _ = fd.into_raw_fd();
-    // The descriptor is a dup of the one the cache holds, so it shares that
-    // one's directory offset and a second listing would start where the first
-    // stopped. SAFETY: `stream` is open and owns the descriptor.
+    // A dup shares its original's directory offset, so a second listing through
+    // a dup of the same descriptor would start where the first stopped.
+    // SAFETY: `stream` is open and owns the descriptor.
     unsafe { libc::rewinddir(stream) };
     let mut entries = Vec::new();
     loop {
-        // SAFETY: `stream` is open for the whole loop, and this is the
-        // thread's own errno.
+        // SAFETY: `stream` is open for the whole loop, and this is the thread's
+        // own errno.
         unsafe { *libc::__error() = 0 };
         // SAFETY: `stream` is open for the whole loop. `readdir` returns a
         // pointer into storage the stream owns, which is read here before the
         // next call to it.
         let record = unsafe { libc::readdir(stream) };
         if record.is_null() {
-            // NULL is the end of the directory, or a failure part way through
-            // it. Reporting the partial listing as a whole one would hide
-            // entries from the guest, so errno decides which this was.
+            // NULL is the end of the directory or a failure, and errno tells
+            // which.
             let failed = io::Error::last_os_error();
             if failed.raw_os_error().unwrap_or(0) != 0 {
                 // SAFETY: `stream` is open and is not used after this.
@@ -764,8 +753,8 @@ pub(super) fn open_dir_nofollow_at(parent: Option<RawFd>, name: &[u8]) -> Result
     record_host_op();
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `name` is NUL-terminated and outlives the call; `parent`, when
-    // given, is a descriptor this cache owns. The result is handed straight to
-    // `OwnedFd`, which closes it.
+    // given, is open for the call. The result is handed straight to `OwnedFd`,
+    // which closes it.
     let fd = unsafe {
         match parent {
             Some(dirfd) => libc::openat(dirfd, name.as_ptr(), flags),
@@ -779,34 +768,22 @@ pub(super) fn open_dir_nofollow_at(parent: Option<RawFd>, name: &[u8]) -> Result
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Opens a host file with the flags the guest asked for.
-///
-/// This translates by hand rather than going through `OpenOptions`, which
-/// validates the access mode against what is reasonable for application code
-/// and rejects `O_CREAT` or `O_TRUNC` without write access -- before issuing
-/// any syscall, so the kernel never gets a say. The kernel accepts both, and
-/// `O_CREAT|O_RDONLY` is exactly how a lock file is opened: `flock(1)`,
-/// iptables' `xtables.lock` and Go's `gofrs/flock` all want the inode rather
-/// than the bytes. Rejecting it surfaced in the guest as `flock: cannot open
-/// lock file: Invalid argument`, which reads as missing lock support and is
-/// not. A FUSE server has to be a faithful proxy for flags the guest kernel
-/// has already validated.
-///
-/// Two properties `OpenOptions` was supplying implicitly are set here
-/// deliberately: `O_CLOEXEC`, and refusing a path with an interior NUL rather
-/// than letting `open(2)` see a truncated one.
 /// Translates the guest's open flags into the host's.
 ///
-/// The `O_NOFOLLOW` that keeps the final component honest, and the
-/// `O_CLOEXEC` that keeps a guest's descriptor out of any process this one
-/// spawns, are decided here rather than at each call site.
+/// The flags are translated by hand rather than through `OpenOptions`, which
+/// rejects `O_CREAT` or `O_TRUNC` without write access before any syscall. The
+/// kernel accepts both, and `O_CREAT|O_RDONLY` is how a lock file is opened.
+/// The guest kernel has already validated the flags, so the server passes them
+/// on.
+///
+/// `O_NOFOLLOW` and `O_CLOEXEC` are set here rather than at each call site.
 pub(super) fn open_flags(flags: u32, create: bool) -> io::Result<i32> {
     let mut host_flags = match flags & LINUX_O_ACCMODE {
         0 => libc::O_RDONLY,
         LINUX_O_WRONLY => libc::O_WRONLY,
         LINUX_O_RDWR => libc::O_RDWR,
-        // Linux reserves the fourth O_ACCMODE value; a guest sending it did
-        // not come through a working open(2).
+        // Linux reserves the fourth O_ACCMODE value; a guest sending it did not
+        // come through a working open(2).
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -838,18 +815,16 @@ pub(super) fn open_flags(flags: u32, create: bool) -> io::Result<i32> {
     // regular file this flag changes nothing.
     host_flags |= libc::O_NONBLOCK;
     // A descriptor opened on the guest's behalf must not survive into any
-    // process this one spawns. OpenOptions did this for us.
+    // process this one spawns.
     host_flags |= libc::O_CLOEXEC;
     Ok(host_flags)
 }
 
-/// Returns the errno for a failed open whose target is a type the device
-/// refuses.
+/// Returns the errno for a failed open: EISDIR for a directory, EPERM for any
+/// other type that is not a regular file, and `err` otherwise.
 ///
-/// The check used to run before the open, so a directory was EISDIR and a
-/// symlink, FIFO, socket or device node was EPERM. The open runs first now,
-/// and only when it fails is the entry asked what it was, through the same
-/// descriptor the open used. Only a failed open pays for it.
+/// The entry is stat'ed through the directory the open used, and only after the
+/// open has failed, so an open that succeeds costs no stat.
 pub(super) fn open_failure_errno_at(dirfd: BorrowedFd<'_>, name: &CStr, err: i32) -> i32 {
     Stat::at(dirfd, name)
         .ok()
@@ -871,8 +846,8 @@ pub(super) fn open_file_at(
     let host_flags = open_flags(flags, create).map_err(guest_errno)?;
     record_host_op();
     // SAFETY: `dirfd` is open for the call and `name` is NUL-terminated. The
-    // mode is read by the kernel only when O_CREAT is set, and is passed as
-    // the promoted type a variadic openat(2) expects. The descriptor is handed
+    // mode is read by the kernel only when O_CREAT is set, and is passed as the
+    // promoted type a variadic openat(2) expects. The descriptor is handed
     // straight to File, which owns and closes it.
     let fd = unsafe {
         libc::openat(
@@ -899,6 +874,7 @@ fn path_cstring(path: &Path) -> Result<CString, i32> {
 }
 
 pub(super) fn futimens(file: &File, times: &[libc::timespec; 2]) -> Result<(), i32> {
+    // SAFETY: `file` is open, and `times` holds the two entries the call reads.
     let result = unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) };
     if result == 0 {
         Ok(())
@@ -929,6 +905,8 @@ pub(super) fn lutimens_at(
     }
 }
 
+/// Returns `name` as a C string, or EINVAL for a name that is empty or holds a
+/// `/` or a NUL.
 pub(super) fn xattr_name(name: &[u8]) -> Result<CString, i32> {
     if name.is_empty() || name.contains(&b'/') {
         return Err(EINVAL);
@@ -959,12 +937,9 @@ pub(super) fn host_lock_to_linux(lock_type: i16) -> Result<u32, i32> {
 
 /// Hard links `old` to `new` without resolving `old` when it is a symlink.
 ///
-/// `link(2)` on macOS follows the symlink and links whatever it names, so a
-/// guest that pointed a symlink at a host file outside the export and then
-/// hard linked it got a real directory entry inside the export sharing that
-/// file's inode -- with no symlink left for anything downstream to notice.
-/// `linkat` with no flags is defined not to follow, which is the behaviour
-/// this device has always wanted.
+/// `link(2)` on macOS follows a symlink and links whatever it names. A guest
+/// could then point a symlink at a host file outside the export and link that
+/// file's inode into the export. `linkat` with no flags does not follow.
 pub(super) fn link(
     old_dir: BorrowedFd<'_>,
     old: &CStr,
@@ -989,6 +964,8 @@ pub(super) fn link(
     }
 }
 
+/// Renames `old` to `new`, each relative to a directory descriptor, with the
+/// Linux RENAME2 `flags`.
 pub(super) fn rename(
     old_dir: BorrowedFd<'_>,
     old: &CStr,
@@ -997,8 +974,8 @@ pub(super) fn rename(
     flags: u32,
 ) -> Result<(), i32> {
     if flags == 0 {
-        // SAFETY: both names are NUL-terminated and outlive the call, and
-        // both descriptors are open for it.
+        // SAFETY: both names are NUL-terminated and outlive the call, and both
+        // descriptors are open for it.
         let result = unsafe {
             libc::renameat(
                 old_dir.as_raw_fd(),
@@ -1113,6 +1090,7 @@ pub(super) fn fallocate(file: &File, offset: u64, length: u64, mode: u32) -> Res
             fp_offset: offset,
             fp_length: length,
         };
+        // SAFETY: `file` is open, and `punch` is what F_PUNCHHOLE reads.
         let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &mut punch) };
         return if result == 0 {
             Ok(())
@@ -1134,9 +1112,12 @@ pub(super) fn fallocate(file: &File, offset: u64, length: u64, mode: u32) -> Res
         fst_length: length,
         fst_bytesalloc: 0,
     };
+    // SAFETY: `file` is open, and `store` is what F_PREALLOCATE reads and
+    // fills.
     let mut result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
     if result != 0 {
         store.fst_flags = libc::F_ALLOCATEALL;
+        // SAFETY: as above.
         result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
     }
     if result != 0 {
@@ -1152,6 +1133,7 @@ pub(super) fn nonnegative(value: i64) -> u64 {
     value.max(0) as u64
 }
 
+/// Returns the Linux errno for a host error, or EIO for one with no mapping.
 pub(super) fn guest_errno(err: io::Error) -> i32 {
     match err.raw_os_error() {
         Some(code) if code == libc::EPERM => return EPERM,
@@ -1214,11 +1196,13 @@ pub(super) fn unlock_posix(file: &File) {
     let _ = try_lock(file, LockCall::Posix(whole));
 }
 
-/// Makes one non-blocking lock call. `Err(None)` means another holder has
-/// the lock; `Err(Some(errno))` is any other failure, as the guest sees it.
+/// Makes one non-blocking lock call.
+///
+/// `Err(None)` means another holder has the lock, and `Err(Some(errno))` is any
+/// other failure, as the guest sees it.
 ///
 /// A held lock comes back as `EWOULDBLOCK` from `flock` and as `EAGAIN` from
-/// `fcntl`, which are one value on macOS.
+/// `fcntl`, which are one value.
 pub(super) fn try_lock(file: &File, call: LockCall) -> Result<(), Option<i32>> {
     let fd = file.as_raw_fd();
     let result = match call {
@@ -1264,17 +1248,9 @@ mod tests {
     use super::super::testing::*;
     use super::*;
 
-    /// Descriptor exhaustion must reach the guest as EMFILE, not EIO.
-    ///
-    /// This is the bug that cost a session of guessing. hvi pins one host fd
-    /// per open guest handle; with the macOS default soft limit of 256, a
-    /// build inside the guest exhausts them and every affected open failed
-    /// with "Input/output error" on a random unrelated file. Confirmed by
-    /// booting the same image at `ulimit -n 256` (guest fails all over, hvi
-    /// peaks at 258 fds) and at 8192 (identical workload clean, peak 2134).
-    ///
-    /// The catch-all in guest_errno is what turned a precise, actionable errno
-    /// into the least informative one available.
+    // The server holds a host descriptor for every open guest handle, so a
+    // build in the guest can run out of them. That must reach the guest as
+    // EMFILE, which names the cause, and not as EIO.
     #[test]
     fn errnos_that_used_to_collapse_to_eio_are_named() {
         for (code, want, what) in [
@@ -1302,7 +1278,6 @@ mod tests {
         }
     }
 
-    /// The errnos that were already mapped stay mapped.
     #[test]
     fn the_existing_errno_mapping_is_unchanged() {
         for (code, want) in [
@@ -1318,18 +1293,14 @@ mod tests {
         }
     }
 
-    /// An errno with no mapping still becomes EIO -- that fallback is correct,
-    /// it was only ever the coverage that was wrong.
     #[test]
     fn an_unknown_errno_still_becomes_eio() {
         assert_eq!(guest_errno(io::Error::from_raw_os_error(libc::EPROTO)), EIO);
     }
 
-    /// `Stat` replaced `std::fs::Metadata` across thirteen signatures, which
-    /// is a transcription job: a field read from the wrong place, or cast
-    /// wrongly, compiles and passes every behavioural test while reporting
-    /// nonsense to the guest. So each accessor is checked against the answer
-    /// std gives for the same file, which is the thing it replaced.
+    // A field read from the wrong place, or cast wrongly, compiles and passes
+    // every behavior test while it reports a wrong value to the guest. So each
+    // accessor is checked against the answer std gives for the same file.
     #[test]
     fn stat_agrees_with_the_metadata_it_replaced() {
         let dir = outside_path("stat-equiv");
@@ -1366,8 +1337,8 @@ mod tests {
         assert_eq!(ours.size(), 10, "the file really is ten bytes");
         assert_eq!(ours.mode() & 0o7777, 0o642, "the mode really is 0642");
 
-        // A directory and a symlink, so the kind bits are exercised rather
-        // than just the regular-file case.
+        // A directory and a symlink, so the kind bits are exercised rather than
+        // just the regular-file case.
         let dir_stat = Stat::lstat(&dir).unwrap();
         assert!(dir_stat.is_dir() && !dir_stat.is_file() && !dir_stat.is_symlink());
 
@@ -1391,7 +1362,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// O_NOFOLLOW was explicit before this change and stays explicit after it.
     #[test]
     fn the_final_component_is_never_a_followed_symlink() {
         let (dir, dev) = fixture_with_access(true);

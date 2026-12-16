@@ -618,13 +618,13 @@ between waits in the socket's backlog.
 
 ### The share's worker
 
-A macOS export has a device (`fs/builtin/device.rs`), a FUSE server
-(`server/` beside it) and one worker thread (`worker.rs`). The other devices
-leave every request to their worker. A share does not, since a guest process
-that reads a file or walks a tree sends one request and sleeps until the reply.
-A reply from another host thread costs that process more than the host call it
-waited for. The vCPU that notified the queue therefore serves up to 8 requests
-itself, in its exit.
+A macOS export has a device (`fs/builtin/device.rs`), a FUSE server (`server/`
+beside it) and one worker thread (`worker.rs`). The other devices leave every
+request to their worker. A share does not, since a guest process that reads a
+file or walks a tree sends one request and sleeps until the reply. A reply from
+another host thread costs that process more than the host call it waited for.
+The vCPU that notified the queue therefore serves up to 8 requests itself, in
+its exit.
 
 The queues and the interrupt are in a state that the device, the vCPUs and the
 worker share under one lock, held only to take a chain off a queue and to put

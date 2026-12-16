@@ -73,27 +73,31 @@ impl SharedDescription {
     }
 }
 
-/// An open file of the guest, made by an OPEN or a CREATE.
+/// An open file of the guest, made by an OPEN, a CREATE or a TMPFILE.
 pub(super) struct Handle {
     /// The open file, which a slow request in progress can keep open after the
     /// handle is released.
     pub(super) file: Arc<File>,
+    /// Whether the guest opened the file for writing.
     pub(super) writable: bool,
     /// The flags the guest opened with, kept so that a descriptor parked when
     /// this handle is released is only reused for an open asking for the same.
     open_flags: u32,
-    /// What the file read as when this handle was opened: `(dev, ino)`, mode,
-    /// uid and gid. Parking the descriptor needs them, and taking them from
-    /// the open that already had to look means the release path asks the host
-    /// nothing. They can go stale while the handle is open -- a guest chmod
-    /// through this device does that -- and a stale set only costs the next
-    /// open its reuse, because the parked descriptor then fails its check.
+    /// The attributes of the file when this handle was opened.
+    ///
+    /// Parking the descriptor needs them, and taking them from the open means
+    /// the release of a read-only handle asks the host nothing. They can go
+    /// stale while the handle is open, as through a guest chmod. A stale set
+    /// only costs the next open its reuse, because the parked descriptor then
+    /// fails its check.
     attrs: HandleAttrs,
+    /// The path the file was opened by.
     pub(super) path: PathBuf,
+    /// The name a TMPFILE made for the file, which RELEASE removes.
     pub(super) temporary_path: Option<PathBuf>,
-    /// The FUSE node this handle was opened for. A node the guest unlinks
-    /// while holding it open loses its paths but keeps its handles, and every
-    /// later request that names the node is answered through one of them.
+    /// The FUSE node this handle was opened for. A node the guest unlinks while
+    /// holding it open loses its paths but keeps its handles, and every later
+    /// request that names the node is answered through one of them.
     pub(super) node: u64,
     /// Whether a POSIX lock request was made through this handle.
     ///
@@ -132,16 +136,18 @@ impl Handle {
         }
     }
 
-    /// Returns the host file behind a tmpfile the guest never linked, or
-    /// `None` when this handle holds none.
+    /// Returns the name a TMPFILE made for the file, or `None` when this handle
+    /// is not a TMPFILE's.
     fn temporary(self) -> Option<PathBuf> {
         self.temporary_path
     }
 }
 
-/// What an open was decided on, carried from the open to the park.
+/// The attributes of an open file that a parked descriptor of it is checked
+/// against before reuse.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct HandleAttrs {
+    /// The file's `(dev, ino)`.
     key: (u64, u64),
     mode: u32,
     uid: u32,
@@ -149,10 +155,10 @@ pub(super) struct HandleAttrs {
     /// Inode change time, seconds and nanoseconds.
     ///
     /// Mode, owner and group are what a host open consults, but they are not
-    /// the only things that decide whether it succeeds: `chflags uchg` on
-    /// macOS and an ACL change on either platform leave all three alone and
-    /// still refuse the open. The host stamps this field on any of them, so
-    /// comparing it catches the ones no field list would.
+    /// the only things that decide whether it succeeds: `chflags uchg` on macOS
+    /// and an ACL change on either platform leave all three alone and still
+    /// refuse the open. The host stamps this field on any of them, so comparing
+    /// it catches the ones no field list would.
     ctime: (i64, i64),
 }
 
@@ -244,18 +250,15 @@ impl Server {
             return Err(self.defer_current());
         }
         // A node the guest unlinked while holding it open has no name left to
-        // open through, but `/proc/self/fd/N` in the guest is a path the
-        // kernel resolves into an OPEN on this node. The existing handle's
-        // descriptor is the only way to reach the file, so the new handle is
-        // a dup of it; that fixes the access mode to the one the first open
-        // took, and a request for more than it carries is refused rather than
-        // quietly granted.
+        // open through, but `/proc/self/fd/N` in the guest is a path the kernel
+        // resolves into an OPEN on this node. It is served through a handle the
+        // node still has.
         if self.is_orphan(node) {
             return self.open_orphan(node, flags, open_flags, directory);
         }
         let path = self.node_path(node)?.to_owned();
         // OPENDIR asks what the node is: it is rare next to OPEN, and
-        // `insert_dir_handle` resolves the directory anyway. OPEN does not,
+        // `insert_dir_handle` resolves the directory too. OPEN does not,
         // because the descriptor below answers the same question for less.
         if directory {
             let meta = self.stat_path(&path)?;
@@ -341,12 +344,12 @@ impl Server {
                 attr::clear_suid_sgid(&path, &file, self.ids)?;
                 self.invalidate_guest_attr(node);
             }
-            // The access mode, like CREATE above and the orphan path below.
-            // O_TRUNC and KILL_SUIDGID need write access to do their work but
-            // are not a request for it, and `node_handle` prefers a handle
-            // flagged writable -- so a read-only handle marked this way is
-            // chosen over a genuinely writable one and then fails at the host
-            // descriptor.
+            // Writable by the access mode alone, as in CREATE above and
+            // `open_orphan` below. O_TRUNC and KILL_SUIDGID need write access
+            // to do their work but are not a request for it. `node_handle`
+            // prefers a handle flagged writable, so a read-only handle marked
+            // writable would be chosen over a writable one and then fail at the
+            // host descriptor.
             self.insert_handle(Handle::new(
                 file,
                 flags & LINUX_O_ACCMODE != 0,
@@ -365,10 +368,9 @@ impl Server {
     ///
     /// There is no name to open, so the new handle shares the open file
     /// description of an existing one. `F_DUPFD_CLOEXEC` cannot widen the
-    /// access mode, so a request for write access is served only when the
-    /// node already has a writable handle to dup, and refused otherwise
-    /// rather than answered with a descriptor that would fail at the first
-    /// write.
+    /// access mode, so a request for write access is served only when the node
+    /// already has a writable handle to dup, and refused otherwise rather than
+    /// answered with a descriptor that would fail at the first write.
     fn open_orphan(
         &mut self,
         node: u64,
@@ -379,10 +381,9 @@ impl Server {
         // OPENDIR keeps its handles in a table of its own and RELEASEDIR only
         // looks there, so a dup handed out here would sit in the file table
         // with nothing able to release it, and the count would climb until the
-        // guest was refused an open it should have had. A guest kernel does
-        // not send O_DIRECTORY for a file, which is why this needs saying: the
-        // check is against a guest that does. ENOENT is what the path
-        // resolution answered before there was an orphan branch at all.
+        // guest was refused an open it should have had. A guest kernel does not
+        // send OPENDIR for a file, so this guards against a guest that does.
+        // ENOENT is the answer for a node with no name to resolve.
         if directory {
             return Err(ENOENT);
         }
@@ -399,7 +400,6 @@ impl Server {
         self.try_reserve_descriptor()?;
         let handle = self.handles.get(&fh).ok_or(ENOENT)?;
         let path = handle.path.clone();
-        // SAFETY: a descriptor this call owns and hands over.
         let file = File::from(host::dup_cloexec(handle.file.as_fd())?);
         if self.truncation(flags) == Truncation::ByDescriptor {
             if !self.try_truncate(&file)? {
@@ -418,9 +418,9 @@ impl Server {
         let attrs = HandleAttrs::of(&Stat::of_file(&file)?);
         // The access mode the guest asked for, not what the open needed to do.
         // A dup of a writable handle can be written through whatever this open
-        // requested, so the handle's own flag is the only thing standing
-        // between an O_RDONLY open and a later FUSE_WRITE. O_TRUNC and
-        // KILL_SUIDGID need write access to proceed without granting it.
+        // requested, so the handle's own flag alone keeps an O_RDONLY open from
+        // a later FUSE_WRITE. O_TRUNC and KILL_SUIDGID need write access to
+        // proceed without granting it.
         let mut duplicate = Handle::new(file, writable, flags, attrs, path, node);
         if let Some(original) = self.handles.get_mut(&fh) {
             let locked = original.locked;
@@ -451,15 +451,14 @@ impl Server {
                 .read_at(&mut out, offset)
                 .map_err(host::guest_errno)?
         } else if fh == 0 {
-            // A zero handle preserves compatibility with the earliest
-            // stateless backend and is useful for pre-open protocol tests.
+            // A zero handle reads the node without an OPEN.
             //
             // It opens through the export's descriptors, like every other
-            // opener here (#30). The kernel resolves a cached path string, so a
-            // guest that replaces a parent directory with a symlink steers that
-            // resolution wherever the symlink points. A descriptor walk chooses
-            // every hop itself. `node_entry` has no final component to give for
-            // the root, and a READ of it is a READ of a directory either way.
+            // opener here. A path string resolved by the host kernel follows a
+            // symlink that the guest put in place of a parent directory. A
+            // descriptor walk chooses every hop itself. `node_entry` has no
+            // final component to give for the root, and a READ of it is a READ
+            // of a directory either way.
             if node == FUSE_ROOT_ID {
                 return Err(EISDIR);
             }
@@ -505,15 +504,14 @@ impl Server {
         Ok(out)
     }
 
-    /// The zero-copy READ path: `preadv` straight into the guest's output
-    /// descriptors past the 16-byte out-header, instead of `read`'s allocate +
-    /// `read_at` + a scatter-copy of the reply.
+    /// Serves a READ with `preadv` straight into the guest's output descriptors
+    /// past the out-header, or returns `None` to leave it to
+    /// [`read`](Self::read).
     ///
-    /// `None` means "take the buffered path instead" (via `read` above) --
-    /// used for anything this shortcut does not handle, including the
-    /// `fh == 0` stateless-read compatibility branch and a chain with more
-    /// output descriptors than `IOV_MAX`, so as not to duplicate that
-    /// handling here.
+    /// This saves `read`'s buffer and the copy of its reply into guest RAM.
+    /// `None` covers anything this path does not handle, such as a zero `fh` or
+    /// a chain with more output descriptors than `IOV_MAX`, so that handling is
+    /// not duplicated here.
     pub(super) fn read_direct(
         &self,
         mem: &GuestRam,
@@ -524,10 +522,9 @@ impl Server {
         max_out: usize,
     ) -> Option<Reply> {
         // fuse_read_in: fh(8) offset(8) size(4), the fields `read` uses.
-        // `declared > total_in` mirrors `handle`'s own top-level check (a guest
-        // cannot declare more than it physically supplied); without it this
-        // shortcut would accept a malformed request the buffered path has
-        // always rejected with EINVAL.
+        // `declared > total_in` is the buffered path's own check that a guest
+        // declares no more than it supplied. Without it this path would accept
+        // a malformed request the buffered path rejects with EINVAL.
         let total_in: usize = input.iter().map(|(_, len)| *len as usize).sum();
         if declared < IN_HEADER_LEN + 20 || declared > total_in {
             return None;
@@ -563,15 +560,13 @@ impl Server {
         }
     }
 
-    /// The zero-copy WRITE path: `pwritev` straight out of the guest's input
-    /// descriptors carrying the payload, instead of concatenating every
-    /// input descriptor into one growing `Vec` before a single `write_at`.
+    /// Serves a WRITE with `pwritev` straight out of the guest's input
+    /// descriptors, or returns `None` to leave it to [`write`](Self::write).
     ///
-    /// `None` falls back to the buffered `write` above, which re-validates
-    /// independently -- this includes the security-relevant bound (`size`
-    /// must not exceed what the guest actually declared/supplied), so a
-    /// mismatch here is always safe to just defer rather than reject
-    /// itself.
+    /// This saves copying every input descriptor into one buffer before a
+    /// single `write_at`. `write` checks the request again on its own,
+    /// including that `size` stays within what the guest declared and supplied,
+    /// so returning `None` on a mismatch is always safe.
     pub(super) fn write_direct(
         &mut self,
         mem: &GuestRam,
@@ -583,17 +578,17 @@ impl Server {
         if !self.writable {
             return None;
         }
-        // The buffered path reaches this through `require_writable` and the
-        // non-read-only check in `handle`. This one reaches neither, so it
-        // marks the export dirty and drops what was prepared itself.
+        // The buffered path does this through `require_writable` and the
+        // read-only check in `dispatch_buffered`. This path reaches neither, so
+        // it marks the export dirty and drops what was prepared itself.
         self.dirty = true;
         self.drop_prepared();
         let total_in: usize = input.iter().map(|(_, len)| *len as usize).sum();
         if declared < IN_HEADER_LEN || declared > total_in {
             return None;
         }
-        // fuse_write_in: fh(8) offset(8) size(4) write_flags(4), matching
-        // `write`'s own field offsets below.
+        // fuse_write_in: fh(8) offset(8) size(4) write_flags(4), the fields
+        // `write` reads.
         let mut args = [0u8; 24];
         dispatch::gather(mem, input, IN_HEADER_LEN, &mut args).ok()?;
         let fh = get_u64(&args, 0)?;
@@ -601,7 +596,7 @@ impl Server {
         let size = get_u32(&args, 16)? as usize;
         let write_flags = get_u32(&args, 20)?;
 
-        // The security boundary: a guest must not make the daemon write from
+        // The security boundary: a guest must not make the device write from
         // outside the descriptors it actually offered. Mirrors `write`'s own
         // `size > MAX_WRITE || input.len() < 40 + size` bound exactly, using
         // `declared` (the guest's own claim) rather than the raw descriptor
@@ -666,6 +661,7 @@ impl Server {
             host::unlock_posix(&handle.file);
         }
         if flags & FUSE_RELEASE_FLOCK_UNLOCK != 0 {
+            // SAFETY: the handle's file is open for the call.
             let result = unsafe { libc::flock(handle.file.as_raw_fd(), libc::LOCK_UN) };
             if result != 0 {
                 return Err(host::guest_errno(io::Error::last_os_error()));
@@ -681,12 +677,12 @@ impl Server {
             && flags & FUSE_RELEASE_FLOCK_UNLOCK == 0
             && !locked
         {
-            // A writable handle's attributes are read afresh rather than
-            // reused from what the open decided on. The guest's own writes
-            // through it move the inode change time, so attributes taken at
-            // OPEN no longer describe the file by the time it is parked, and
-            // the next open would compare against them and miss. A build
-            // writes an object and reopens it, which is exactly that sequence.
+            // A writable handle's attributes are read afresh rather than reused
+            // from what the open decided on. The guest's own writes through it
+            // move the inode change time, so attributes taken at OPEN no longer
+            // describe the file by the time it is parked, and the next open
+            // would compare against them and miss. A build writes an object and
+            // reopens it, which is that sequence.
             //
             // Nothing the guest can do through a read-only handle moves any of
             // these fields, so that handle pays nothing: one `fstat` per
@@ -769,6 +765,7 @@ impl Server {
             _ => return Err(EINVAL),
         };
         let offset = i64::try_from(offset).map_err(|_| EFBIG)?;
+        // SAFETY: the handle's file is open for the call.
         let result = unsafe { libc::lseek(handle.file.as_raw_fd(), offset, host_whence) };
         if result < 0 {
             return Err(host::guest_errno(io::Error::last_os_error()));
@@ -822,8 +819,8 @@ impl Server {
     }
 }
 
-/// Returns whether an OPEN with these `fuse_open_in` flags may change the
-/// file, by writing to it, truncating it or clearing its set-id bits.
+/// Returns whether an OPEN with these `fuse_open_in` flags may change the file,
+/// by writing to it, truncating it or clearing its set-id bits.
 pub(super) fn open_wants_write(flags: u32, open_flags: u32) -> bool {
     flags & LINUX_O_ACCMODE != 0
         || flags & LINUX_O_TRUNC != 0
@@ -838,8 +835,8 @@ pub(super) fn open_wants_write(flags: u32, open_flags: u32) -> bool {
 /// FOPEN_CACHE_DIR and FOPEN_KEEP_CACHE on the directory itself.
 fn put_open_out(out: &mut Vec<u8>, fh: u64, cache: bool) {
     put_u64(out, fh);
-    // Attribute and entry timeouts stay short, so host-side changes are
-    // still rediscovered.
+    // Attribute and entry timeouts stay short, so host-side changes are still
+    // rediscovered.
     put_u32(out, if cache { 1 << 1 } else { 0 }); // FOPEN_KEEP_CACHE
     put_u32(out, 0); // backing_id (signed on the wire, zero means none)
 }
@@ -856,8 +853,8 @@ mod tests {
     use super::super::testing::*;
     use super::*;
 
-    /// Creates `path` on the host and returns the node for it, looking up
-    /// each component from the export root the way a guest does.
+    /// Creates `path` on the host and returns the node for it, looking up each
+    /// component from the export root the way a guest does.
     fn lookup_node_or_create(dev: &mut Server, root: &Path, path: &Path) -> u64 {
         fs::create_dir_all(path).unwrap();
         let relative = path.strip_prefix(root).expect("inside the export");
@@ -868,8 +865,8 @@ mod tests {
         node
     }
 
-    /// Opens, reads and closes every file once, the way a compiler reads a
-    /// header it has read before. Returns the host operations it spent.
+    /// Returns the host operations spent opening, reading and closing every
+    /// file once, the way a compiler reads a header it has read before.
     fn open_round_cost(dev: &mut Server, files: &[u64]) -> u64 {
         let spent = || host::HOST_META_OPS.with(std::cell::Cell::get);
         let start = spent();
@@ -899,14 +896,10 @@ mod tests {
         spent() - start
     }
 
-    // What a build spends most of its requests on: opening the same files
-    // again and again.
-    //
-    // The macro workload's exit report has OPEN at 726,175 requests and
-    // 12.9 s of service time against 730,167 RELEASE requests costing 0.67 s,
-    // on a tree of 87,101 files. Eight opens per file is a compiler
-    // re-reading the same headers, and each one pays for a host open and a
-    // host close. This drives that shape with no guest in the way.
+    // What a build spends most of its requests on: opening the same files again
+    // and again, as a compiler re-reads the same headers. Each open pays for a
+    // host open and a host close. This drives that shape with no guest in the
+    // way.
     //
     // The tree is nested `DEPTH` directories deep, because the open path
     // resolves a full path and a deep one costs more than a shallow one.
@@ -916,10 +909,8 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_open_workload() {
-        // Enough files that the parked set is the size a real build reaches.
-        // At 200 this benchmark could not see an eviction order that was
-        // scanned on every hit; at 4,000 that cost 9.5 us of the 9.7 us an
-        // open took, and the macro workload agreed to within 4 percent.
+        // Enough files that the parked set is the size a real build reaches, so
+        // a cost per hit that grows with the parked set shows.
         const FILES: usize = 4000;
         const ROUNDS: usize = 3;
         const DEPTH: usize = 8;
@@ -933,9 +924,6 @@ mod tests {
         for i in 0..DEPTH {
             root = root.join(format!("d{i}"));
         }
-        // Spread over more directories than the descriptor cache holds, the
-        // way a source tree is. One directory keeps that cache permanently
-        // warm and hides what resolving a path costs.
         let tree_node = lookup_node_or_create(&mut dev, &dir, &root);
         let mut files = Vec::with_capacity(FILES);
         for d in 0..DIRS {
@@ -1033,9 +1021,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // `/proc/self/fd/N` in the guest is a path the kernel resolves into an
-    // OPEN on a node whose name is gone. There is nothing to open by name,
-    // so the node's own descriptor is what serves it.
+    // `/proc/self/fd/N` in the guest is a path the kernel resolves into an OPEN
+    // on a node whose name is gone. There is nothing to open by name, so the
+    // node's own descriptor is what serves it.
     #[test]
     fn opening_an_orphan_dups_the_handle_it_already_has() {
         let (dir, mut dev, issue, _fh) = orphan_fixture();
@@ -1050,9 +1038,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // Write access cannot be conjured from a read-only descriptor, so an
-    // orphan with nothing writable to dup refuses rather than handing back a
-    // descriptor that would fail at the first write.
+    // A dup of a read-only descriptor cannot write, so an orphan with nothing
+    // writable to dup refuses rather than handing back a descriptor that would
+    // fail at the first write.
     #[test]
     fn opening_an_orphan_for_write_needs_a_writable_handle() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1103,8 +1091,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The ordinary open strips setuid and setgid when the guest asks for it.
-    // The orphan path answered success without doing either.
+    // The ordinary open strips setuid and setgid when the guest asks for it,
+    // and so must the open of an orphan.
     #[test]
     fn an_orphan_open_that_kills_suid_clears_the_bits() {
         let (dir, mut dev, issue, _fh) = orphan_fixture();
@@ -1133,10 +1121,8 @@ mod tests {
     }
 
     // O_TRUNC and KILL_SUIDGID need write access to do their work, but an open
-    // carrying them is not a request for write access. Marking the handle
-    // writable used to be inert, because the host descriptor carried the real
-    // mode -- until `node_handle` began preferring a writable handle, which
-    // made the mismarked one the preferred answer and then failed on it.
+    // carrying them is not a request for write access. `node_handle` prefers a
+    // writable handle, so a mismarked one would be chosen and then fail.
     #[test]
     fn a_read_only_open_with_o_trunc_is_not_a_writable_handle() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1207,8 +1193,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Linux reserves the fourth O_ACCMODE value; it was refused before the
-    /// hand translation and is refused by it.
+    // Linux reserves the fourth O_ACCMODE value.
     #[test]
     fn a_reserved_access_mode_is_refused() {
         let (dir, dev) = fixture_with_access(true);
@@ -1253,10 +1238,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Opening a FIFO blocks until the other end is opened, and the device
-    /// serves a request holding its own mutex, on the vCPU thread for a
-    /// shallow queue. A guest that made a FIFO and opened it therefore stopped
-    /// the whole VM, not just its own request.
+    // Opening a FIFO blocks until the other end is opened, and the device
+    // serves a request holding its own mutex, on the vCPU thread for a shallow
+    // queue. A blocking open of a FIFO would stop the whole VM, not just its
+    // own request.
     #[test]
     fn opening_a_fifo_is_refused_rather_than_blocking() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1281,13 +1266,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A lock file is opened `O_CREAT|O_RDONLY`: the caller wants an inode to
-    /// lock, not the bytes. `flock(1)`, iptables' `xtables.lock` and Go's
-    /// `gofrs/flock` all do exactly this. Routing it through `OpenOptions`
-    /// rejected the combination before any syscall, and the tools reported it
-    /// as `cannot open lock file: Invalid argument` -- which reads as absent
-    /// lock support but is nothing of the kind, because the lock is never
-    /// reached.
+    // A lock file is opened `O_CREAT|O_RDONLY`, since the caller wants an inode
+    // to lock, not the bytes.
     #[test]
     fn a_read_only_create_can_take_a_lock() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1306,8 +1286,8 @@ mod tests {
         let fh = get_u64(&out, OUT_HEADER_LEN + 128).unwrap();
         assert!(dir.join("xtables.lock").exists());
 
-        // flock(2) is indifferent to the access mode, which is the reason
-        // lock files can be opened read-only in the first place.
+        // flock(2) is indifferent to the access mode, which is the reason lock
+        // files can be opened read-only in the first place.
         let mut lock = vec![0u8; 48];
         lock[0..8].copy_from_slice(&fh.to_le_bytes());
         lock[24..32].copy_from_slice(&(i64::MAX as u64).to_le_bytes());
@@ -1318,9 +1298,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// `OpenOptions` set O_CLOEXEC for us. Opening by hand makes it ours to
-    /// remember, so it needs a test that fails if anyone forgets: a host
-    /// descriptor opened on the guest's behalf must not survive into a child.
+    // The host open goes through `openat`, so O_CLOEXEC is set by hand. A host
+    // descriptor opened for the guest must not survive into a child process.
     #[test]
     fn guest_descriptors_are_close_on_exec() {
         let (dir, dev) = fixture_with_access(true);

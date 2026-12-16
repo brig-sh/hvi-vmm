@@ -30,7 +30,7 @@ use super::wire::{get_u32, get_u64, put_u32, put_u64};
 use super::Server;
 use crate::config::CachePolicy;
 
-/// Listings paged through with fh 0 that the device keeps at once.
+/// The most listings paged through with fh 0 that the device keeps at once.
 pub(super) const FH0_LISTINGS_MAX: usize = 64;
 
 /// An open directory of the guest, with the entries its READDIR pages through.
@@ -45,9 +45,11 @@ pub(super) struct Handle {
 /// The listing a readdir with fh 0 pages through, with whatever a readahead
 /// worker prepared for its entries.
 pub(super) struct Fh0Listing {
+    /// The entries of the directory, with `.` and `..` first.
     entries: Vec<DirEntry>,
-    /// Stat and stored guest attribute of `entries[i + 2]`, when the listing
-    /// came from [`Readahead`](super::readahead::Readahead). Empty otherwise.
+    /// The stat and stored guest attribute of `entries[i + 2]` at index `i`, or
+    /// empty unless the listing came fresh from
+    /// [`Readahead`](super::readahead::Readahead).
     prepared: Vec<(Stat, Option<GuestAttr>)>,
     /// When a worker read `prepared`, on [`host::continuous_time`]. Past the
     /// share's attribute timeout the entries are stat'd afresh.
@@ -95,32 +97,28 @@ impl Server {
         self.readahead.listing_wait(dir)
     }
 
-    /// Returns the listing a directory handle holds, the host entries and
-    /// this device's sockets under `path`, sorted, with `.` and `..` in front.
+    /// Returns the listing a directory handle holds, the host entries and this
+    /// device's sockets under `path`, sorted, with `.` and `..` in front.
     ///
-    /// A readdir with fh 0 uses it too. The guest sends one once OPENDIR has
-    /// answered ENOSYS and it has stopped opening directories.
+    /// A readdir with fh 0 uses it too.
     ///
-    /// The walk resolves the directory, so the listing is taken through a
-    /// descriptor the cache holds and not through the path. That also leaves
-    /// the descriptor cached for the lookups the guest makes against the
-    /// entries afterwards.
+    /// The directory is read through a duplicate of the descriptor the cache
+    /// holds, not through the path. That also leaves the descriptor cached for
+    /// the lookups the guest makes against the entries afterwards.
     fn dir_entries(&mut self, path: &Path) -> Result<Vec<DirEntry>, i32> {
         let relative = self.relative_path(path)?;
         let entries = host::read_dir_at(self.dir_fd_owned(&relative)?)?;
         Ok(self.assemble_entries(path, entries))
     }
 
-    /// Completes a directory's host entries into the listing a handle
-    /// holds: this device's sockets under it, sorted, `.` and `..` in front.
-    ///
-    /// Separate from the read so that a readahead worker, which reads the
-    /// directory on its own thread, produces the same listing this does.
+    /// Completes a directory's host entries into the listing a handle holds,
+    /// with this device's sockets in `path` added, sorted, and `.` and `..` in
+    /// front.
     fn assemble_entries(&self, path: &Path, mut entries: Vec<DirEntry>) -> Vec<DirEntry> {
-        // Sockets this device holds are in no host directory, so they are
-        // added here rather than found by `read_dir`. Doing it while the
-        // handle is built means the listing is a snapshot like every other
-        // entry's, and the pagination below needs to know nothing about them.
+        // Sockets this device holds are in no host directory, so they are added
+        // here rather than found by `read_dir_at`. The listing is then a
+        // snapshot that holds them like every other entry, and `readdir` pages
+        // through them under the same offsets.
         for (socket_path, socket) in &self.sockets {
             if socket_path.parent() != Some(path) {
                 continue;
@@ -153,8 +151,9 @@ impl Server {
         entries
     }
 
-    /// Returns whether READDIRPLUS may serve a prepared listing. A share
-    /// with no caching answers every request from the host as it is.
+    /// Returns whether READDIRPLUS may serve a prepared listing.
+    ///
+    /// A share with no caching answers every request from the host as it is.
     pub(super) fn is_readahead_enabled(&self) -> bool {
         self.cache_policy != CachePolicy::None
     }
@@ -163,14 +162,13 @@ impl Server {
     /// still one this share may reply with.
     ///
     /// The reply lets the guest cache it for the share's attribute timeout,
-    /// which is as long as a fresh stat would be trusted. A prepared stat
-    /// older than that would keep the guest on a size the host moved past,
-    /// and the guest takes the attributes of a READDIRPLUS over the ones it
-    /// already holds.
+    /// which is as long as a fresh stat would be trusted. A prepared stat older
+    /// than that would keep the guest on a size the host moved past, and the
+    /// guest takes the attributes of a READDIRPLUS over the ones it already
+    /// holds.
     ///
-    /// A stat sent just inside the timeout is then cached for another one,
-    /// so the guest can hold a prepared stat up to about twice the timeout
-    /// old: 10 s on a writable share and 120 s on a read-only one.
+    /// A stat sent just inside the timeout is then cached for another one, so
+    /// the guest can hold a prepared stat up to about twice the timeout old.
     fn is_prepared_fresh(&self, at: std::time::Duration) -> bool {
         host::continuous_time().saturating_sub(at)
             < std::time::Duration::from_secs(self.cache_seconds())
@@ -182,9 +180,9 @@ impl Server {
     /// was read. Its stats go with it only while they are fresh; see
     /// [`Self::is_prepared_fresh`].
     fn fh0_listing(&mut self, dir: &Path, plus: bool) -> Result<Fh0Listing, i32> {
-        // A directory this device holds a socket under is listed the plain
-        // way: the prepared entries are host entries in name order, and
-        // the socket would have to be merged in.
+        // A directory this device holds a socket under is listed the plain way:
+        // the prepared entries are host entries in name order, and the socket
+        // would have to be merged in.
         if plus && self.is_readahead_enabled() && !self.has_socket(dir) {
             if let Some(prepared) = self.readahead.take(dir) {
                 // `readdir` left the directory's descriptor cached, so this is
@@ -231,8 +229,8 @@ impl Server {
     /// Opens the directory at `path` and returns its handle.
     pub(super) fn insert_dir_handle(&mut self, path: &Path) -> Result<u64, i32> {
         let relative = self.relative_path(path)?;
-        // A second descriptor, because `fdopendir` takes the one it lists
-        // over and this handle keeps its own for FSYNCDIR.
+        // A second descriptor, because `fdopendir` takes the one it lists over
+        // and this handle keeps its own for FSYNCDIR.
         let file = File::from(self.dir_fd_owned(&relative)?);
         let entries = self.dir_entries(path)?;
         let fh = self.next_handle();
@@ -256,6 +254,7 @@ impl Server {
         Ok(Vec::new())
     }
 
+    /// Serves READDIR, or READDIRPLUS when `plus` is set.
     pub(super) fn readdir(
         &mut self,
         node: u64,
@@ -276,10 +275,10 @@ impl Server {
         } else {
             dir.parent().unwrap_or(&self.root).to_owned()
         };
-        // Only the `..` record (index 1) needs the parent, so its stat is
-        // taken only by the request whose page starts at or before it. That
-        // is also the only index `stat_listed` reads it for, so the pages
-        // that skip the stat never ask for what they did not take.
+        // Only the `..` record (index 1) needs the parent, so its stat is taken
+        // only by the request whose page starts at or before it. That is also
+        // the only index `stat_listed` reads it for, so the pages that skip the
+        // stat never ask for what they did not take.
         let parent_meta = if offset <= 1 {
             Some(self.stat_path(&parent_path)?)
         } else {
@@ -306,16 +305,12 @@ impl Server {
             None => 0,
         };
 
-        // No reply can hold more than `limit / min_record_len` entries, so
-        // that -- not the whole remaining tail of the directory -- bounds how
-        // much of `entries` needs copying out from under the dir handle's
-        // borrow. Cloning the full vector (or even the full tail) on every
-        // call is what made a paginated listing of a large directory
-        // quadratic: this makes each call's copy independent of directory
-        // size.
+        // No reply holds more than `limit / min_record` entries, so only that
+        // many are copied out of the listing. Copying the whole remaining tail
+        // on every call would make paging through a large directory quadratic.
         let min_record = usize::next_multiple_of((if plus { 128 } else { 0 }) + 24 + 1, 8);
         let max_entries = limit / min_record + 1;
-        // fh 0 is never a real handle (they start at 1): the guest has
+        // fh 0 is never a real handle, since handles start at 1. The guest has
         // stopped sending OPENDIR, so the listing is read here.
         let mut fh0_len = None;
         let batch: Vec<(usize, DirEntry)> = if fh == 0 {
@@ -374,8 +369,8 @@ impl Server {
         // Whatever is stat'd below is stat'd through this, so no name in the
         // listing is resolved as a string. A handle holds the descriptor it
         // opened at OPENDIR, so that one is duplicated; with fh 0 there is no
-        // handle and the directory cache holds it instead. Either way this is
-        // a dup rather than a second walk to the same place.
+        // handle and the directory cache holds it instead. Either way this is a
+        // dup rather than a second walk to the same place.
         let listing = if plus
             || batch
                 .iter()
@@ -395,11 +390,11 @@ impl Server {
         };
 
         // A walk lists each subdirectory it finds next, in listing order, so
-        // their listings are prepared while the guest reads this reply.
-        // Workers take the most recent request first, so the first
-        // subdirectory is requested last. The worker that prepared this
-        // listing requested them too; requesting them again from here puts
-        // the guest's position back on top of the workers' stack.
+        // their listings are prepared while the guest reads this reply. Workers
+        // take the most recent request first, so the first subdirectory is
+        // requested last. The worker that prepared this listing requested them
+        // too; requesting them again from here puts the guest's position back
+        // on top of the workers' stack.
         //
         // Each one is queued with the descriptor this listing came from, and
         // the worker opens the one name there. A worker never resolves a path,
@@ -445,8 +440,8 @@ impl Server {
             }
 
             if plus {
-                // A socket has no host entry behind it, so its attributes
-                // come from this device rather than from a stat.
+                // A socket has no host entry behind it, so its attributes come
+                // from this device rather than from a stat.
                 let socket = if self.sockets.is_empty() {
                     None
                 } else {
@@ -464,8 +459,8 @@ impl Server {
                     out.resize(out.len().next_multiple_of(8), 0);
                     continue;
                 }
-                // READDIRPLUS always needs full attributes, so the d_type
-                // fast path below does not apply here.
+                // READDIRPLUS always needs full attributes, so the d_type fast
+                // path below does not apply here.
                 let prepared = if fh == 0 && idx > 1 {
                     self.fh0_listings
                         .get(&node)
@@ -495,8 +490,8 @@ impl Server {
                     self.node_for(path.clone(), &meta)
                 };
                 if let Some((_, guest)) = prepared {
-                    // A value this device wrote since is already cached on
-                    // the node and stays.
+                    // A value this device wrote since is already cached on the
+                    // node and stays.
                     if let Some(n) = self.nodes.get_mut(&entry_node) {
                         if n.guest_attr.is_none() {
                             n.guest_attr = Some(guest);
@@ -505,12 +500,11 @@ impl Server {
                 }
                 // Everything but `.` and `..`. The guest kernel returns from
                 // `fuse_direntplus_link` before `fuse_iget` for those two
-                // names, so it takes no reference and sends no FORGET for
-                // them; counting one here is a reference nothing ever gives
-                // back, and the node would sit in the table for the life of
-                // the device. libfuse's `fill_dir_plus` skips them for the
-                // same reason. An explicit LOOKUP of `.` or `..` does go
-                // through `fuse_iget` and is still counted, in `lookup`.
+                // names, so it takes no reference and sends no FORGET for them.
+                // A count taken here would never be given back, and the node
+                // would stay in the table for the life of the device. An
+                // explicit LOOKUP of `.` or `..` does go through `fuse_iget`,
+                // so `lookup` counts it.
                 if idx > 1 {
                     self.record_lookup(entry_node);
                 }
@@ -520,14 +514,15 @@ impl Server {
                 put_u32(&mut out, name.len() as u32);
                 put_u32(&mut out, dirent_type(&meta));
             } else {
-                // `.`/`..` are this device's own records, so they carry no
-                // cached type; every other entry's d_type/ino came for free
-                // off the directory at OPENDIR time and needs no stat here.
+                // `.` and `..` are this device's own records and carry no type.
+                // Every other entry has the type and inode its host dirent
+                // carried when the listing was read, and needs no stat unless
+                // the host gave no type.
                 let (entry_ino, dtype) = match entry.dtype {
                     cached if cached != 0 && idx > 1 => (entry.ino, cached),
-                    // A socket carries no cached `d_type` -- it came from
-                    // this device, not from a dirent -- and there is nothing
-                    // to stat, so it is answered from the record.
+                    // A socket came from this device, not from a dirent, so it
+                    // carries no type and has nothing to stat. It is answered
+                    // from its record.
                     _ => match self.sockets.get(&path) {
                         Some(socket) => (socket.ino, DT_SOCK),
                         None => {
@@ -567,11 +562,11 @@ impl Server {
     /// Evicts fh-0 listings until one more fits under [`FH0_LISTINGS_MAX`].
     ///
     /// A listing a page has read to the end goes first, least recently read
-    /// first. A listing the guest is still paging through goes only when all
-    /// of them are, because the next page would re-read the directory under
-    /// offsets that index the evicted listing. A reader that descends into
-    /// the subdirectories of one page reads a listing for each before it asks
-    /// for the next page, and one page can name more than the cap.
+    /// first. A listing the guest is still paging through goes only when all of
+    /// them are, because the next page would re-read the directory under
+    /// offsets that index the evicted listing. A reader that descends into the
+    /// subdirectories of one page reads a listing for each before it asks for
+    /// the next page, and one page can name more than the cap.
     fn evict_fh0_listings(&mut self) {
         while self.fh0_order.len() >= FH0_LISTINGS_MAX {
             let pos = self
@@ -599,17 +594,14 @@ impl Server {
 
     /// Drops the cached descriptors that a mutation of `path` makes stale.
     ///
-    /// Called wherever a mutation makes a path refer to something else, which
-    /// is every removal and every rename. Creating is not one of those: a name
-    /// that did not exist cannot have been cached.
+    /// A removal or a rename makes a path refer to something else. A creation
+    /// does not, since a name that did not exist cannot have been cached.
     ///
     /// Only a directory can have cached descriptors beneath it, so only a
-    /// directory needs the subtree scan -- and that scan looks at every entry
-    /// in the cache, which is the size of a build's directory working set.
-    /// Anything else can only be cached under its own name, which a hash
-    /// lookup settles. Dropping that name rather than skipping the call keeps
-    /// an entry left over from when the path was a directory from outliving
-    /// the mutation.
+    /// directory needs the subtree scan, which looks at every entry in the
+    /// cache. Anything else can only be cached under its own name, which a hash
+    /// lookup settles. That name is still dropped, so an entry left from when
+    /// the path was a directory does not outlive the mutation.
     pub(super) fn invalidate_path(&mut self, path: &Path, is_dir: bool) {
         let Ok(relative) = path.strip_prefix(&self.root) else {
             return;
@@ -653,11 +645,11 @@ mod tests {
 
     // READDIRPLUS reports `.` and `..` but takes no reference to them.
     //
-    // The guest kernel returns from `fuse_direntplus_link` before
-    // `fuse_iget` for those two names, so no FORGET ever comes back for
-    // them. A count taken here is one the guest can never give back, and
-    // since an unlink now leaves a still-referenced node in place, the
-    // directory would stay in the table for the life of the device.
+    // The guest kernel returns from `fuse_direntplus_link` before `fuse_iget`
+    // for those two names, so no FORGET ever comes back for them. A count taken
+    // here is one the guest can never give back, and since an unlink leaves a
+    // still-referenced node in place, the directory would stay in the table for
+    // the life of the device.
     #[test]
     fn readdirplus_does_not_count_dot_and_dotdot() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -666,8 +658,8 @@ mod tests {
         let sub = lookup_node(&mut dev, etc, b"sub");
         let etc_lookups = dev.nodes.get(&etc).unwrap().lookups;
 
-        // A caching share answers OPENDIR with ENOSYS, so the kernel reads
-        // with fh 0 and this reads the way it now does.
+        // A caching share answers OPENDIR with ENOSYS, so the kernel reads with
+        // fh 0, and so does this test.
         let mut input = vec![0u8; 24];
         input[16..20].copy_from_slice(&4096u32.to_le_bytes());
         let out = dev.handle_fuse(&request(READDIRPLUS, sub, &input), 4096 + 16);
@@ -686,8 +678,8 @@ mod tests {
 
         // The directory goes, then the one LOOKUP the guest really made is
         // given back: nothing is left behind. With `.` counted, the FORGET
-        // below cancels that phantom reference instead and the node stays.
-        // No RELEASEDIR: the kernel stops sending it along with OPENDIR.
+        // below cancels the reference counted for `.` instead and the node
+        // stays. No RELEASEDIR: the kernel stops sending it along with OPENDIR.
         let out = dev.handle_fuse(&request(RMDIR, etc, b"sub\0"), 4096);
         assert_eq!(get_u32(&out, 4), Some(0));
         let mut forget = Vec::new();
@@ -701,10 +693,10 @@ mod tests {
     }
 
     // A handle from OPENDIR lives in `dir_handles` and RELEASEDIR only looks
-    // there, so a dup put in the file table by an OPENDIR would be
-    // unreleasable and the count would climb to the limit. A guest kernel
-    // refuses O_DIRECTORY on a file before sending the request; this is the
-    // guard against one that does not.
+    // there, so a dup put in the file table by an OPENDIR would be unreleasable
+    // and the count would climb to the limit. A guest kernel refuses
+    // O_DIRECTORY on a file before sending the request; this is the guard
+    // against one that does not.
     //
     // Under `cache=none`, because that is the policy that still answers
     // OPENDIR: a caching share answers ENOSYS and the kernel stops sending it,
@@ -731,8 +723,8 @@ mod tests {
 
     #[test]
     fn readdirplus_uses_a_real_directory_handle() {
-        // Real handles remain the contract under `cache=none`; a caching
-        // share answers OPENDIR with ENOSYS instead.
+        // Real handles remain the contract under `cache=none`; a caching share
+        // answers OPENDIR with ENOSYS instead.
         let (dir, mut dev) = fixture_with_cache(true, CachePolicy::None);
         let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
         let opened = dev.handle_fuse(&request(OPENDIR, etc, &[0; 8]), 4096);
@@ -776,6 +768,8 @@ mod tests {
         entries
     }
 
+    /// Returns the names a listing of `dir` holds, `.` and `..` first and then
+    /// the host's names sorted.
     fn host_listing(dir: &Path) -> Vec<String> {
         let mut names = vec![".".to_string(), "..".to_string()];
         let mut host: Vec<String> = fs::read_dir(dir)
@@ -863,9 +857,9 @@ mod tests {
     /// Removes `name` under `parent` and everything below it the way busybox
     /// `rm -rf` does, and returns the errno of the final RMDIR, 0 on success.
     ///
-    /// Each directory is read a 4 KiB page at a time with fh 0. The
-    /// directories a page names are emptied and removed before the next page
-    /// is asked for, at the offset the last page ended on.
+    /// Each directory is read a 4 KiB page at a time with fh 0. The directories
+    /// a page names are emptied and removed before the next page is asked for,
+    /// at the offset the last page ended on.
     fn rm_rf(dev: &mut Server, parent: u64, name: &[u8], plus: bool) -> i32 {
         let node = lookup_node(dev, parent, name);
         let opcode = if plus { READDIRPLUS } else { READDIR };
@@ -902,10 +896,10 @@ mod tests {
     }
 
     // One 4 KiB READDIR page names about 128 entries, so emptying the
-    // subdirectories on the first page reads far more than
-    // `FH0_LISTINGS_MAX` listings before the parent's second page. Evicting
-    // the parent in between re-reads it without the removed entries, and the
-    // offset the guest holds then skips the ones it has not seen yet.
+    // subdirectories on the first page reads far more than `FH0_LISTINGS_MAX`
+    // listings before the parent's second page. Evicting the parent in between
+    // re-reads it without the removed entries, and the offset the guest holds
+    // then skips the ones it has not seen yet.
     #[test]
     fn rm_rf_empties_a_directory_wider_than_the_listing_cap() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -917,10 +911,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // A walk that deletes nothing frees no listings, so what keeps the
-    // parent's is that its reader has not reached the end. The host removes
-    // an entry the first page named while the walk is below, as a concurrent
-    // writer would; a re-read would then skip the first entry of page two.
+    // A walk that deletes nothing frees no listings, so what keeps the parent's
+    // is that its reader has not reached the end. The host removes an entry the
+    // first page named while the walk is below, as a concurrent writer would; a
+    // re-read would then skip the first entry of page two.
     #[test]
     fn walk_keeps_the_listing_it_has_not_finished() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -976,10 +970,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The shape that reproduced it live: 40 children, the first 30 holding
-    // three subdirectories each, read with READDIRPLUS. A page names about 25
-    // entries, and their subtrees alone take more than `FH0_LISTINGS_MAX`
-    // listings.
+    // 40 children, the first 30 holding three subdirectories each, read with
+    // READDIRPLUS. A page names about 25 entries, and their subtrees alone take
+    // more than `FH0_LISTINGS_MAX` listings.
     #[test]
     fn rm_rf_empties_nested_subtrees_bigger_than_the_listing_cap() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1048,8 +1041,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // With fh 0 there is no handle to gate on and READDIR takes no stat of
-    // the node, so the ENOTDIR for a file comes from opening the listing.
+    // With fh 0 there is no handle to gate on and READDIR takes no stat of the
+    // node, so the ENOTDIR for a file comes from opening the listing.
     #[test]
     fn readdir_on_a_file_is_refused() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -1062,9 +1055,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // A plain READDIR reports the type the host already told us, for every
-    // kind it has a byte for. A guest that lists /dev otherwise pays a stat
-    // for each device node in it.
+    // A plain READDIR reports the type the host dirent already carries, for
+    // every kind it has a byte for. A guest that lists /dev otherwise pays a
+    // stat for each device node in it.
     #[test]
     fn readdir_reports_the_types_a_dirent_already_carries() {
         let (dir, mut dev) = fixture_with_access(true);

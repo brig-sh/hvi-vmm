@@ -24,6 +24,7 @@ use crate::config::CachePolicy;
 use crate::devices::virtio::DescriptorChain;
 use crate::memory::{GuestRam, IOV_MAX};
 
+/// The most bytes the guest-readable buffers of a request may hold.
 const MAX_REQUEST: usize = 2 << 20;
 
 /// A request as its chain lays it out in guest RAM.
@@ -60,11 +61,10 @@ impl Request {
     /// incomplete, longer than the largest request or shorter than a FUSE
     /// header, or that has no writable buffer for a request with a reply.
     pub(in super::super) fn parse(mem: &GuestRam, mut chain: DescriptorChain<'_>) -> Option<Self> {
-        // Descriptor-lists, not a concatenated buffer: Linux always lays a
-        // request out as header(+small fixed args) in the input descriptors
-        // and any bulk payload in its own descriptor(s), which is what lets
-        // READ/WRITE go straight to/from guest RAM instead of through an
-        // intermediate copy.
+        // The request stays a list of buffers. Linux puts the header and the
+        // fixed arguments in the first descriptors and a bulk payload in its
+        // own, so READ and WRITE can move it to and from guest RAM without a
+        // copy.
         let mut input: Vec<(u64, u32)> = Vec::new();
         let mut output: Vec<(u64, u32)> = Vec::new();
         let mut total_in = 0usize;
@@ -103,16 +103,11 @@ impl Request {
             })
             .flatten();
         let slow = slow::Kind::of(opcode, fallocate_mode);
-        // A chain with nothing device-writable is not necessarily malformed.
-        // FORGET and BATCH_FORGET carry no reply, and Linux sends them with
-        // `virtqueue_add_outbuf` -- one out-only descriptor and nothing
-        // writable at all -- on the hiprio queue. Refusing every reply-less
-        // chain therefore discarded every one of them, and `forget` is what
-        // removes entries from `nodes` and `inode_ids` between resets, so
-        // those tables only ever grew for the life of a session.
-        //
-        // Anything that does reply still needs somewhere to put the reply, so
-        // it is refused.
+        // FORGET and BATCH_FORGET carry no reply. Linux sends them on the
+        // hiprio queue with `virtqueue_add_outbuf`, as one descriptor with
+        // nothing device-writable. They remove entries from `nodes` and
+        // `inode_ids` during a session, so they are kept. Any other request
+        // needs somewhere to put its reply, and is refused without it.
         if output.is_empty() && !matches!(opcode, FORGET | BATCH_FORGET) {
             return None;
         }
@@ -140,11 +135,11 @@ pub(in super::super) enum Outcome {
     Deferred(Request),
 }
 
-/// What a handler produced. `Direct` means the handler already placed its
-/// payload in the guest's output descriptors, past the reply header, and
-/// `serve_ready` has nothing left to copy.
+/// What a handler produced.
 pub(super) enum Reply {
+    /// A reply for `serve_ready` to copy into the chain.
     Buffered(Vec<u8>),
+    /// A reply of this length, which the handler wrote into the chain itself.
     Direct(usize),
     /// Slow host work of a prepared request, which runs with the server
     /// unlocked. `started` is when the request began.
@@ -157,6 +152,7 @@ pub(super) enum Reply {
     Deferred,
 }
 
+/// The user and group of the guest process that sent a request.
 #[derive(Clone, Copy)]
 pub(super) struct RequestContext {
     pub(super) uid: u32,
@@ -302,8 +298,9 @@ impl Server {
     }
 
     /// Copies a reply into a chain's device-writable descriptors and returns
-    /// how much of it landed, which is the chain's used length. A reply the
-    /// descriptors cannot hold is not written at all.
+    /// how much of it landed, which is the chain's used length.
+    ///
+    /// A reply the descriptors cannot hold is not written at all.
     pub(super) fn write_reply(mem: &GuestRam, output: &[(u64, u32)], response: &[u8]) -> u32 {
         let max_out: usize = output.iter().map(|(_, len)| *len as usize).sum();
         if response.len() > max_out {
@@ -323,17 +320,14 @@ impl Server {
         copied as u32
     }
 
-    /// Descriptor-aware dispatch, called from `serve_ready`. Every opcode other
-    /// than READ/WRITE, and any READ/WRITE that does not fit the direct path,
-    /// ends up here gathered into one request buffer, which is handed to
-    /// `dispatch_buffered`. `opcode` is the one [`Request::parse`] read. The
-    /// header is read from guest RAM again here, and the guest may have changed
-    /// it since.
+    /// Serves a request from its descriptors and returns its reply.
     ///
-    /// Only READ and WRITE ever take the direct path below, and only when
-    /// the shape is exactly what they need (a real file handle, descriptor
-    /// counts under `IOV_MAX`, the declared size matching what the
-    /// descriptors actually carry).
+    /// A READ or WRITE that fits the direct path moves its payload between the
+    /// host file and guest RAM without a copy. Every other request is gathered
+    /// into one buffer for [`dispatch_buffered`](Self::dispatch_buffered).
+    ///
+    /// `opcode` is the one [`Request::parse`] read. The header is read from
+    /// guest RAM again here, and the guest may have changed it since.
     pub(super) fn dispatch(
         &mut self,
         mem: &GuestRam,
@@ -360,9 +354,8 @@ impl Server {
             _ => None,
         };
         if let Some(reply) = direct {
-            // READ and WRITE leave through the direct descriptor path, which
-            // returns before `dispatch_buffered`, so they are recorded here.
-            // They are the two opcodes a data workload is mostly made of.
+            // A direct READ or WRITE never reaches `dispatch_buffered`, so it
+            // is recorded here.
             self.count_op(opcode);
             self.record_op_time(opcode, direct_start);
             return reply;
@@ -466,10 +459,8 @@ impl Server {
             return Reply::Buffered(error_response(unique, EINVAL));
         }
         let payload = &raw[IN_HEADER_LEN..declared];
-        // FORGET, BATCH_FORGET and DESTROY are answered with nothing at all,
-        // so they leave before the response encoder below. Timing them here
-        // is what keeps them out of the report as a count at 0.0 ms: FORGET
-        // is the most frequent request a build sends.
+        // FORGET, BATCH_FORGET and DESTROY get no reply and leave before the
+        // response encoder below, so they are timed here.
         let no_reply = match opcode {
             FORGET => {
                 self.forget(nodeid, payload);
@@ -524,8 +515,8 @@ impl Server {
         }
         self.record_op_time(opcode, op_start);
         if self.lock_to_park.is_some() {
-            // A SETLKW on a held lock: answered from `retry_lock_waiters`
-            // once the lock is free, so there is no reply yet.
+            // A SETLKW on a held lock: answered from `retry_lock_waiters` once
+            // the lock is free, so there is no reply yet.
             return Reply::Buffered(Vec::new());
         }
         Reply::Buffered(match result {
@@ -565,8 +556,8 @@ impl Server {
                 } else {
                     // The kernel treats this as "no opendir needed": it stops
                     // sending OPENDIR/RELEASEDIR and reads with fh 0, keeping
-                    // the directory cache on. Two round trips per directory
-                    // per walk go away. `cache=none` keeps real opens so its
+                    // the directory cache on. Two round trips per directory per
+                    // walk go away. `cache=none` keeps real opens so its
                     // every-request contract holds.
                     Err(ENOSYS)
                 }
@@ -635,14 +626,14 @@ impl Server {
         const CACHE_SYMLINKS: u32 = 1 << 23;
         const HANDLE_KILLPRIV_V2: u32 = 1 << 28;
         const SETXATTR_EXT: u32 = 1 << 29;
-        // Every LOOKUP/READDIR the guest issues in parallel is independent of
-        // every other -- there is no shared cursor or lock this backend needs
-        // to serialise them for.
+        // Lets the guest send the LOOKUPs and READDIRs of one directory without
+        // waiting for each other. None depends on another, so the server may
+        // serve them in any order.
         const PARALLEL_DIROPS: u32 = 1 << 18;
-        // Hands mtime/ctime/size ownership to the guest, which then batches
-        // writes into large aligned WRITEs instead of round-tripping through
-        // us for every page. Only correct when the guest is the sole writer,
-        // which is exactly what CachePolicy::Always asserts.
+        // Gives the guest ownership of mtime, ctime and size, so it batches
+        // writes into large aligned WRITEs instead of sending one per page.
+        // That is correct only when the guest is the sole writer, which is what
+        // CachePolicy::Always asserts.
         const WRITEBACK_CACHE: u32 = 1 << 16;
         let mut supported = ASYNC_READ
             | POSIX_LOCKS
@@ -657,24 +648,23 @@ impl Server {
             | HANDLE_KILLPRIV_V2
             | SETXATTR_EXT
             | PARALLEL_DIROPS;
-        // Read-only shares always get this (cannot go stale from the guest's
-        // side); writable shares only when the operator opted into caching.
+        // A read-only share always gets this, since the guest cannot change its
+        // symlinks. A writable share gets it unless its policy is `None`.
         if !self.writable || self.cache_policy != CachePolicy::None {
             supported |= CACHE_SYMLINKS;
         }
         if self.writable && self.cache_policy == CachePolicy::Always {
             supported |= WRITEBACK_CACHE;
         }
-        // The largest request, in pages. Linux sizes it to its ring less four
-        // entries of headers, so a request may take the whole ring, and then
-        // one parked lock waiter leaves it nowhere to go: a holder writing a
-        // megabyte under its lock would wait for the waiter, which waits for
-        // it. What is offered fits beside the waiters' quarter instead, also
-        // for a request the driver lays out in the descriptor table because it
-        // could not allocate an indirect one. The queues are ready before the
-        // mount sends INIT, both at the size this device advertises; the
-        // smaller is the safe one should they differ. With no queue ready, INIT
-        // offers the full size.
+        // The largest request, in pages. Linux limits a request to its ring
+        // size less four entries of headers, so one request can fill the ring.
+        // A parked lock waiter then leaves it no room: a holder that writes
+        // under its lock waits for the waiter, which waits for the holder. The
+        // offer therefore fits beside the quarter of the ring that waiters may
+        // hold, also for a request the driver lays out in the descriptor table
+        // because it could not allocate an indirect one. The queues are ready
+        // before the mount sends INIT, and `ring_size` is the smaller of them.
+        // With no queue ready, INIT offers the full size.
         const FUSE_HEADER_OVERHEAD: u32 = 4;
         let ring = self.ring_size;
         let max_pages = if ring == 0 {
@@ -702,9 +692,13 @@ impl Server {
         Ok(out)
     }
 
-    /// Admits a mutation, and records that SYNCFS now has something to
-    /// flush. Every operation that changes the host filesystem passes
-    /// through here, so this is the one place the dirty bit has to be set.
+    /// Admits a mutation and marks the export dirty for SYNCFS, or returns
+    /// EROFS on a read-only export.
+    ///
+    /// A handler must call this before it changes the host file system. The
+    /// export is marked when the mutation is admitted, not when it succeeds: a
+    /// mutation that then fails costs one extra volume sync, while a missed one
+    /// would cost durability.
     pub(super) fn require_writable(&mut self) -> Result<(), i32> {
         if self.writable {
             self.dirty = true;
@@ -718,8 +712,8 @@ impl Server {
 /// Returns whether a request of `opcode` with `payload` leaves the share
 /// unchanged, so a prepared listing stays valid across it.
 ///
-/// An OPEN is read-only when it asks for no write. A payload too short to
-/// say is taken as a write.
+/// An OPEN is read-only when it asks for no write. A payload too short to say
+/// is taken as a write.
 pub(super) fn request_is_read_only(opcode: u32, payload: &[u8]) -> bool {
     if opcode == OPEN {
         return match (get_u32(payload, 0), get_u32(payload, 4)) {
@@ -761,10 +755,13 @@ pub(super) fn request_is_read_only(opcode: u32, payload: &[u8]) -> bool {
     )
 }
 
+/// Returns the non-empty NUL-terminated name at `offset` in `input`, or EINVAL.
 pub(super) fn nul_name(input: &[u8], offset: usize) -> Result<&[u8], i32> {
     nul_name_with_end(input, offset).map(|(name, _)| name)
 }
 
+/// Returns the non-empty NUL-terminated name at `offset` in `input` and the
+/// offset past its NUL, or EINVAL.
 pub(super) fn nul_name_with_end(input: &[u8], offset: usize) -> Result<(&[u8], usize), i32> {
     let rest = input.get(offset..).ok_or(EINVAL)?;
     let len = rest.iter().position(|byte| *byte == 0).ok_or(EINVAL)?;
@@ -775,6 +772,11 @@ pub(super) fn nul_name_with_end(input: &[u8], offset: usize) -> Result<(&[u8], u
     Ok((name, offset + len + 1))
 }
 
+/// Checks that `name` is a single component the guest may create or remove.
+///
+/// # Errors
+///
+/// Returns EINVAL for an empty name, `.`, `..`, or a name with a `/`.
 pub(super) fn validate_mutation_name(name: &[u8]) -> Result<(), i32> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
         Err(EINVAL)
@@ -783,10 +785,11 @@ pub(super) fn validate_mutation_name(name: &[u8]) -> Result<(), i32> {
     }
 }
 
-/// Reads `out.len()` bytes from the logical concatenation of `descs`,
-/// starting `skip` bytes in. Errors if the descriptors do not carry that
-/// many bytes past the skip -- the same "descriptors do not actually carry
-/// what they claim" case a full reconstruction would also reject.
+/// Reads `out.len()` bytes from the logical concatenation of `descs`, starting
+/// `skip` bytes in.
+///
+/// Fails when the descriptors hold fewer bytes than that past `skip`, or when a
+/// descriptor is not in guest RAM.
 pub(super) fn gather(
     mem: &GuestRam,
     descs: &[(u64, u32)],
@@ -824,8 +827,8 @@ pub(super) fn gather(
 ///
 /// The count can be less than `cap` if the descriptors run out first.
 ///
-/// Errors (falling back to the buffered path) if there are more descriptors
-/// than `IOV_MAX`, or if a descriptor's range is not in mapped guest RAM.
+/// Fails when there are more descriptors than `IOV_MAX`, or when a descriptor's
+/// range is not in mapped guest RAM.
 pub(super) fn direct_buffers<'a>(
     mem: &'a GuestRam,
     descs: &[(u64, u32)],
@@ -948,10 +951,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // FORGET, BATCH_FORGET and DESTROY are answered with nothing and leave
-    // before the response encoder, which is where the timing used to sit.
-    // They appeared in the report with a count and 0.0 ms, and FORGET is the
-    // most frequent request a build sends.
+    // FORGET, BATCH_FORGET and DESTROY get no reply and leave before the
+    // response encoder, so they are timed on a path of their own.
     #[test]
     fn every_counted_opcode_is_also_timed() {
         let (dir, mut dev) = fixture_with_access(true);
@@ -969,15 +970,15 @@ mod tests {
         put_u64(&mut batch, issue);
         put_u64(&mut batch, 0);
 
-        // A request that is short enough to be refused before dispatch is
-        // still a request the device spent time on.
+        // A request that is short enough to be refused before dispatch is still
+        // a request the device spent time on.
         let mut truncated = request(GETATTR, issue, &[0u8; 16]);
         truncated[0..4].copy_from_slice(&4u32.to_le_bytes());
 
         // Each of these is repeated because the assertion below is that the
         // total is nonzero, and one pass through a handler that does almost
-        // nothing can fall inside a single tick of the timebase -- 24 MHz on
-        // Apple silicon, so about 42 ns.
+        // nothing can fall inside a single tick of the timebase, which is about
+        // 42 ns on Apple silicon.
         for _ in 0..200 {
             dev.handle_fuse(&request(BATCH_FORGET, 0, &batch), 4096);
             dev.handle_fuse(&request(DESTROY, 0, &[]), 4096);
@@ -1003,8 +1004,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // The report used to name 18 of the 44 opcodes this device dispatches,
-    // and printed `?` for the rest.
     #[test]
     fn every_dispatched_opcode_has_a_name() {
         for opcode in [
@@ -1098,8 +1097,8 @@ mod tests {
             VIRTQ_DESC_F_NEXT,
             1,
         );
-        // Header (16) + the first 400 payload bytes in one descriptor, the
-        // remaining 600 payload bytes in a second -- the payload spans both.
+        // The 16-byte header and the first 400 payload bytes go in one
+        // descriptor, and the other 600 payload bytes in a second.
         write_desc(
             &mem,
             desc,
@@ -1271,10 +1270,9 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// A guest must not be able to make the daemon write from outside the
-    /// descriptors it actually offered: `fuse_write_in.size` claims 1000
-    /// bytes, but only 100 payload bytes (and a `declared` consistent with
-    /// only those 100) are actually in the chain.
+    // `fuse_write_in.size` claims 1000 bytes, while the chain and `declared`
+    // hold only 100 payload bytes. The server must not write from outside the
+    // descriptors the guest offered.
     #[test]
     fn direct_write_with_declared_size_exceeding_descriptors_is_rejected() {
         let (dir, mut dev) = fixture_with_access(true);
