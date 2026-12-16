@@ -748,9 +748,6 @@ mod tests {
     use super::super::testing::*;
     use super::super::wire::{get_u32, get_u64, put_u64};
     use super::*;
-    use crate::devices::virtio::fs::builtin::device::{VirtioFs, INLINE_BUDGET};
-    use crate::devices::virtio::{Device as _, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
-    use crate::memory::GuestRam;
 
     /// Returns a writable export that draws on `budget`, one of the VM's
     /// `exports` exports.
@@ -2219,91 +2216,6 @@ mod tests {
             Some(0),
             "an open after a release succeeds"
         );
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    /// Publishes `count` independent READ chains of 5 bytes of `fh` on the ring
-    /// at `desc` and `avail`.
-    ///
-    /// Each chain is a request descriptor followed by a writable reply
-    /// descriptor. Chain `i` reads its request from `base + 0x1000 + i * 0x200`
-    /// and writes its reply to `base + 0x8000 + i * 0x200`.
-    fn publish_reads(
-        mem: &GuestRam,
-        (desc, avail): (u64, u64),
-        base: u64,
-        node: u64,
-        fh: u64,
-        count: u16,
-    ) {
-        for i in 0..count {
-            let in_buf = base + 0x1000 + u64::from(i) * 0x200;
-            let out = base + 0x8000 + u64::from(i) * 0x200;
-            let mut req = fuse_in_header(80, READ, 0x100 + u64::from(i), node);
-            let mut args = vec![0u8; 40];
-            args[0..8].copy_from_slice(&fh.to_le_bytes());
-            args[16..20].copy_from_slice(&5u32.to_le_bytes());
-            req.extend_from_slice(&args);
-            mem.write(in_buf, &req).unwrap();
-            write_desc(
-                mem,
-                desc,
-                i * 2,
-                in_buf,
-                req.len() as u32,
-                VIRTQ_DESC_F_NEXT,
-                i * 2 + 1,
-            );
-            write_desc(
-                mem,
-                desc,
-                i * 2 + 1,
-                out,
-                OUT_HEADER_LEN as u32 + 5,
-                VIRTQ_DESC_F_WRITE,
-                0,
-            );
-            mem.write_u16(avail + 4 + u64::from(i) * 2, i * 2).unwrap();
-        }
-        mem.write_u16(avail + 2, count).unwrap();
-    }
-
-    // A vCPU serves a shallow queue in its own exit. The guest waits for the
-    // replies and sends no second notification, so a vCPU that leaves chains
-    // past its budget must wake the worker.
-    #[test]
-    fn notify_serves_the_budget_and_leaves_the_rest_to_the_worker() {
-        let (dir, mut dev) = fixture_with_access(true);
-        fs::write(dir.join("f"), b"hello").unwrap();
-        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
-        let fh = open_rw(&mut dev, node);
-        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
-
-        let base = 0x4000_0000u64;
-        let mem = GuestRam::from_ranges(&[(base, 0x20000)]);
-        // Two descriptors a chain, so the ring of 32 holds every chain below.
-        let (desc, avail, used) = (base, base + 0x400, base + 0x600);
-        set_ready_queue(&mut dev, &mem, 32, desc, avail, used);
-        // The activation signaled the wake, so the test clears it first.
-        dev.take_wake();
-        let chains = INLINE_BUDGET + 2;
-        publish_reads(&mem, (desc, avail), base, node, fh, chains);
-
-        dev.notify(&mem, REQ_QUEUE);
-        assert_eq!(mem.read_u16(used + 2).unwrap(), INLINE_BUDGET);
-        assert!(dev.is_raised());
-        assert!(
-            dev.take_wake(),
-            "a queue deeper than the budget should wake the worker"
-        );
-
-        dev.drain_notified(&mem);
-        assert_eq!(mem.read_u16(used + 2).unwrap(), chains);
-
-        publish_reads(&mem, (desc, avail), base, node, fh, chains + 1);
-        dev.notify(&mem, REQ_QUEUE);
-        assert_eq!(mem.read_u16(used + 2).unwrap(), chains + 1);
-        assert!(!dev.take_wake(), "a shallow queue wakes no worker");
         let _ = fs::remove_dir_all(dir);
     }
 }

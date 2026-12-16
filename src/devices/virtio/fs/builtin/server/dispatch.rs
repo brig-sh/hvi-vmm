@@ -379,7 +379,7 @@ impl Server {
     /// It waits for a listing that a readahead worker is preparing, and runs
     /// slow work to its end with the server held.
     #[cfg(test)]
-    pub(super) fn handle_fuse(&mut self, raw: &[u8], max_out: usize) -> Vec<u8> {
+    pub(in super::super) fn handle_fuse(&mut self, raw: &[u8], max_out: usize) -> Vec<u8> {
         let opcode = get_u32(raw, 4).unwrap_or(0);
         let node = get_u64(raw, 16).unwrap_or(0);
         let listing = (opcode == READDIRPLUS)
@@ -1059,6 +1059,9 @@ mod tests {
         }
         assert_eq!(opcode_name(9999), "?");
     }
+
+    // The tests of the direct READ and WRITE path drive a real virtqueue, since
+    // `handle_fuse` takes a request in one buffer and never reaches that path.
 
     #[test]
     fn direct_read_spans_two_output_descriptors() {

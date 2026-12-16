@@ -646,3 +646,140 @@ impl LockedContext<'_> {
         waiting
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use super::super::server::testing::numbers::*;
+    use super::super::server::testing::*;
+    use super::*;
+    use crate::devices::virtio::fs::builtin::device::VirtioFs;
+    use crate::devices::virtio::{Device as _, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+
+    #[test]
+    fn published_chain_is_served_by_the_worker_and_raises_the_interrupt() {
+        let (dir, mut dev) = fixture_with_access(true);
+        fs::write(dir.join("f"), b"hello").unwrap();
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"f");
+        let fh = open_rw(&mut dev, node);
+
+        let base = 0x4000_0000u64;
+        let mem = GuestRam::from_ranges(&[(base, 0x10000)]);
+        let (desc, avail, used, in_buf, out) = (
+            base,
+            base + 0x100,
+            base + 0x200,
+            base + 0x1000,
+            base + 0x2000,
+        );
+        let mut dev = VirtioFs::new(dev, "rootfs").unwrap();
+        set_ready_queue(&mut dev, &mem, 8, desc, avail, used);
+
+        let mut req = fuse_in_header(80, READ, 0x1234, node);
+        let mut args = vec![0u8; 40];
+        args[0..8].copy_from_slice(&fh.to_le_bytes());
+        args[16..20].copy_from_slice(&5u32.to_le_bytes());
+        req.extend_from_slice(&args);
+        mem.write(in_buf, &req).unwrap();
+        write_desc(
+            &mem,
+            desc,
+            0,
+            in_buf,
+            req.len() as u32,
+            VIRTQ_DESC_F_NEXT,
+            1,
+        );
+        write_desc(
+            &mem,
+            desc,
+            1,
+            out,
+            OUT_HEADER_LEN as u32 + 5,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        );
+        mem.write_u16(avail + 2, 1).unwrap(); // avail.idx
+        mem.write_u16(avail + 4, 0).unwrap(); // avail.ring[0] = head 0
+
+        dev.drain_notified(&mem);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
+        let mut got = [0u8; 5];
+        mem.read(out + OUT_HEADER_LEN as u64, &mut got).unwrap();
+        assert_eq!(&got, b"hello");
+        assert!(dev.is_raised());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The worker sets a slow request aside while it is in another. The last
+    // pass before the stop is not over until that one is served too.
+    #[test]
+    fn last_pass_before_the_stop_serves_a_request_it_set_aside() {
+        let (dir, dev, mem, used, _) = device_with_a_sync_queued();
+        let base = 0x4000_0000u64;
+        let mut syncfs = fuse_in_header(48, SYNCFS, 0x79, FUSE_ROOT_ID);
+        syncfs.extend_from_slice(&[0u8; 8]);
+        queue_chain(
+            &mem,
+            base,
+            base + 0x100,
+            2,
+            base + 0x3000,
+            base + 0xa000,
+            &syncfs,
+        );
+        let (server, shared) = dev.serving_parts();
+
+        let worker = {
+            let (server, shared, mem) =
+                (Arc::clone(&server), Arc::clone(&shared), Arc::clone(&mem));
+            std::thread::spawn(move || {
+                while shared.pending_last_pass().is_none() {
+                    std::thread::yield_now();
+                }
+                ServeContext::new(&server, &shared, &mem).serve();
+            })
+        };
+        shared.wait_for_last_requests(&server, &mem);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            3,
+            "the SYNCFS was left out"
+        );
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The vCPUs' stop gives the worker a bounded time to serve what the guest
+    // left on the queue, and what the vCPUs handed to it.
+    #[test]
+    fn last_pass_before_the_stop_serves_the_requests_left() {
+        let (dir, mut dev, mem, used, _) = device_with_a_sync_queued();
+        // The vCPU serves the flush and hands the sync to the worker.
+        dev.notify(&mem, REQ_QUEUE);
+        assert_eq!(mem.read_u16(used + 2).unwrap(), 1);
+        let (server, shared) = dev.serving_parts();
+
+        let worker = {
+            let (server, shared, mem) =
+                (Arc::clone(&server), Arc::clone(&shared), Arc::clone(&mem));
+            std::thread::spawn(move || {
+                while shared.pending_last_pass().is_none() {
+                    std::thread::yield_now();
+                }
+                ServeContext::new(&server, &shared, &mem).serve();
+            })
+        };
+        shared.wait_for_last_requests(&server, &mem);
+        assert_eq!(
+            mem.read_u16(used + 2).unwrap(),
+            2,
+            "the sync was not served"
+        );
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+}
