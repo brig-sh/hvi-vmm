@@ -619,12 +619,12 @@ between waits in the socket's backlog.
 ### The share's worker
 
 A macOS export has a device (`fs/builtin/device.rs`), a FUSE server (`server/`
-beside it) and one worker thread (`worker.rs`). The other devices leave every
-request to their worker. A share does not, since a guest process that reads a
-file or walks a tree sends one request and sleeps until the reply. A reply from
-another host thread costs that process more than the host call it waited for.
-The vCPU that notified the queue therefore serves up to 8 requests itself, in
-its exit.
+beside it), the code that serves its queues (`queues.rs`) and one worker thread
+(`worker.rs`). The other devices leave every request to their worker. A share
+does not, since a guest process that reads a file or walks a tree sends one
+request and sleeps until the reply. A reply from another host thread costs that
+process more than the host call it waited for. The vCPU that notified the queue
+therefore serves up to 8 requests itself, in its exit.
 
 The queues and the interrupt are in a state that the device, the vCPUs and the
 worker share under one lock, held only to take a chain off a queue and to put
@@ -809,7 +809,7 @@ how it works.
 | arm64 guest support | `arch/aarch64/`: `loader.rs`, `layout.rs`, `fdt.rs`, `esr.rs`, `psci.rs` |
 | x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs` |
 | Guest memory | `memory/`: `guest.rs`, `shared.rs`, `region.rs`, `io.rs` |
-| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/builtin/device.rs`, `fs/builtin/server/`, `fs/builtin/budget.rs`, `fs/builtin/export.rs`, `fs/builtin/worker.rs`, `fs/config_space.rs`, `fs/vhost_user/device.rs`, `fs/vhost_user/export.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
+| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/builtin/device.rs`, `fs/builtin/server/`, `fs/builtin/budget.rs`, `fs/builtin/export.rs`, `fs/builtin/queues.rs`, `fs/builtin/worker.rs`, `fs/config_space.rs`, `fs/vhost_user/device.rs`, `fs/vhost_user/export.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
 | Host terminal | `terminal/`: `filter.rs`, `raw.rs`, `input.rs` |
 | Confinement | `sandbox/seatbelt.rs` (macOS), `sandbox/seccomp/` (Linux): `mod.rs`, `allowlists.rs`, `selftest.rs` |
 | Extension and observation | `plugin/mod.rs`, `plugin/api.rs`, `hypervisor/guest.rs`, `plugin/builtin.rs`, `events.rs`, `examples/watch_guest.rs` |

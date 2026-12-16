@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The worker thread of an built-in virtio-fs device; see [`Worker`].
+//! The worker thread of a built-in virtio-fs device; see [`Worker`].
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::device::{self, Shared, Step, NUM_QUEUES};
+use super::queues::{wait_for_last_pass, ServeContext, Shared};
 use super::server::Server;
-use crate::devices::virtio::QUEUE_MAX_SIZE;
 use crate::io_threads::HostWork;
 use crate::memory::GuestRam;
 use crate::sandbox::Thread;
@@ -95,7 +94,7 @@ impl Worker {
         let server = Arc::clone(&self.server);
         self.shared
             .queue_last_pass_wait(host, &self.ram, move |shared, ram| {
-                device::wait_for_last_pass(shared, &server, ram)
+                wait_for_last_pass(shared, &server, ram)
             });
         host.on_vcpu_stop(self.vcpu_stop_hook());
         host.spawn("virtio-fs worker", Thread::Vmm, move |stop| self.run(&stop));
@@ -143,126 +142,6 @@ impl Worker {
             server: &self.server,
             shared: &self.shared,
             ram: &self.ram,
-        }
-    }
-}
-
-/// What the worker serves the queues with.
-pub(super) struct ServeContext<'a> {
-    /// The FUSE server.
-    pub(super) server: &'a Mutex<Server>,
-    /// The state the worker shares with the device.
-    pub(super) shared: &'a Shared,
-    /// The guest RAM the queues and the requests are in.
-    pub(super) ram: &'a GuestRam,
-}
-
-impl ServeContext<'_> {
-    /// Serves the queues a pass at a time until a pass finds no chain, and
-    /// returns whether a SETLKW is left parked.
-    ///
-    /// A vCPU that leaves a chain during the last pass has signaled the wake,
-    /// so the worker's next wait returns at once.
-    pub(super) fn serve(&self) -> bool {
-        loop {
-            // A pass that begins here ends every wait for a last pass so far.
-            let last_pass = self.shared.pending_last_pass();
-            self.follow_activation();
-            let mut served = false;
-            // The requests deferred to the worker come first, since they are
-            // older than the chains on the queues.
-            for _ in 0..QUEUE_MAX_SIZE {
-                let mut server = device::lock_server(self.server);
-                let step = device::serve_deferred(self.shared, &mut server, self.ram);
-                drop(server);
-                if !self.finish(step) {
-                    break;
-                }
-                served = true;
-            }
-            for queue_idx in 0..NUM_QUEUES {
-                // A pass takes at most a queue's worth of chains. The queue is
-                // checked without the server's lock, so a vCPU that notifies
-                // then finds the server free.
-                for _ in 0..QUEUE_MAX_SIZE {
-                    if !device::has_chain(self.shared, self.ram, queue_idx) {
-                        break;
-                    }
-                    let mut server = device::lock_server(self.server);
-                    let step =
-                        device::serve_next(self.shared, &mut server, self.ram, queue_idx, false);
-                    drop(server);
-                    if !self.finish(step) {
-                        break;
-                    }
-                    served = true;
-                }
-            }
-            // The parked lock requests are retried after the chains, since a
-            // guest holder's unlock or RELEASE can be among them.
-            let (waiting, deferred) = {
-                let mut server = device::lock_server(self.server);
-                let waiting = device::retry_lock_waiters(self.shared, &mut server, self.ram);
-                (waiting, server.has_deferred())
-            };
-            // A request deferred to the worker during this pass, from within a
-            // slow request, is served by the next pass, which ends the wait.
-            if let Some(pass) = last_pass.filter(|_| !deferred) {
-                self.shared.end_last_pass(pass);
-            }
-            if !served {
-                return waiting;
-            }
-        }
-    }
-
-    /// Returns whether `step` took a request, after running its slow work with
-    /// the server unlocked.
-    fn finish(&self, step: Step) -> bool {
-        match step {
-            Step::Served | Step::Parked | Step::Deferred => true,
-            // Only a vCPU and the worker between two slow steps get this.
-            Step::Full => false,
-            Step::Slow(pending) => {
-                device::run_slow_request(self.shared, self.server, self.ram, *pending);
-                true
-            }
-            Step::Idle => false,
-        }
-    }
-
-    /// Matches the server's session to the activation the device is in.
-    ///
-    /// It ends a session whose activation the device left, and begins the
-    /// session of the activation the device is in. Ending a session makes host
-    /// calls, which run with the server locked and the shared state unlocked.
-    /// After the vCPUs' stop, which also takes the queues back, a pass leaves
-    /// the session as it is.
-    fn follow_activation(&self) {
-        let current = {
-            let state = self.shared.lock();
-            if state.is_stopped() {
-                return;
-            }
-            state
-                .active
-                .as_ref()
-                .map(|active| (active.session(), active.ring_size()))
-        };
-        let mut server = device::lock_server(self.server);
-        match current {
-            Some((session, _)) if server.session() == Some(session) => {}
-            Some((session, ring_size)) => server.begin_session(session, ring_size),
-            None if server.session().is_some() => server.end_session(),
-            None => {}
-        }
-    }
-
-    /// Ends the server's session, unless it has none or it is `current`.
-    fn end_stale_session(&self, current: Option<u64>) {
-        let mut server = device::lock_server(self.server);
-        if server.session().is_some() && server.session() != current {
-            server.end_session();
         }
     }
 }

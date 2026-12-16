@@ -19,7 +19,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, TryLockError};
 
 use super::budget::VmOpenFiles;
-use super::device::{self, VirtioFs};
+use super::device::VirtioFs;
+use super::queues;
 use super::server::{self, Server};
 use crate::config::{BootConfig, MIN_EXPORT_OPEN_FILES};
 use crate::io_threads::HostWork;
@@ -127,7 +128,7 @@ impl Export {
     /// [`Worker`](super::worker::Worker).
     pub(crate) fn queue_threads(&self, ram: &Arc<GuestRam>, host: &mut HostWork) {
         self.dev.lock().unwrap().worker(ram).queue_thread(host);
-        let (workers, stop) = device::lock_server(&self.server).readahead_workers();
+        let (workers, stop) = queues::lock_server(&self.server).readahead_workers();
         for worker in workers {
             host.spawn("virtio-fs readahead", Thread::Vmm, move |_| worker());
         }
