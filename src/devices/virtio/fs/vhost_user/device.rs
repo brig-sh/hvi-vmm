@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The vhost-user frontend of one export, and the exports as the VM wires them.
+//! The vhost-user frontend of one export.
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
@@ -27,13 +27,10 @@ use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::config::FsConfig;
 use crate::devices::virtio::fs::config_space;
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, Queue};
-use crate::io_threads::HostWork;
 use crate::memory::GuestRam;
-use crate::sandbox::Thread;
 use crate::teardown::StopToken;
 use crate::LOG_PREFIX;
 
@@ -613,110 +610,6 @@ pub(crate) fn serve_interrupts(interrupt: &Interrupt, call: &EventFd, stop: &Sto
     }
 }
 
-/// One export as a backend wires it: the device, the range its transport
-/// answers in, and the interrupt it raises.
-#[derive(Clone)]
-pub struct Export {
-    /// The device behind the transport.
-    pub dev: Arc<Mutex<VhostUserFs>>,
-    /// The descriptors a shutdown uses, so it never has to take `dev`.
-    pub stop: ShutdownFds,
-}
-
-/// Connects one export per socket and returns them in order.
-///
-/// Each export is attached to the daemon listening on its socket, which the
-/// caller started. The connect and the handshake happen here, before the
-/// seccomp filters go in.
-///
-/// # Errors
-///
-/// Errors if a socket cannot be reached in time, or if a daemon does not offer
-/// `VIRTIO_F_VERSION_1` or refuses the vhost-user handshake.
-pub fn attach(sockets: &[FsConfig], ram_fd: RawFd) -> io::Result<Vec<Export>> {
-    let mut exports = Vec::with_capacity(sockets.len());
-    for (index, export) in sockets.iter().enumerate() {
-        // The directory and the mode are the daemon's, which hvi never sees, so
-        // the line names the socket alone.
-        stderrln!(
-            "{LOG_PREFIX} virtio-fs[{index}]: {:?} on {}",
-            export.tag,
-            export.socket.display()
-        );
-        let dev = VhostUserFs::connect(
-            &export.socket,
-            &export.tag,
-            export.num_queues,
-            export.queue_size,
-            ram_fd,
-        )?;
-        exports.push(Export {
-            stop: dev.shutdown_fds(),
-            dev: Arc::new(Mutex::new(dev)),
-        });
-    }
-    Ok(exports)
-}
-
-impl Export {
-    /// Makes the daemon's signal on each queue's call descriptor raise
-    /// `interrupt`.
-    ///
-    /// Each call descriptor is registered as an irqfd on `interrupt`, so KVM
-    /// delivers the interrupt with no thread in hvi. When the interrupt cannot
-    /// take an eventfd, a [`serve_interrupts`] thread per queue is queued in
-    /// `host` instead, which ends when the I/O threads stop.
-    ///
-    /// # Errors
-    ///
-    /// Errors if the call descriptors cannot be duplicated, or if a
-    /// registration fails. The first queue's answer of
-    /// [`ErrorKind::Unsupported`](io::ErrorKind::Unsupported) is not a failure,
-    /// since no queue has an irqfd then. A later queue's is one, so an export
-    /// never has an irqfd on one queue and a thread on another.
-    pub(crate) fn queue_interrupts(
-        &self,
-        interrupt: &Arc<Interrupt>,
-        host: &mut HostWork,
-    ) -> io::Result<()> {
-        let calls =
-            self.dev.lock().unwrap().call_fds().map_err(|e| {
-                io::Error::new(e.kind(), format!("duplicating a call descriptor: {e}"))
-            })?;
-        let registered = calls
-            .iter()
-            .enumerate()
-            .try_for_each(|(index, call)| interrupt.register_irqfd(call).map_err(|e| (index, e)));
-        match registered {
-            Ok(()) => Ok(()),
-            Err((0, e)) if e.kind() == io::ErrorKind::Unsupported => {
-                for call in calls {
-                    let interrupt = Arc::clone(interrupt);
-                    host.spawn("virtio-fs interrupts", Thread::Vmm, move |stop| {
-                        serve_interrupts(&interrupt, &call, &stop);
-                    });
-                }
-                Ok(())
-            }
-            Err((index, e)) => Err(io::Error::new(
-                e.kind(),
-                format!("registering the call descriptor of queue {index}: {e}"),
-            )),
-        }
-    }
-}
-
-/// Ends the daemon connection of every export.
-///
-/// Ending a connection is what lets its daemon exit, and what frees a
-/// vhost-user read that is still waiting on it. It does not take the device
-/// lock, which a handover waiting on an unresponsive daemon would be holding.
-pub fn shutdown(exports: &[Export]) {
-    for export in exports {
-        export.stop.shutdown();
-    }
-}
-
 /// Returns the address `gpa` has in this process, once `len` bytes from it are
 /// known to be backed by guest RAM.
 fn host_addr(mem: &GuestRam, gpa: u64, len: u64) -> io::Result<u64> {
@@ -744,8 +637,9 @@ mod tests {
 
     use vmm_sys_util::eventfd::EventFd;
 
-    use super::{connect_timeout, serve_interrupts, Export, VhostUserFs};
+    use super::{connect_timeout, serve_interrupts, VhostUserFs};
     use crate::devices::irq;
+    use crate::devices::virtio::fs::vhost_user::Export;
     use crate::devices::virtio::mmio::testing::{
         self, CountingTrigger, Driver, IrqfdTrigger, Rings,
     };

@@ -12,182 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The exports of the macOS virtio-fs devices, as [`attach`] builds them, and
-//! the worker thread of each; see [`Worker`].
+//! The worker thread of an built-in virtio-fs device; see [`Worker`].
 
-use std::io;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::budget::VmOpenFiles;
-use super::device::{self, Shared, Step, VirtioFs, NUM_QUEUES};
-use super::server::{self, Server};
-use crate::config::{BootConfig, MIN_EXPORT_OPEN_FILES};
+use super::device::{self, Shared, Step, NUM_QUEUES};
+use super::server::Server;
 use crate::devices::virtio::QUEUE_MAX_SIZE;
 use crate::io_threads::HostWork;
-use crate::limits;
 use crate::memory::GuestRam;
 use crate::sandbox::Thread;
 use crate::teardown::StopToken;
-use crate::LOG_PREFIX;
-
-/// One virtio-fs export as the macOS backend wires it.
-pub(crate) struct Export {
-    /// The device behind the transport.
-    pub(crate) dev: Arc<Mutex<VirtioFs>>,
-    /// The device's FUSE server.
-    server: Arc<Mutex<Server>>,
-    /// The host directory the device serves.
-    pub(crate) root: PathBuf,
-    /// Whether the guest may write it.
-    pub(crate) writable: bool,
-}
-
-/// Builds an export for each share `cfg` names, in order, all drawing on one
-/// budget of the VM's open files.
-///
-/// The open-file limit is raised before the first export, since an export holds
-/// a host descriptor for each handle the guest has open. macOS gives a process
-/// launched outside a terminal 256, which a build inside the guest exhausts,
-/// and the guest then sees I/O errors on unrelated files.
-///
-/// # Errors
-///
-/// Errors if a share's directory does not resolve, or its device cannot be
-/// made.
-// An export's root is resolved once, before any guest request; see clippy.toml.
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn attach(cfg: &BootConfig) -> io::Result<Vec<Export>> {
-    let shares = &cfg.fs_shares;
-    if shares.is_empty() {
-        return Ok(Vec::new());
-    }
-    // `BootConfig::check` has refused a VM limit too small for the reserve and
-    // the exports' floor by the time `boot` gets here. A process limit that is
-    // too small only gets a warning below, since whoever started the process
-    // set it.
-    let raised = limits::raise_open_files();
-    // Read after the raise whether or not it worked: a process that could not
-    // raise its limit is the one most likely to be short.
-    let usable = limits::usable_open_files();
-    match raised {
-        Ok(()) => eprintln!("{LOG_PREFIX} open-file limit: {usable}"),
-        Err(e) => eprintln!("{LOG_PREFIX} {e}; a busy guest may see EMFILE as I/O errors"),
-    }
-    let open_files = VmOpenFiles::new(cfg, usable);
-    let (reserve, floor) = (open_files.reserve, MIN_EXPORT_OPEN_FILES);
-    if open_files.is_floored() {
-        eprintln!(
-            "{LOG_PREFIX} open-file limit: {usable} is less than the {reserve} descriptors \
-             hvi reserves for itself and {floor} for the exports; the exports get {floor} \
-             anyway"
-        );
-    }
-    // One budget for every export; see `server::DescriptorBudget`.
-    let budget = Arc::new(server::DescriptorBudget::with_bound(
-        open_files.budget(),
-        open_files.bound,
-    ));
-    eprintln!(
-        "{LOG_PREFIX} virtio-fs: the exports may hold {} of the VM's {} open files \
-         together; hvi reserves {reserve} for itself",
-        budget.limit(),
-        open_files.limit
-    );
-    let mut exports = Vec::with_capacity(shares.len());
-    for (index, share) in shares.iter().enumerate() {
-        let root = std::fs::canonicalize(&share.path)?;
-        let writable = share.mode.writable();
-        eprintln!(
-            "{LOG_PREFIX} virtio-fs[{index}]: {} as {:?} ({})",
-            root.display(),
-            share.tag,
-            if writable { "read-write" } else { "read-only" }
-        );
-        let mut server =
-            Server::with_budget(root.clone(), writable, share.cache, &budget, shares.len())?;
-        server.set_guest_ids(server::GuestIds {
-            uid: share.uid,
-            gid: share.gid,
-        });
-        let dev = VirtioFs::new(server, &share.tag)?;
-        exports.push(Export {
-            server: Arc::clone(dev.server()),
-            dev: Arc::new(Mutex::new(dev)),
-            root,
-            writable,
-        });
-    }
-    Ok(exports)
-}
-
-impl Export {
-    /// Queues in `host` the device's worker thread and its readahead workers,
-    /// with the stop action that ends the readahead workers and the worker's
-    /// hooks for the vCPUs' stop.
-    ///
-    /// The worker serves the requests in `ram`; see [`Worker`].
-    pub(crate) fn queue_threads(&self, ram: &Arc<GuestRam>, host: &mut HostWork) {
-        self.dev.lock().unwrap().worker(ram).queue_thread(host);
-        let (workers, stop) = device::lock_server(&self.server).readahead_workers();
-        for worker in workers {
-            host.spawn("virtio-fs readahead", Thread::Vmm, move |_| worker());
-        }
-        host.on_io_stop(move || stop.stop());
-    }
-
-    /// Prints the device's peak handle count, operation counts and times, and
-    /// parked-descriptor and readahead counts, as export `index`.
-    ///
-    /// A worker stuck in a host call at the stop deadline can hold the server,
-    /// so the lock is only tried. When the server is held, or a panic poisoned
-    /// its lock, one line says so and the statistics are skipped.
-    pub(crate) fn report_usage(&self, index: usize) {
-        let server = match self.server.try_lock() {
-            Ok(server) => server,
-            Err(TryLockError::Poisoned(_)) => {
-                stderrln!("{LOG_PREFIX} virtio-fs[{index}]: statistics skipped after a panic");
-                return;
-            }
-            Err(TryLockError::WouldBlock) => {
-                stderrln!(
-                    "{LOG_PREFIX} virtio-fs[{index}]: statistics skipped, the device is still in use"
-                );
-                return;
-            }
-        };
-        stderrln!(
-            "{LOG_PREFIX} virtio-fs[{index}]: peak {} guest handles; the VM's exports may hold \
-             {} open files together",
-            server.peak_handles(),
-            server.descriptor_budget()
-        );
-        let hist: Vec<String> = server
-            .op_stats()
-            .into_iter()
-            .map(|(o, c, n)| {
-                format!(
-                    "{}({})={}/{:.1}ms",
-                    server::opcode_name(o),
-                    o,
-                    c,
-                    n as f64 / 1e6
-                )
-            })
-            .collect();
-        stderrln!("{LOG_PREFIX} virtio-fs[{index}] ops: {}", hist.join(" "));
-        match server.parked_stats() {
-            Some(parked) => stderrln!("{LOG_PREFIX} virtio-fs[{index}] parked: {parked}"),
-            // Nothing is parked, and every open would read as a miss.
-            None => stderrln!("{LOG_PREFIX} virtio-fs[{index}] parked: off (cache=none)"),
-        }
-        let (hits, waits, misses) = server.readahead_stats();
-        stderrln!(
-            "{LOG_PREFIX} virtio-fs[{index}] readahead: hits={hits} waits={waits} misses={misses}"
-        );
-    }
-}
 
 /// How often the worker retries the SETLKW requests parked on the server, while
 /// any is parked.
@@ -255,7 +91,7 @@ impl Worker {
     ///
     /// The first hook waits for the worker's last pass over the queues, and the
     /// second is [`vcpu_stop_hook`](Self::vcpu_stop_hook).
-    fn queue_thread(self, host: &mut HostWork) {
+    pub(super) fn queue_thread(self, host: &mut HostWork) {
         let server = Arc::clone(&self.server);
         self.shared
             .queue_last_pass_wait(host, &self.ram, move |shared, ram| {
@@ -433,10 +269,9 @@ impl ServeContext<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
     use crate::config::CachePolicy;
+    use crate::devices::virtio::fs::builtin::device::VirtioFs;
     use crate::devices::virtio::mmio::testing;
     use crate::devices::virtio::Device as _;
     use crate::teardown::StopSource;
@@ -534,53 +369,5 @@ mod tests {
         worker.run(&source.token());
         assert!(dev.lock().session().is_some());
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    // A worker stuck in a host call holds the server past the stop deadline.
-    // The report must not wait for it, or `boot` never returns the error that
-    // names the worker.
-    #[allow(clippy::disallowed_methods)]
-    #[test]
-    fn usage_report_skips_a_server_another_thread_holds() {
-        let dir = std::env::temp_dir().join(format!("hvi-fs-usage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let root = std::fs::canonicalize(&dir).unwrap();
-        let dev = VirtioFs::new(
-            Server::new(root.clone(), false, CachePolicy::Auto).unwrap(),
-            "share",
-        )
-        .unwrap();
-        let export = Arc::new(Export {
-            server: Arc::clone(dev.server()),
-            dev: Arc::new(Mutex::new(dev)),
-            root,
-            writable: false,
-        });
-        let (held, holding) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let worker = {
-            let server = Arc::clone(&export.server);
-            std::thread::spawn(move || {
-                let _server = server.lock().unwrap();
-                held.send(()).unwrap();
-                let _ = released.recv();
-            })
-        };
-        holding.recv().unwrap();
-        let report = {
-            let export = Arc::clone(&export);
-            std::thread::spawn(move || export.report_usage(0))
-        };
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !report.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let finished = report.is_finished();
-        release.send(()).unwrap();
-        worker.join().unwrap();
-        report.join().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(finished, "the report waited for the server");
     }
 }

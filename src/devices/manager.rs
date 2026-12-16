@@ -45,7 +45,7 @@ use crate::devices::legacy::{pl011::Pl011, rtc_pl031::Pl031};
 use crate::devices::virtio;
 use crate::devices::virtio::block::{self, VirtioBlk};
 #[cfg(target_os = "macos")]
-use crate::devices::virtio::fs::builtin::worker;
+use crate::devices::virtio::fs::builtin::export;
 #[cfg(target_os = "linux")]
 use crate::devices::virtio::fs::vhost_user;
 use crate::devices::virtio::mmio::{self, Interrupt, RANGE_SIZE};
@@ -172,7 +172,7 @@ pub(crate) struct Devices {
     pub(crate) host: HostWork,
     /// The virtio-fs exports, served in this process.
     #[cfg(target_os = "macos")]
-    pub(crate) exports: Vec<worker::Export>,
+    pub(crate) exports: Vec<export::Export>,
 }
 
 /// A function that registers an eventfd for a guest's 4-byte write of a value
@@ -371,12 +371,12 @@ impl<C: irq::Chip> DeviceManager<C> {
     ///
     /// # Errors
     ///
-    /// Errors when no slot is left for an export, `worker::attach` fails, or a
+    /// Errors when no slot is left for an export, `export::attach` fails, or a
     /// range overlaps one already on the bus.
     #[cfg(target_os = "macos")]
     fn attach_exports(&mut self, cfg: &BootConfig) -> Result<(), Error> {
         let slots = self.export_slots(cfg.fs_shares.len())?;
-        for (export, slot) in worker::attach(cfg)?.into_iter().zip(slots) {
+        for (export, slot) in export::attach(cfg)?.into_iter().zip(slots) {
             self.attach_virtio(DeviceKind::Fs, slot, &export.dev)?;
             export.queue_threads(&self.ram, &mut self.devices.host);
             self.devices.exports.push(export);

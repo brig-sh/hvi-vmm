@@ -18,12 +18,13 @@
 //! answers the guest's FUSE requests against the exported host directories, and
 //! holds a host descriptor for every handle the guest has open. `budget`
 //! derives how many descriptors the exports may hold from the VM's open-file
-//! limit. `worker` builds the exports and runs each device's worker thread,
-//! which serves the requests a vCPU leaves to it.
+//! limit. `export` builds the exports. `worker` runs each device's worker
+//! thread, which serves the requests a vCPU leaves to it.
 
 pub(crate) mod budget;
-pub(crate) mod device;
+mod device;
+pub(crate) mod export;
 pub mod server;
-pub(crate) mod worker;
+mod worker;
 
 pub use server::GuestIds;
