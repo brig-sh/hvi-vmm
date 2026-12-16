@@ -68,7 +68,7 @@ pub(super) struct SocketNode {
     /// unreachable.
     pub(super) ino: u64,
     /// Seconds and nanoseconds since the epoch, reported for all three of
-    /// atime, mtime and ctime.
+    /// atime, mtime and ctime, and for the birth time in a STATX reply.
     ///
     /// There is no host file to read a time from. A zero time would date every
     /// socket to 1 January 1970, which misleads anything that ages or sorts
