@@ -91,8 +91,6 @@ pub(super) struct Handle {
     /// only costs the next open its reuse, because the parked descriptor then
     /// fails its check.
     attrs: HandleAttrs,
-    /// The path the file was opened by.
-    pub(super) path: PathBuf,
     /// The name a TMPFILE made for the file, which RELEASE removes.
     pub(super) temporary_path: Option<PathBuf>,
     /// The FUSE node this handle was opened for. A node the guest unlinks while
@@ -115,20 +113,12 @@ pub(super) struct Handle {
 impl Handle {
     /// Returns a handle on `file` for `node`, with no tmpfile to remove and no
     /// lock made through it.
-    fn new(
-        file: File,
-        writable: bool,
-        open_flags: u32,
-        attrs: HandleAttrs,
-        path: PathBuf,
-        node: u64,
-    ) -> Self {
+    fn new(file: File, writable: bool, open_flags: u32, attrs: HandleAttrs, node: u64) -> Self {
         Self {
             file: Arc::new(file),
             writable,
             open_flags,
             attrs,
-            path,
             temporary_path: None,
             node,
             locked: false,
@@ -217,12 +207,12 @@ impl Server {
             attr::clear_suid_sgid(&file, self.ids)?;
         }
         let meta = Stat::of_file(&file)?;
-        let node = self.node_for(path.clone(), &meta);
+        let node = self.node_for(path, &meta);
         self.record_lookup(node);
-        let mut out = self.entry_out(node, &path, &meta);
+        let mut out = self.entry_out(node, &meta);
         let attrs = HandleAttrs::of(&meta);
         let writable = flags & LINUX_O_ACCMODE != 0;
-        let fh = self.insert_handle(Handle::new(file, writable, flags, attrs, path, node));
+        let fh = self.insert_handle(Handle::new(file, writable, flags, attrs, node));
         put_open_out(&mut out, fh, self.cache_policy != CachePolicy::None);
         Ok(out)
     }
@@ -355,7 +345,6 @@ impl Server {
                 flags & LINUX_O_ACCMODE != 0,
                 flags,
                 attrs,
-                path,
                 node,
             ))
         };
@@ -399,7 +388,6 @@ impl Server {
         // as they are, so `fh` still names the one found above.
         self.try_reserve_descriptor()?;
         let handle = self.handles.get(&fh).ok_or(ENOENT)?;
-        let path = handle.path.clone();
         let file = File::from(host::dup_cloexec(handle.file.as_fd())?);
         if self.truncation(flags) == Truncation::ByDescriptor {
             if !self.try_truncate(&file)? {
@@ -421,7 +409,7 @@ impl Server {
         // requested, so the handle's own flag alone keeps an O_RDONLY open from
         // a later FUSE_WRITE. O_TRUNC and KILL_SUIDGID need write access to
         // proceed without granting it.
-        let mut duplicate = Handle::new(file, writable, flags, attrs, path, node);
+        let mut duplicate = Handle::new(file, writable, flags, attrs, node);
         if let Some(original) = self.handles.get_mut(&fh) {
             let locked = original.locked;
             let shared = original
@@ -807,11 +795,11 @@ impl Server {
         let meta = Stat::of_file(&file)?;
         let node = self.node_for(path.clone(), &meta);
         self.record_lookup(node);
-        let mut out = self.entry_out(node, &path, &meta);
+        let mut out = self.entry_out(node, &meta);
         let attrs = HandleAttrs::of(&meta);
         let handle = Handle {
-            temporary_path: Some(path.clone()),
-            ..Handle::new(file, true, flags, attrs, path, node)
+            temporary_path: Some(path),
+            ..Handle::new(file, true, flags, attrs, node)
         };
         let fh = self.insert_handle(handle);
         put_open_out(&mut out, fh, false);
