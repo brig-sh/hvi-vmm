@@ -48,7 +48,7 @@ fn queue_count(request_queues: usize) -> usize {
     request_queues + 1
 }
 
-/// What a shutdown needs from a device, taken once while it is being built.
+/// What a shutdown needs from a device, held apart from the device.
 ///
 /// See [`VhostUserFs::shutdown_fds`] for why a shutdown does not go through the
 /// device itself.
@@ -59,15 +59,16 @@ pub struct ShutdownFds {
 }
 
 impl ShutdownFds {
-    /// Closes the connection to the daemon.
+    /// Shuts down the connection to the daemon.
     ///
-    /// Shutting the socket down is what makes the daemon exit, and it is what a
-    /// blocked vhost-user read needs to return. The device stays alive; only
-    /// its connection ends, so a caller that still holds the device sees failed
-    /// messages rather than a use-after-free.
+    /// Shutting the socket down makes the daemon exit, and returns a vhost-user
+    /// read that is blocked on it. The descriptor stays open, so a caller that
+    /// still holds the device sees its messages fail, and no file opened later
+    /// can take the descriptor's number.
     pub fn shutdown(&self) {
-        // SAFETY: the descriptor is owned by a device that outlives this
-        // handle, and the call reads and writes no memory.
+        // SAFETY: the call reads and writes no memory. An `Export` keeps its
+        // device beside this handle, and `Peer::send` makes one from a live
+        // connection, so the descriptor is still the device's.
         unsafe {
             libc::shutdown(self.connection, libc::SHUT_RDWR);
         }
@@ -84,9 +85,9 @@ const SOCKET_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Connects to `socket`, retrying for up to `timeout` while it is missing or
 /// refuses the connection.
 ///
-/// A caller that runs its own daemon can start it and the VMM at once, as urunc
-/// does, so the socket may not exist yet, or may not listen yet, when the VMM
-/// boots. Any other error ends the wait at once.
+/// A caller that runs its own daemon can start it and the VMM at once, so the
+/// socket may not exist yet, or may not listen yet, when the VMM boots. Any
+/// other error ends the wait at once.
 ///
 /// # Errors
 ///
@@ -377,13 +378,12 @@ impl VhostUserFs {
         self.call.iter().map(EventFd::try_clone).collect()
     }
 
-    /// Returns the descriptors a shutdown needs, which it uses without taking
-    /// the device lock.
+    /// Returns what a shutdown needs, which it uses without taking the device
+    /// lock.
     ///
-    /// A handover that is waiting on an unresponsive daemon holds that lock,
-    /// and the shutdown that has to rescue it cannot then be asked to acquire
-    /// it. The descriptors are copies of what the device holds and stay valid
-    /// for as long as it does.
+    /// A handover that waits on an unresponsive daemon holds that lock, and
+    /// only the shutdown frees it. The descriptor is the device's own, so it
+    /// stays valid for as long as the device does.
     #[must_use]
     pub fn shutdown_fds(&self) -> ShutdownFds {
         ShutdownFds {
@@ -509,12 +509,13 @@ impl VhostUserFs {
         Ok(())
     }
 
-    /// Describes guest RAM to the daemon, region by region.
+    /// Returns the memory table that describes guest RAM to the daemon, region
+    /// by region.
     ///
     /// The daemon maps the same memfd this process did, so a region needs its
     /// offset in that object alongside the address it has here. The ring
-    /// addresses we send are addresses in our own address space, and the daemon
-    /// translates them through this table.
+    /// addresses sent to the daemon are addresses in this process, and the
+    /// daemon translates them through this table.
     fn memory_table(&self, mem: &GuestRam) -> io::Result<Vec<VhostUserMemoryRegionInfo>> {
         mem.regions()
             .into_iter()
@@ -585,13 +586,13 @@ impl virtio::Device for VhostUserFs {
 /// Raises `interrupt` each time the daemon signals `call`, until `stop` is
 /// requested.
 ///
-/// The daemon walks the rings in its own process, so the only thing left for
-/// this side is delivery. A signal on a queue's call descriptor says buffers
-/// were used, and the guest learns it from the interrupt status. It takes
-/// neither the device lock nor the transport lock, so a reset that waits on the
-/// daemon does not delay a delivery.
+/// A signal on a queue's call descriptor says buffers were used, and the guest
+/// learns it from the interrupt status. It takes neither the device lock nor
+/// the transport lock, so a reset that waits on the daemon does not delay a
+/// delivery.
 pub(crate) fn serve_interrupts(interrupt: &Interrupt, call: &EventFd, stop: &StopToken) {
-    // SAFETY: `call` stays open for the whole call, which outlives the borrow.
+    // SAFETY: `call` is borrowed for the whole function, so its descriptor
+    // stays open while `fd` lives.
     let fd = unsafe { BorrowedFd::borrow_raw(call.as_raw_fd()) };
     loop {
         match stop.wait(fd) {
@@ -657,8 +658,10 @@ mod tests {
     const OFFERED: u64 =
         (1 << VIRTIO_F_VERSION_1) | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
 
-    /// The `handover_delay` of a stand-in that lags, far longer than a
-    /// DRIVER_OK that does not wait for the daemon takes to return.
+    /// The `handover_delay` of a stand-in that lags.
+    ///
+    /// It is far longer than a DRIVER_OK takes to return when it does not wait
+    /// for the daemon.
     const HANDOVER_DELAY: Duration = Duration::from_millis(50);
 
     /// The requests a stand-in daemon answers.
@@ -783,7 +786,7 @@ mod tests {
                 FrontendReq::GET_PROTOCOL_FEATURES => {
                     Some((request, protocol_features.bits().to_le_bytes().to_vec()))
                 }
-                // virtiofsd's count: the hiprio queue and one request queue.
+                // The hiprio queue and one request queue.
                 FrontendReq::GET_QUEUE_NUM => Some((request, 2u64.to_le_bytes().to_vec())),
                 FrontendReq::GET_VRING_BASE => match replies {
                     ReplyPolicy::NoVringBase => None,
@@ -1088,8 +1091,8 @@ mod tests {
         dir.join("vhost.sock")
     }
 
-    // urunc starts its virtiofsd and the VMM at once, so the socket can appear
-    // only after the VMM asks for it.
+    // A caller can start its daemon and the VMM at once, so the socket can
+    // appear only after the VMM asks for it.
     #[test]
     fn connect_waits_for_a_socket_that_appears_late() {
         let path = socket_path("late");
@@ -1319,9 +1322,8 @@ mod tests {
     }
 
     // Negotiating VHOST_USER_F_PROTOCOL_FEATURES leaves every ring disabled
-    // until SET_VRING_ENABLE, with or without MQ. A daemon that offers protocol
-    // features but not MQ used to get no enable, and the guest's first request
-    // hung.
+    // until SET_VRING_ENABLE, with or without MQ. Without the enable, the
+    // guest's first request hangs.
     #[test]
     fn rings_are_enabled_on_a_daemon_without_mq() {
         let (daemon, stream) = DaemonConfig {

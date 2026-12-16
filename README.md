@@ -186,7 +186,7 @@ hvi is young. Read these before you build on it.
 - **Disks and one NIC, attached at boot.** No hotplug, and no PCI at all.
 - **virtio-fs** is served in-process on macOS. On Linux it is served by a
   vhost-user daemon the caller runs, such as `virtiofsd`. One request queue per
-  share on macOS, no DAX window, and no file-level events on the Linux path.
+  share on macOS, no DAX window, and no file-level events.
 - **8 vCPUs on a GICv2 arm64 host.** The guest interrupt controller follows
   the host, and GICv2 caps there.
 - **507 vCPUs on a GICv3 arm64 Linux host.** Each vCPU adds a redistributor

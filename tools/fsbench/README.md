@@ -1,7 +1,7 @@
 # fsbench
 
-Boots a guest, mounts one virtio-fs share, runs a workload, and prints how
-long each phase took. macOS only, because that is where the device compiles.
+Boots a guest, mounts one virtio-fs share, runs a workload, and prints how long
+each phase took. macOS only, because hvi serves a share itself only there.
 
 The unit tests in `src/devices/virtio/fs/builtin/server/` drive the FUSE
 handlers directly, with no guest and no virtqueue. That is right for correctness

@@ -13,7 +13,7 @@ three things a reader should not have to guess between:
 | --- | --- | --- |
 | The backend is chosen at compile time by target triple. | There is no runtime flag to pick one. Cross-compiling checks a backend, it does not produce a runnable one for this host. | Design |
 | virtio-fs is served in-process on macOS and by the caller's vhost-user daemon on Linux. | On Linux the caller starts a daemon, such as `virtiofsd`, per export and passes its socket. The directory, the mode and the daemon's sandbox are the daemon's options, which hvi cannot check. | Design |
-| A Linux export produces no file-level events. | The daemon serves the guest in its own process, so the ledger sees none of it. The block and network boundaries are unaffected. | Design |
+| virtio-fs produces no file-level events. | The ledger records no request of an export. On Linux the daemon serves the guest in its own process, so hvi never sees one. The block and network boundaries are unaffected. | Design |
 | Only three host targets are supported. | aarch64 macOS, aarch64 Linux and x86-64 Linux. On any other target the build stops with a compile error. | Design |
 | The macOS backend needs macOS 15 or newer. | It calls `hv_gic_*`, which arrived in macOS 15. hvi runs no version check, so an older host fails when it first reaches the framework rather than with a clear message. | Platform |
 | The KVM backends need kernel 4.11 or newer. | hvi stops a vCPU through `kvm_run.immediate_exit` and refuses to boot without `KVM_CAP_IMMEDIATE_EXIT`, which 4.11 added. | Platform |

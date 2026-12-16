@@ -49,12 +49,9 @@ pub enum CachePolicy {
     /// guest is the sole writer. On a read-only share it negotiates no
     /// writeback cache and behaves as [`CachePolicy::Auto`].
     ///
-    /// A trade, not a straight win, and which way it goes depends entirely on
-    /// how the workload writes. Measured with `tools/fsbench` writing 256 MiB:
-    /// at `dd bs=4k` it batched 65536 requests down to a few hundred and ran
-    /// 2.4x faster, while at `bs=1M` it ran 3.7x slower, because the guest's
-    /// writeback path then costs more than the requests it saves. Worth it for
-    /// many small writes to the same file, not for bulk sequential ones.
+    /// It helps many small writes to one file. Bulk sequential writes get
+    /// slower, since the guest's writeback path then costs more than the
+    /// requests it saves.
     Always,
     /// Every lookup and read goes to the host. Correct under concurrent host
     /// mutation, and slow.
@@ -106,8 +103,10 @@ impl fmt::Display for IrqChip {
     }
 }
 
-/// One host directory exported to the guest through virtio-fs, which hvi
-/// serves itself. Only the macOS backend serves these.
+/// One host directory exported to the guest through virtio-fs, which hvi serves
+/// itself.
+///
+/// Only the macOS backend serves these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsShare {
     /// The host directory the export serves.
@@ -229,8 +228,8 @@ impl FsSpec {
     /// [`SYNTAX`](Self::SYNTAX).
     ///
     /// The `socket=` form takes a daemon's socket and its queues. The `path=`
-    /// form takes what only hvi's own server can honor. A
-    /// `path=` is returned as given; resolving it is the caller's.
+    /// form takes what only hvi's own server can honor. A `path=` is returned
+    /// as given; resolving it is the caller's.
     ///
     /// # Errors
     ///
@@ -384,13 +383,13 @@ pub fn check_fs(exports: &[FsConfig], vcpus: u32) -> Result<(), String> {
 ///
 /// A read-only export is a statement about the host directory, not about the
 /// tag: a guest that mounts both tags reaches the same inodes either way, and
-/// through the writable one it writes them. Read-only then means nothing,
-/// which is worse than not offering it, so a boot that asks for both does not
-/// start. On macOS the Seatbelt profile says the same thing out loud -- a
-/// writable grant on a parent subsumes the read-only grant on its child.
+/// through the writable one it writes them. Read-only then means nothing, which
+/// is worse than not offering it, so a boot that asks for both does not start.
+/// On macOS the Seatbelt profile agrees: a writable grant on a parent includes
+/// the read-only grant on its child.
 ///
-/// Nesting with the same mode is left alone: two writable views of one tree,
-/// or two read-only ones, promise the guest nothing they do not deliver.
+/// Nesting with the same mode is allowed, since each export then gives the
+/// guest the access it names.
 ///
 /// Paths are canonicalized first, so two spellings of one directory compare
 /// equal, and then compared component-wise, so `/srv/ab` is not inside
@@ -661,9 +660,8 @@ pub struct BootConfig {
     /// the slots every virtio device shares. The disk at index `N` answers
     /// `GET_ID` with its serial, or [`disk_serial`]`(N)` when it has none.
     pub disks: Vec<DiskConfig>,
-    /// Unpacked directories shared with the guest through independent
-    /// virtio-fs devices. The Linux guest mounts each by `tag`; no block images
-    /// are involved. Access is enforced independently for every export.
+    /// Host directories hvi serves to the guest, one virtio-fs device each,
+    /// which the guest mounts by `tag`. Only the macOS backend serves these.
     pub fs_shares: Vec<FsShare>,
     /// virtio-fs exports served by vhost-user daemons the caller runs, one
     /// device each. Only the Linux backends serve these, and only these.
@@ -1074,9 +1072,9 @@ mod tests {
         assert!(!err.contains("nested inside"), "{err}");
     }
 
-    /// An embedder reaches `boot` without going through the argument parser,
-    /// so the two exports need not be spelled the same way. Canonicalizing
-    /// first is what makes a symlink and its target one directory here.
+    // An embedder reaches `boot` without going through the argument parser, so
+    // the two exports need not be spelled the same way. Canonicalizing first is
+    // what makes a symlink and its target one directory here.
     #[test]
     fn two_spellings_of_one_directory_are_refused() {
         let dir = std::env::temp_dir().join(format!("hvi-overlap-{}", std::process::id()));

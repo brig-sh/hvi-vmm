@@ -27,7 +27,7 @@ Everything a hostile guest can touch, it touches through hvi:
 | Surface | Exposure |
 | --- | --- |
 | virtio device registers | Parsed on the vCPU thread, from guest-controlled memory. |
-| Descriptor chains and buffers | Guest-controlled indices and lengths, bounds-checked against guest RAM. A disk's chains are parsed on its worker thread, the NIC's on the NIC's worker thread and the vsock device's on its worker thread. |
+| Descriptor chains and buffers | Guest-controlled indices and lengths, bounds-checked against guest RAM. A disk's chains are parsed on its worker thread, the NIC's on the NIC's worker thread and the vsock device's on its worker thread. A macOS share's chains are parsed on the vCPU that notified the share or on the share's worker thread. |
 | IOAPIC registers (x86-64, split irqchip) | Parsed on the vCPU thread. A redirection entry whose MSI changes becomes a `KVM_SET_GSI_ROUTING` call. |
 | virtio-blk backing file | Whatever `--disk` names. |
 | virtio-fs shares | The exported tree, read-only or read-write. |
