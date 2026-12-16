@@ -474,7 +474,7 @@ can reach it as one interrupt.
   CID 2, guest CID 3, port 1024. A thread of its own serves the queues, the
   agent socket and every connection. See [The vsock worker](#the-vsock-worker).
 - **virtio-fs** (`devices/virtio/fs/`, id 26) has one device per export, each
-  with a hiprio and a request queue. On macOS (`fs/device.rs`, `fs/server.rs`)
+  with a hiprio and a request queue. On macOS (`fs/builtin/`)
   the VMM answers the guest's FUSE messages itself, and advertises
   `VIRTIO_RING_F_INDIRECT_DESC`, so a request takes one entry of its queue. On
   Linux (`fs/vhost_user.rs`) the device is the vhost-user frontend of a daemon
@@ -617,8 +617,8 @@ between waits in the socket's backlog.
 
 ### The share's worker
 
-A macOS export has a device (`fs/device.rs`), a FUSE server (`fs/server.rs`) and
-one worker thread (`fs/worker.rs`). The other devices leave every request to
+A macOS export has a device (`fs/builtin/device.rs`), a FUSE server
+(`server.rs` beside it) and one worker thread (`worker.rs`). The other devices leave every request to
 their worker. A share does not, since a guest process that reads a file or walks
 a tree sends one request and sleeps until the reply. A reply from another host
 thread costs that process more than the host call it waited for. The vCPU that
@@ -807,7 +807,7 @@ how it works.
 | arm64 guest support | `arch/aarch64/`: `loader.rs`, `layout.rs`, `fdt.rs`, `esr.rs`, `psci.rs` |
 | x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs` |
 | Guest memory | `memory/`: `guest.rs`, `shared.rs`, `region.rs`, `io.rs` |
-| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/device.rs`, `fs/server.rs`, `fs/budget.rs`, `fs/worker.rs`, `fs/vhost_user.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
+| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/builtin/device.rs`, `fs/builtin/server.rs`, `fs/builtin/budget.rs`, `fs/builtin/worker.rs`, `fs/vhost_user.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
 | Host terminal | `terminal/`: `filter.rs`, `raw.rs`, `input.rs` |
 | Confinement | `sandbox/seatbelt.rs` (macOS), `sandbox/seccomp/` (Linux): `mod.rs`, `allowlists.rs`, `selftest.rs` |
 | Extension and observation | `plugin/mod.rs`, `plugin/api.rs`, `hypervisor/guest.rs`, `plugin/builtin.rs`, `events.rs`, `examples/watch_guest.rs` |

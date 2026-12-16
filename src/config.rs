@@ -41,7 +41,7 @@ pub enum CachePolicy {
     /// on a read-only one, which cannot go stale from the guest's own writes.
     /// The page cache is retained across opens either way, with the guest
     /// revalidating on a size or mtime change. See `WRITABLE_CACHE_SECS` in
-    /// `devices::virtio::fs::server` for where the five comes from.
+    /// `devices::virtio::fs::builtin::server` for where the five comes from.
     #[default]
     Auto,
     /// On a writable share, additionally lets the guest own the page cache for
@@ -770,7 +770,8 @@ impl BootConfig {
     #[cfg(target_os = "macos")]
     pub(crate) fn check_open_file_limit(&self) -> Result<(), String> {
         // The check is on the limit asked for, whatever the process can hold.
-        let open_files = crate::devices::virtio::fs::budget::VmOpenFiles::new(self, usize::MAX);
+        let open_files =
+            crate::devices::virtio::fs::builtin::budget::VmOpenFiles::new(self, usize::MAX);
         let (limit, reserve) = (open_files.limit, open_files.reserve);
         if self.fs_shares.is_empty() {
             if limit < reserve {
@@ -1523,7 +1524,7 @@ mod tests {
     /// and an agent bridge if `agent`.
     #[cfg(target_os = "macos")]
     fn reserve(disks: usize, exports: usize, agent: bool) -> usize {
-        crate::devices::virtio::fs::budget::vmm_reserve(disks, exports, agent)
+        crate::devices::virtio::fs::builtin::budget::vmm_reserve(disks, exports, agent)
     }
 
     // The agent bridge reserves descriptors of its own, so a VM with one and no

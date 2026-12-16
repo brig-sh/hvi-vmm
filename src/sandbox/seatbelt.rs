@@ -78,7 +78,7 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::devices::virtio::fs::server;
+use crate::devices::virtio::fs::builtin::server;
 use crate::memory::{GuestRam, RamRegion, SharedRam};
 
 /// The Seatbelt profile, in SBPL.

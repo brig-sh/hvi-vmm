@@ -12,29 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! virtio-fs over MMIO.
+//! virtio-fs over MMIO, in two implementations.
 //!
-//! On macOS a FUSE server inside the VMM serves the exports. `device` holds the
-//! device behind the transport, with its queues. `server` answers the guest's
-//! FUSE requests against the exported host directories, and holds a host
-//! descriptor for every handle the guest has open. `budget` derives how many
-//! descriptors the exports may hold from the VM's open-file limit. `worker`
-//! builds the exports and runs each device's worker thread, which serves the
-//! requests a vCPU leaves to it.
-//!
-//! On Linux a vhost-user daemon the caller runs, such as `virtiofsd`, serves
-//! each export. `vhost_user` holds the device, which hands the queues to the
-//! daemon.
+//! On macOS a server built into the VMM serves the exports; see `builtin`. On
+//! Linux a vhost-user daemon the caller runs, such as `virtiofsd`, serves each
+//! export; see [`vhost_user`].
 
 #[cfg(target_os = "macos")]
-pub(crate) mod budget;
-#[cfg(target_os = "macos")]
-pub(crate) mod device;
-#[cfg(target_os = "macos")]
-pub mod server;
+pub mod builtin;
 pub mod vhost_user;
-#[cfg(target_os = "macos")]
-pub(crate) mod worker;
 
 #[cfg(target_os = "macos")]
-pub use server::GuestIds;
+pub use builtin::GuestIds;

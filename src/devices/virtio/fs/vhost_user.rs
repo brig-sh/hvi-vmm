@@ -15,10 +15,6 @@
 //! virtio-fs for the Linux backends, served by an out-of-process vhost-user
 //! daemon.
 //!
-//! The macOS backend implements the FUSE server itself, in `server` beside
-//! this module. That module is compiled only on macOS, so this is not an
-//! intra-doc link: the link would dangle on every other target.
-//!
 //! On Linux an export is served by a vhost-user daemon the caller runs, such as
 //! `virtiofsd`. The daemon maps guest RAM through the memfd that backs it and
 //! walks the virtqueues in its own process. What stays here is the device the
