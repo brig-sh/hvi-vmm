@@ -182,7 +182,7 @@ impl SlowRequest {
             }
             SlowWork::SyncHandle { file, mut syncfs } => {
                 if let Err(err) = file.sync_all() {
-                    syncfs.failed.get_or_insert(host::io_errno(err));
+                    syncfs.failed.get_or_insert(host::guest_errno(err));
                 }
                 WorkOutput::HandleSynced(syncfs)
             }
@@ -190,7 +190,7 @@ impl SlowRequest {
                 let synced = match sync_volume(root.as_fd()) {
                     Ok(()) => true,
                     Err(err) => {
-                        syncfs.failed.get_or_insert(host::io_errno(err));
+                        syncfs.failed.get_or_insert(host::guest_errno(err));
                         false
                     }
                 };
@@ -312,7 +312,7 @@ impl Server {
             return Ok(false);
         }
         if meta.is_file() {
-            file.set_len(0).map_err(host::io_errno)?;
+            file.set_len(0).map_err(host::guest_errno)?;
         }
         Ok(true)
     }
@@ -519,7 +519,7 @@ impl Server {
         if request.mode & FALLOC_FL_ZERO_RANGE != 0 {
             return Err(EINVAL);
         }
-        host::host_fallocate(&request.file, request.offset, request.length, request.mode)?;
+        host::fallocate(&request.file, request.offset, request.length, request.mode)?;
         Ok(Vec::new())
     }
 
@@ -539,7 +539,7 @@ impl Server {
         // range at this read has no slow work, and is served here like any
         // other.
         if mode & FALLOC_FL_ZERO_RANGE == 0 {
-            return host::host_fallocate(&file, offset, length, mode).map(|()| Err(Vec::new()));
+            return host::fallocate(&file, offset, length, mode).map(|()| Err(Vec::new()));
         }
         // The file is grown here, with the server locked, so no write that a
         // vCPU serves comes between the read of its size and its growth. Only
@@ -667,7 +667,7 @@ impl Server {
                     self.host_syncs.fetch_add(1, Ordering::Relaxed);
                     if let Err(err) = sync_volume(self.dirs.root_fd()) {
                         self.dirty = true;
-                        syncfs.failed.get_or_insert(host::io_errno(err));
+                        syncfs.failed.get_or_insert(host::guest_errno(err));
                     }
                 }
             }

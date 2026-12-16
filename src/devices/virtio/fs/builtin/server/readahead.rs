@@ -80,7 +80,7 @@ pub(super) struct PreparedEntry {
 /// the directory had when it was read.
 pub(super) struct PreparedDir {
     pub(super) ctime: (i64, i64),
-    /// When the worker read the listing, on [`host::clock_with_sleep`]. The
+    /// When the worker read the listing, on [`host::continuous_time`]. The
     /// directory's change time does not move when a child's contents change,
     /// so the age is what bounds how stale a prepared stat can be.
     pub(super) read_at: std::time::Duration,
@@ -566,7 +566,7 @@ fn prepare_dir(dir_fd: BorrowedFd<'_>, stopping: &AtomicBool) -> Option<Prepared
     entries.sort_by(|left, right| left.info.name.as_bytes().cmp(right.info.name.as_bytes()));
     Some(PreparedDir {
         ctime: (dir_meta.ctime(), dir_meta.ctime_nsec()),
-        read_at: host::clock_with_sleep(),
+        read_at: host::continuous_time(),
         entries,
     })
 }
@@ -680,7 +680,7 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("a"), b"a").unwrap();
         let sub_node = lookup_node(&mut dev, FUSE_ROOT_ID, b"sub");
-        let aged = host::clock_with_sleep().saturating_sub(std::time::Duration::from_secs(
+        let aged = host::continuous_time().saturating_sub(std::time::Duration::from_secs(
             attr::WRITABLE_CACHE_SECS + 1,
         ));
 

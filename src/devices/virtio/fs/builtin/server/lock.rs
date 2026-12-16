@@ -193,7 +193,7 @@ impl Server {
             libc::fcntl(handle.file.as_raw_fd(), libc::F_OFD_GETLK, &mut host_lock)
         });
         if result != 0 {
-            return Err(host::io_errno(io::Error::last_os_error()));
+            return Err(host::guest_errno(io::Error::last_os_error()));
         }
         let returned_start = host_lock.l_start.max(0) as u64;
         let returned_end = if host_lock.l_len == 0 {
