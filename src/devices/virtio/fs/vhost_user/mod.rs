@@ -29,7 +29,7 @@
 //! counterpart here. The block and network boundaries are unaffected.
 
 mod device;
+mod export;
 
-pub use device::{
-    attach, connect_timeout, shutdown, Export, ShutdownFds, VhostUserFs, CONNECT_TIMEOUT,
-};
+pub use device::{connect_timeout, ShutdownFds, VhostUserFs, CONNECT_TIMEOUT};
+pub use export::{attach, shutdown, Export};
