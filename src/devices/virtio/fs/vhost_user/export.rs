@@ -25,13 +25,12 @@ use crate::io_threads::HostWork;
 use crate::sandbox::Thread;
 use crate::LOG_PREFIX;
 
-/// One export as a backend wires it: the device, the range its transport
-/// answers in, and the interrupt it raises.
+/// One export as a Linux backend wires it.
 #[derive(Clone)]
 pub struct Export {
     /// The device behind the transport.
     pub dev: Arc<Mutex<VhostUserFs>>,
-    /// The descriptors a shutdown uses, so it never has to take `dev`.
+    /// What a shutdown uses, so it never takes `dev`'s lock.
     pub stop: ShutdownFds,
 }
 
@@ -44,7 +43,8 @@ pub struct Export {
 /// # Errors
 ///
 /// Errors if a socket cannot be reached in time, or if a daemon does not offer
-/// `VIRTIO_F_VERSION_1` or refuses the vhost-user handshake.
+/// `VIRTIO_F_VERSION_1`, refuses the vhost-user handshake or serves fewer
+/// queues than its export asks for.
 pub fn attach(sockets: &[FsConfig], ram_fd: RawFd) -> io::Result<Vec<Export>> {
     let mut exports = Vec::with_capacity(sockets.len());
     for (index, export) in sockets.iter().enumerate() {
@@ -122,7 +122,7 @@ impl Export {
 ///
 /// Ending a connection is what lets its daemon exit, and what frees a
 /// vhost-user read that is still waiting on it. It does not take the device
-/// lock, which a handover waiting on an unresponsive daemon would be holding.
+/// lock; see [`VhostUserFs::shutdown_fds`].
 pub fn shutdown(exports: &[Export]) {
     for export in exports {
         export.stop.shutdown();

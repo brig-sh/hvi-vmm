@@ -87,14 +87,14 @@ at a large one.
 `cache=none` is the useful policy when attributing a change, because it stops
 the guest's own caching from hiding what the device is doing.
 
-Benchmark `--share-rw`. A read-only share already had long timeouts before the
-cache policy existed, so it will not show a change that only affects writable
-shares.
+Benchmark a writable share, as `run.sh` does. A read-only share keeps metadata
+in the guest for a minute, so it will not show a change that only affects
+writable shares.
 
 ## Comparing two builds
 
-Run each twice, alternating, so host cache warmth does not favour whichever
-went second:
+Run each twice, alternating, so host cache warmth does not favor whichever went
+second:
 
 ```sh
 for i in 1 2; do
@@ -131,8 +131,7 @@ cargo test --release -- --ignored --nocapture bench_metadata_workload
 ```
 
 This reports host-side microseconds and host operations per request, with no
-guest at all. A unit test pins the count exactly: 2 host operations per file
-and 36 per listing.
+guest at all. A unit test pins the count exactly, per file and per listing.
 
 An operation count is a different quantity from end-to-end guest latency.
 It is deterministic and it is not a time, so it catches a change that adds

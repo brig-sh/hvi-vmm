@@ -12,21 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! virtio-fs for the Linux backends, served by an out-of-process vhost-user
-//! daemon.
+//! virtio-fs served by a vhost-user daemon the caller runs, on Linux.
 //!
-//! On Linux an export is served by a vhost-user daemon the caller runs, such as
-//! `virtiofsd`. The daemon maps guest RAM through the memfd that backs it and
-//! walks the virtqueues in its own process. What stays here is the device the
-//! virtio-mmio transport serves: the features the daemon offers, the
+//! The daemon, such as `virtiofsd`, maps guest RAM through the memfd that backs
+//! it and walks the virtqueues in its own process. What stays here is the
+//! device the virtio-mmio transport serves: the features the daemon offers, the
 //! configuration space, and the handshake that hands the rings to the daemon.
 //! The daemon signals a used buffer on a queue's call eventfd. Where the
 //! device's interrupt takes an irqfd, KVM delivers that signal to the guest.
 //! Elsewhere a thread per queue reads it and raises the interrupt.
-//!
-//! The split costs one thing. A request the daemon serves never crosses this
-//! process, so the file-level events the macOS device captures have no
-//! counterpart here. The block and network boundaries are unaffected.
 
 mod device;
 mod export;

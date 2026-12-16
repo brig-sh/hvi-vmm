@@ -49,8 +49,8 @@ mod tests {
         assert_eq!(&config[TAG_LEN..], &1u32.to_le_bytes());
     }
 
-    // A tag the guest can still mount beats a config space that runs past its
-    // own length.
+    // The guest can still mount a truncated tag, and the configuration space
+    // keeps its length.
     #[test]
     fn overlong_tag_is_truncated() {
         let tag = "t".repeat(TAG_LEN + 10);

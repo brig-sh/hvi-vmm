@@ -69,9 +69,9 @@
 //! change. The practical consequence of the deprecation is that this profile
 //! has to be re-proven per OS release, which is what the CI selftest is for.
 
-// The Seatbelt profile names export roots by their resolved path, because
-// that is the form the kernel matches on. Resolving them here is the point,
-// not an accident; see clippy.toml.
+// The Seatbelt profile names export roots by their resolved path, because that
+// is the form the kernel matches on, so this file resolves paths; see
+// clippy.toml.
 #![allow(clippy::disallowed_methods)]
 
 use std::ffi::{CStr, CString};
@@ -163,21 +163,26 @@ pub fn enter() -> io::Result<()> {
     enter_with_readonly_shares(&[])
 }
 
-/// Backwards-compatible single-export entry point.
+/// Installs the production profile with `root` as a read-only export, or with
+/// no export.
 pub fn enter_with_readonly_share(root: Option<&Path>) -> io::Result<()> {
     enter_with_paths(root.into_iter().map(|path| (path, false)))
 }
 
-/// Installs the production profile, granting read-only access to each
-/// canonical virtio-fs export. Devices open files lazily as the guest requests
-/// them, unlike virtio-blk's already-open descriptor, so one narrow subtree
-/// grant per export is required after confinement.
+/// Installs the production profile, granting read-only access to each canonical
+/// virtio-fs export.
+///
+/// Devices open files lazily as the guest requests them, unlike virtio-blk's
+/// already-open descriptor, so one narrow subtree grant per export is required
+/// after confinement.
 pub fn enter_with_readonly_shares(roots: &[PathBuf]) -> io::Result<()> {
     enter_with_paths(roots.iter().map(|root| (root.as_path(), false)))
 }
 
 /// Installs the production profile with independently read-only or writable
-/// virtio-fs exports. The boolean is true only for a writable share.
+/// virtio-fs exports.
+///
+/// The boolean is true only for a writable share.
 pub fn enter_with_shares(shares: &[(PathBuf, bool)]) -> io::Result<()> {
     enter_with_paths(
         shares
@@ -671,15 +676,16 @@ fn open_pty() -> io::Result<libc::c_int> {
 
 /// Enters the sandbox and proves the profile, in-process, with no hypervisor
 /// involved: every operation the VMM must keep and every one it must lose.
-/// It enters through [`enter_with_shares`] with one writable and one
-/// read-only export, so both branches of the export rule are installed.
-/// The probes then prove both halves of each grant: the permitted work
-/// succeeds, and the escape routes out of the subtree stay denied.
+///
+/// It enters through [`enter_with_shares`] with one writable and one read-only
+/// export, so both branches of the export rule are installed. The probes then
+/// prove both halves of each grant: the permitted work succeeds, and the escape
+/// routes out of the subtree stay denied.
 ///
 /// This is the negative test for the confinement. It has to run in a process
-/// that has *actually installed the production profile* -- checking the string
-/// would only prove the string -- and it has to run on every macOS version we
-/// claim to support, because Seatbelt's implicit behaviour is not contractual
+/// that has *actually installed the production profile*, since checking the
+/// string would only prove the string. It has to run on every macOS version we
+/// claim to support, because Seatbelt's implicit behavior is not contractual
 /// across releases. Hence a subcommand rather than a `#[test]`: `cargo test`
 /// runs test cases in threads of one process, and entry is irreversible and
 /// process-wide, so a sandboxing test would confine every other test with it.
@@ -838,9 +844,9 @@ mod tests {
         );
     }
 
-    /// The volume-sync grant goes with a writable export and only then: a VMM
-    /// serving read-only exports never answers SYNCFS with a sync, so it gets
-    /// no fsctl at all.
+    // The volume-sync grant goes with a writable export and only then: a VMM
+    // serving read-only exports never answers SYNCFS with a sync, so it gets no
+    // fsctl at all.
     #[test]
     fn only_a_writable_export_brings_the_volume_sync_grant() {
         let grant = format!(
