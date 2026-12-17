@@ -302,6 +302,7 @@ impl Server {
                 paths: vec![root.clone()],
                 lookups: u64::MAX,
                 open_handles: 0,
+                foreign_handles: 0,
                 guest_attr: None,
             },
         );

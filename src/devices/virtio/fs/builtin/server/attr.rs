@@ -129,37 +129,34 @@ impl Server {
         }
         let flags = get_u32(input, 0).unwrap_or(0);
         let fh = get_u64(input, 8).unwrap_or(0);
-        let meta = if flags & FUSE_GETATTR_FH != 0 {
-            let handle = self.handles.get(&fh).ok_or(EBADF)?;
-            Stat::of_file(&handle.file)?
-        } else if self.is_orphan(node) {
-            let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
-            Stat::of_file(&handle.file)?
-        } else {
-            let path = self.node_path(node)?.to_owned();
-            match self.stat_path(&path) {
-                Ok(meta) => meta,
-                // The file was unlinked on the host while the guest holds it
-                // open. FUSE names the inode, this server resolves it by path,
-                // and the path is gone. Once the attribute validity expires,
-                // `fstat` on the open descriptor would fail while `read` on the
-                // same descriptor keeps working. The kernel does not always set
-                // FUSE_GETATTR_FH, so the handle has to be found here.
-                //
-                // Only ENOENT is answered here. Every other stat error is about
-                // the path, not about the file's absence: EACCES on a directory
-                // whose mode changed, ENOTDIR, ELOOP, EIO. Answering those from
-                // a descriptor would report success for a path the guest cannot
-                // reach. A guest-side unlink never arrives here: it empties
-                // `paths`, and the `is_orphan` branch above takes it.
-                Err(ENOENT) => {
-                    let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
-                    Stat::of_file(&handle.file)?
-                }
-                Err(err) => return Err(err),
-            }
-        };
+        let meta = self.stat_node(node, (flags & FUSE_GETATTR_FH != 0).then_some(fh))?;
         Ok(self.attr_out(node, &meta))
+    }
+
+    /// Stats `node` for an attribute reply, through the handle `fh` when the
+    /// request names one.
+    ///
+    /// The kernel sends most attribute requests without a handle, for `fstat`
+    /// as for `stat`. A node the guest holds open is then stat'd by the path
+    /// that [`find_held_path`](Self::find_held_path) finds, and through one of
+    /// its handles when no path leads to a file they hold: the guest's
+    /// descriptor still reads and writes the file it opened.
+    fn stat_node(&mut self, node: u64, fh: Option<u64>) -> Result<Stat, i32> {
+        if let Some(fh) = fh {
+            let handle = self.handles.get(&fh).ok_or(EBADF)?;
+            return Stat::of_file(&handle.file);
+        }
+        if !self.is_orphan(node) {
+            if !self.is_held(node) {
+                let path = self.node_path(node)?.to_owned();
+                return self.stat_path(&path);
+            }
+            if let Some((_, meta)) = self.find_held_path(node)? {
+                return Ok(meta);
+            }
+        }
+        let (_, handle) = self.fallback_handle(node).ok_or(ENOENT)?;
+        Stat::of_file(&handle.file)
     }
 
     pub(super) fn setattr(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
@@ -199,14 +196,6 @@ impl Server {
             return Ok(socket_attr_out(node, socket));
         }
         let fh = get_u64(input, 8).ok_or(EINVAL)?;
-        // An unlinked-but-open node has no path to resolve, so a request that
-        // did not carry a handle is served through one of the node's handles.
-        let (valid, fh) = if valid & FATTR_FH == 0 && self.is_orphan(node) {
-            let (found, _) = self.node_handle(node).ok_or(ENOENT)?;
-            (valid | FATTR_FH, found)
-        } else {
-            (valid, fh)
-        };
         let size = get_u64(input, 16).ok_or(EINVAL)?;
         let atime = get_u64(input, 32).ok_or(EINVAL)?;
         let mtime = get_u64(input, 40).ok_or(EINVAL)?;
@@ -231,10 +220,20 @@ impl Server {
             return Err(EINVAL);
         }
 
-        let path = if valid & FATTR_FH == 0 {
-            Some(self.node_path(node)?.to_owned())
-        } else {
+        // A node the guest holds open, with no path that leads to a file it
+        // holds, has nothing to resolve. A request that did not carry a handle
+        // is then served through one of the node's handles.
+        let has_handle = valid & FATTR_FH != 0;
+        let path = if has_handle {
             None
+        } else {
+            self.request_path(node)?
+        };
+        let (valid, fh) = if !has_handle && path.is_none() {
+            let (found, _) = self.fallback_handle(node).ok_or(ENOENT)?;
+            (valid | FATTR_FH, found)
+        } else {
+            (valid, fh)
         };
         // Resolved here, and owned rather than borrowed, because `handle` below
         // holds a borrow of `self.handles` for the rest of the function and the
@@ -272,7 +271,9 @@ impl Server {
         if valid & FATTR_SIZE != 0 {
             if let Some(handle) = handle {
                 if !handle.writable {
-                    return Err(EBADF);
+                    // A size change without a handle is `truncate` of a name,
+                    // for which this handle was found above.
+                    return Err(if has_handle { EBADF } else { EACCES });
                 }
                 handle.file.set_len(size).map_err(host::guest_errno)?;
             } else {
@@ -365,24 +366,15 @@ impl Server {
     }
 
     pub(super) fn statx(&mut self, node: u64, input: &[u8]) -> Result<Vec<u8>, i32> {
+        if let Some((_, socket)) = self.socket_at(node) {
+            return Ok(socket_statx_out(node, socket));
+        }
         let flags = get_u32(input, 0).ok_or(EINVAL)?;
         let fh = get_u64(input, 8).ok_or(EINVAL)?;
-        let meta = if flags & FUSE_GETATTR_FH != 0 {
-            let handle = self.handles.get(&fh).ok_or(EBADF)?;
-            Stat::of_file(&handle.file)?
-        } else if self.is_orphan(node) {
-            // STATX needs the same branch as GETATTR. INIT advertises a minor
-            // version with STATX, so the guest sends STATX whenever the
-            // requested mask reaches past the basic stats, as GNU `stat` and
-            // Rust's `File::metadata` do by asking for STATX_BTIME. Without
-            // this branch an unlinked-but-open file answers `fstat` and fails
-            // `statx` on the same descriptor.
-            let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
-            Stat::of_file(&handle.file)?
-        } else {
-            let path = self.node_path(node)?.to_owned();
-            self.stat_path(&path)?
-        };
+        // The guest sends STATX in place of GETATTR when a program asks for
+        // more than the basic stats, such as the creation time. The two stat
+        // the node the same way.
+        let meta = self.stat_node(node, (flags & FUSE_GETATTR_FH != 0).then_some(fh))?;
         let cache_seconds = self.cache_seconds();
         let guest = self.guest_attr(node, &meta);
         Ok(statx_out(node, &meta, cache_seconds, guest))
@@ -530,29 +522,64 @@ impl Server {
         entry_out(node, meta, cache_seconds, guest)
     }
 
-    /// Returns the mode, uid and gid the guest sees for `node`.
+    /// Returns the mode, uid and gid the guest sees for `node`, in a reply
+    /// built from `meta`.
     ///
-    /// They come from the node's [`HVI_XATTR_LINUX_ATTR`], or from `meta` when
-    /// it has none. The attribute is read once and cached on the node, since
-    /// every attribute reply asks for it. The file-type bits of the mode always
-    /// come from `meta`.
+    /// They come from the [`HVI_XATTR_LINUX_ATTR`] of the file `meta`
+    /// describes, or from `meta` when the file has none. The attribute is
+    /// cached on the node, since every attribute reply asks for it. The
+    /// file-type bits of the mode always come from `meta`.
     fn guest_attr(&mut self, node: u64, meta: &Stat) -> GuestAttr {
-        let stored = match self.nodes.get(&node).map(|n| n.guest_attr) {
-            Some(Some(cached)) => cached,
+        let key = (meta.dev(), meta.ino());
+        let stored = match self.nodes.get(&node).and_then(|n| n.guest_attr) {
+            Some((cached, stored)) if cached == key => stored,
             _ => {
-                // A miss opens the entry. The result is cached, so that happens
-                // once per node.
-                let stored = self
-                    .open_node(node)
-                    .ok()
-                    .and_then(|fd| stored_guest_attr(fd.as_fd()));
-                if let Some(n) = self.nodes.get_mut(&node) {
-                    n.guest_attr = Some(stored);
+                // The node caches the record of one file. A file that cannot
+                // be reached is read again for the next reply.
+                let stored = self.read_guest_attr(node, key);
+                if let (Some(n), Some(stored)) = (self.nodes.get_mut(&node), stored) {
+                    n.guest_attr = Some((key, stored));
                 }
-                stored
+                stored.flatten()
             }
         };
         merge_guest_attr(stored, meta, self.ids)
+    }
+
+    /// Reads the [`HVI_XATTR_LINUX_ATTR`] of the file `key` that `node` stands
+    /// for.
+    ///
+    /// The result is `Some(None)` when the file has no such xattr, and `None`
+    /// when no handle and no path of the node leads to the file.
+    ///
+    /// A handle of the node on the file is read first, which costs no lookup.
+    /// A node stands for one file unless a handle holds a file the host put at
+    /// its name after the lookup, so without such a handle the node is opened
+    /// as any request opens it. With one, each path is checked against `key`.
+    fn read_guest_attr(&mut self, node: u64, key: (u64, u64)) -> Option<Option<GuestAttr>> {
+        let remembered = self.nodes.get(&node)?;
+        if remembered.open_handles != 0 {
+            let mut handles = self.handles.values();
+            if let Some(handle) = handles.find(|handle| handle.node == node && handle.key() == key)
+            {
+                return Some(stored_guest_attr(handle.file.as_fd()));
+            }
+        }
+        if remembered.foreign_handles == 0 {
+            let fd = self.open_node(node).ok();
+            return Some(fd.and_then(|fd| stored_guest_attr(fd.as_fd())));
+        }
+        for path in remembered.paths.clone() {
+            let found = self.stat_path(&path);
+            if !found.is_ok_and(|found| (found.dev(), found.ino()) == key) {
+                continue;
+            }
+            let relative = self.relative_path(&path).ok()?;
+            let (dirfd, name) = self.path_entry(&relative).ok()?;
+            let fd = host::open_entry_nofollow(dirfd, &name).ok()?;
+            return Some(stored_guest_attr(fd.as_fd()));
+        }
+        None
     }
 
     /// Drops the cached guest attribute of `node`, so the next attribute reply
@@ -923,6 +950,44 @@ fn statx_out(node: u64, meta: &Stat, cache_seconds: u64, guest: GuestAttr) -> Ve
     out
 }
 
+/// Returns the STATX reply for a socket this device holds.
+///
+/// Like its GETATTR reply it is never cached. The record keeps one time, which
+/// the reply gives for the creation time too.
+fn socket_statx_out(node: u64, socket: SocketNode) -> Vec<u8> {
+    let (seconds, nanos) = socket.time;
+    let mut out = Vec::with_capacity(288);
+    put_u64(&mut out, 0);
+    put_u32(&mut out, 0);
+    put_u32(&mut out, 0);
+    put_u64(&mut out, 0);
+    put_u64(&mut out, 0);
+
+    put_u32(&mut out, STATX_BASIC_STATS | STATX_BTIME);
+    put_u32(&mut out, 4096);
+    put_u64(&mut out, 0);
+    put_u32(&mut out, 1);
+    put_u32(&mut out, socket.uid);
+    put_u32(&mut out, socket.gid);
+    put_u16(&mut out, socket.mode as u16);
+    put_u16(&mut out, 0);
+    put_u64(&mut out, node);
+    put_u64(&mut out, 0);
+    put_u64(&mut out, 0);
+    put_u64(&mut out, 0);
+    for _ in 0..4 {
+        put_statx_time(&mut out, seconds as i64, i64::from(nanos));
+    }
+    for _ in 0..4 {
+        put_u32(&mut out, 0);
+    }
+    for _ in 0..14 {
+        put_u64(&mut out, 0);
+    }
+    debug_assert_eq!(out.len(), 288);
+    out
+}
+
 fn put_statx_time(out: &mut Vec<u8>, seconds: i64, nanos: i64) {
     put_i64(out, seconds);
     put_u32(out, nanos.max(0) as u32);
@@ -953,6 +1018,7 @@ pub(super) fn put_attr(out: &mut Vec<u8>, node: u64, meta: &Stat, guest: GuestAt
 mod tests {
     use std::fs;
     use std::os::unix::fs::MetadataExt as _;
+    use std::path::PathBuf;
 
     use super::super::testing::*;
     use super::*;
@@ -1870,6 +1936,558 @@ mod tests {
             i32::from_le_bytes(private[4..8].try_into().unwrap()),
             -ENODATA
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Returns an export, its server, and the node and handle of `etc/issue`
+    /// after a lookup and an open for reading and writing.
+    fn open_issue() -> (PathBuf, Server, u64, u64) {
+        let (dir, mut dev) = fixture_with_access(true);
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        let issue = lookup_node(&mut dev, etc, b"issue");
+        let fh = open_rw(&mut dev, issue);
+        (dir, dev, issue, fh)
+    }
+
+    /// Puts another file at `etc/issue` on the host by a rename over the name,
+    /// as a host editor's save does.
+    fn replace_issue(dir: &Path) {
+        let staged = dir.join("etc/issue.new");
+        fs::write(&staged, b"written by the host\n").unwrap();
+        fs::set_permissions(&staged, Permissions::from_mode(0o644)).unwrap();
+        fs::rename(&staged, dir.join("etc/issue")).unwrap();
+    }
+
+    /// Returns a SETATTR payload that sets mode 0600, owner 1000:1000 and both
+    /// times to 1,000,000,000 s.
+    fn setattr_mode_owner_times() -> Vec<u8> {
+        let valid = FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_ATIME | FATTR_MTIME;
+        let mut input = vec![0u8; 88];
+        input[0..4].copy_from_slice(&valid.to_le_bytes());
+        input[32..40].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+        input[40..48].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+        input[68..72].copy_from_slice(&0o600u32.to_le_bytes());
+        input[76..80].copy_from_slice(&1000u32.to_le_bytes());
+        input[80..84].copy_from_slice(&1000u32.to_le_bytes());
+        input
+    }
+
+    /// Returns the statuses of setting, reading, listing and removing
+    /// `user.hvi` on `node`.
+    fn xattr_round(dev: &mut Server, node: u64) -> [i32; 4] {
+        let status = |out: Vec<u8>| i32::from_le_bytes(out[4..8].try_into().unwrap());
+        let mut set = vec![0u8; 16];
+        set[0..4].copy_from_slice(&5u32.to_le_bytes());
+        set.extend_from_slice(b"user.hvi\0value");
+        let mut get = vec![0u8; 8];
+        get[0..4].copy_from_slice(&64u32.to_le_bytes());
+        get.extend_from_slice(b"user.hvi\0");
+        let mut list = vec![0u8; 8];
+        list[0..4].copy_from_slice(&1024u32.to_le_bytes());
+        [
+            status(dev.handle_fuse(&request(SETXATTR, node, &set), 4096)),
+            status(dev.handle_fuse(&request(GETXATTR, node, &get), 4096)),
+            status(dev.handle_fuse(&request(LISTXATTR, node, &list), 4096)),
+            status(dev.handle_fuse(&request(REMOVEXATTR, node, b"user.hvi\0"), 4096)),
+        ]
+    }
+
+    // `fstat`, `statx`, `fchmod`, `fchown`, `futimens` and the xattr calls on a
+    // descriptor arrive without a handle, so each has to find the file the
+    // guest holds open without its name.
+    #[test]
+    fn open_file_deleted_on_host_keeps_answering_attribute_requests() {
+        let (dir, mut dev, issue, _fh) = open_issue();
+        fs::remove_file(dir.join("etc/issue")).unwrap();
+
+        let out = dev.handle_fuse(&request(STATX, issue, &[0u8; 24]), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "STATX");
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 72), Some(6), "size");
+
+        let out = dev.handle_fuse(&request(SETATTR, issue, &setattr_mode_owner_times()), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+        assert_eq!(xattr_round(&mut dev, issue), [0; 4], "the xattr requests");
+
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "GETATTR");
+        assert_eq!(
+            get_u64(&out, OUT_HEADER_LEN + 16 + 32),
+            Some(1_000_000_000),
+            "mtime"
+        );
+        assert_eq!(
+            get_u32(&out, OUT_HEADER_LEN + 16 + 60).map(|mode| mode & 0o7777),
+            Some(0o600)
+        );
+        assert_eq!(get_u32(&out, OUT_HEADER_LEN + 16 + 68), Some(1000), "uid");
+        assert_eq!(get_u32(&out, OUT_HEADER_LEN + 16 + 72), Some(1000), "gid");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A request that reached the node by its name would answer for the host's
+    // file, and would change it.
+    #[test]
+    fn open_file_replaced_on_host_is_not_confused_with_the_new_file() {
+        let (dir, mut dev, issue, _fh) = open_issue();
+        replace_issue(&dir);
+
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "GETATTR");
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(6), "size");
+        let out = dev.handle_fuse(&request(STATX, issue, &[0u8; 24]), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "STATX");
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 72), Some(6), "size");
+
+        let out = dev.handle_fuse(&request(SETATTR, issue, &setattr_mode_owner_times()), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+        assert_eq!(get_u32(&out, OUT_HEADER_LEN + 16 + 68), Some(1000), "uid");
+        let mut set = vec![0u8; 16];
+        set[0..4].copy_from_slice(&5u32.to_le_bytes());
+        set.extend_from_slice(b"user.hvi\0value");
+        let out = dev.handle_fuse(&request(SETXATTR, issue, &set), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETXATTR");
+
+        // A size change by path, as `truncate("/proc/self/fd/N")` sends it.
+        let mut truncate = vec![0u8; 88];
+        truncate[0..4].copy_from_slice(&FATTR_SIZE.to_le_bytes());
+        truncate[16..24].copy_from_slice(&2u64.to_le_bytes());
+        let out = dev.handle_fuse(&request(SETATTR, issue, &truncate), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "truncate");
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(2), "size");
+        assert_eq!(
+            get_u32(&out, OUT_HEADER_LEN + 16 + 68),
+            Some(1000),
+            "the owner is still the guest's file's"
+        );
+
+        let host_path = dir.join("etc/issue");
+        assert_eq!(fs::read(&host_path).unwrap(), b"written by the host\n");
+        let host_meta = fs::metadata(&host_path).unwrap();
+        assert_eq!(
+            host_meta.mode() & 0o7777,
+            0o644,
+            "the host's file keeps its mode"
+        );
+        assert_ne!(host_meta.mtime(), 1_000_000_000, "and its time");
+        let host_file = fs::File::open(&host_path).unwrap();
+        assert!(
+            stored_guest_attr(host_file.as_fd()).is_none(),
+            "and gets no owner record"
+        );
+        assert!(
+            host::fgetxattr(host_file.as_fd(), b"user.hvi").is_err(),
+            "and no attribute of the guest's"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A lookup of the new name finds the node the guest already holds.
+    #[test]
+    fn open_file_renamed_on_host_keeps_its_node() {
+        let (dir, mut dev, issue, _fh) = open_issue();
+        fs::rename(dir.join("etc/issue"), dir.join("etc/moved")).unwrap();
+
+        let out = dev.handle_fuse(&request(SETATTR, issue, &setattr_mode_owner_times()), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+        assert_eq!(
+            fs::metadata(dir.join("etc/moved")).unwrap().mtime(),
+            1_000_000_000,
+            "the guest's file, under its new name"
+        );
+
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        assert_eq!(lookup_node(&mut dev, etc, b"moved"), issue);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A file with two names stays the file the requests reach when the host
+    // replaces the first name, and once the host removes the second too.
+    #[test]
+    fn open_file_with_two_links_outlives_each_name() {
+        let (dir, mut dev, issue, _fh) = open_issue();
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        let mut link = issue.to_le_bytes().to_vec();
+        link.extend_from_slice(b"alias\0");
+        let out = dev.handle_fuse(&request(LINK, etc, &link), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "LINK");
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN), Some(issue));
+        let chmod = setattr_mode_owner_times();
+
+        replace_issue(&dir);
+        let out = dev.handle_fuse(&request(STATX, issue, &[0u8; 24]), 4096);
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 72), Some(6), "size");
+        let out = dev.handle_fuse(&request(SETATTR, issue, &chmod), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR by the alias");
+        assert_eq!(xattr_round(&mut dev, issue), [0; 4], "by the alias");
+        // An OPEN goes by the alias too, so it adds a handle on the same file.
+        open_rw(&mut dev, issue);
+        let alias_meta = fs::metadata(dir.join("etc/alias")).unwrap();
+        assert_eq!(alias_meta.mtime(), 1_000_000_000);
+        let host_meta = fs::metadata(dir.join("etc/issue")).unwrap();
+        assert_eq!(host_meta.mode() & 0o7777, 0o644, "the host's file");
+
+        fs::remove_file(dir.join("etc/alias")).unwrap();
+        let out = dev.handle_fuse(&request(STATX, issue, &[0u8; 24]), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "STATX with no name");
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 72), Some(6));
+        let out = dev.handle_fuse(&request(SETATTR, issue, &chmod), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR with no name");
+        assert_eq!(xattr_round(&mut dev, issue), [0; 4], "with no name");
+        let host_meta = fs::metadata(dir.join("etc/issue")).unwrap();
+        assert_eq!(host_meta.mode() & 0o7777, 0o644, "the host's file");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // An error that is not "no such entry" says the guest cannot reach the
+    // path, and a handle must not answer in its place.
+    #[test]
+    fn unreachable_name_of_an_open_file_answers_its_own_error() {
+        let (dir, mut dev, issue, _fh) = open_issue();
+        fs::create_dir(dir.join("other")).unwrap();
+        let other = lookup_node(&mut dev, FUSE_ROOT_ID, b"other");
+        let mut link = issue.to_le_bytes().to_vec();
+        link.extend_from_slice(b"alias\0");
+        let out = dev.handle_fuse(&request(LINK, other, &link), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "LINK");
+
+        // One name goes, and the directory of the other becomes a regular file.
+        // Dropping the cached descriptor is what an eviction does.
+        fs::remove_file(dir.join("etc/issue")).unwrap();
+        fs::rename(dir.join("other"), dir.join("moved")).unwrap();
+        fs::write(dir.join("other"), b"not a directory\n").unwrap();
+        dev.dirs.forget_subtree(Path::new("other"));
+
+        for opcode in [GETATTR, STATX] {
+            let out = dev.handle_fuse(&request(opcode, issue, &[0u8; 24]), 4096);
+            assert_eq!(
+                i32::from_le_bytes(out[4..8].try_into().unwrap()),
+                -ENOTDIR,
+                "{}",
+                opcode_name(opcode)
+            );
+        }
+        let out = dev.handle_fuse(&request(SETATTR, issue, &setattr_mode_owner_times()), 4096);
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), -ENOTDIR);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The host links by name, so the server has nothing of the guest's to link
+    // from, and it must not link the host's file.
+    #[test]
+    fn link_of_open_file_replaced_on_host_finds_no_entry() {
+        let (dir, mut dev, issue, _fh) = open_issue();
+        replace_issue(&dir);
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        let mut link = issue.to_le_bytes().to_vec();
+        link.extend_from_slice(b"keep\0");
+        let out = dev.handle_fuse(&request(LINK, etc, &link), 4096);
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), -ENOENT);
+        assert!(!dir.join("etc/keep").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Without a handle the name is all that leads to a file, so the node
+    // answers for whatever the name holds.
+    #[test]
+    fn unopened_file_is_reached_by_its_name_after_a_host_change() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        let issue = lookup_node(&mut dev, etc, b"issue");
+
+        replace_issue(&dir);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0));
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(20), "size");
+
+        fs::remove_file(dir.join("etc/issue")).unwrap();
+        let out = dev.handle_fuse(&request(STATX, issue, &[0u8; 24]), 4096);
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), -ENOENT);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // An OPEN goes by the name, so one through a name the guest still caches
+    // opens the host's file under the node of the file the guest holds. The
+    // node then stands for both, and requests without a handle follow the name,
+    // as they do for a node the guest does not hold. When that handle goes,
+    // they reach the guest's own file again.
+    #[test]
+    fn reopening_replaced_file_by_its_cached_name_follows_the_name() {
+        let (dir, mut dev, issue, _fh) = open_issue();
+        replace_issue(&dir);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(6), "size");
+
+        let reopened = open_rw(&mut dev, issue);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(20), "size");
+        let out = dev.handle_fuse(&request(SETATTR, issue, &setattr_mode_owner_times()), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+        let host_meta = fs::metadata(dir.join("etc/issue")).unwrap();
+        assert_eq!(host_meta.mtime(), 1_000_000_000, "the file at the name");
+
+        release_handle(&mut dev, issue, reopened);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(6), "size");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The guest can open a file through a name it looked up before the host
+    // replaced the file. Its handle then holds the host's file, which is also
+    // what the name leads to. When the host puts the first file back, the name
+    // leads away from the file the guest holds.
+    #[test]
+    fn file_opened_after_host_replaced_it_is_the_one_the_node_serves() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        let issue = lookup_node(&mut dev, etc, b"issue");
+        fs::rename(dir.join("etc/issue"), dir.join("etc/issue.bak")).unwrap();
+        fs::write(dir.join("etc/issue"), b"written by the host\n").unwrap();
+        let _fh = open_rw(&mut dev, issue);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(20), "size");
+
+        fs::rename(dir.join("etc/issue"), dir.join("etc/issue.new")).unwrap();
+        fs::rename(dir.join("etc/issue.bak"), dir.join("etc/issue")).unwrap();
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "GETATTR");
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(20), "size");
+        let out = dev.handle_fuse(&request(SETATTR, issue, &setattr_mode_owner_times()), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+        assert_ne!(
+            fs::metadata(dir.join("etc/issue")).unwrap().mtime(),
+            1_000_000_000,
+            "the file that is back keeps its time"
+        );
+        assert_eq!(
+            fs::metadata(dir.join("etc/issue.new")).unwrap().mtime(),
+            1_000_000_000
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // With a handle on each of two files and a third file at the name, the name
+    // leads to nothing the guest holds. The request then reaches the file the
+    // node was looked up as, although only the later handle is writable.
+    #[test]
+    fn handle_on_the_nodes_own_file_is_preferred_over_a_later_one() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        let issue = lookup_node(&mut dev, etc, b"issue");
+        let _first = open_ro(&mut dev, issue);
+        replace_issue(&dir);
+        let _reopened = open_rw(&mut dev, issue);
+        fs::write(dir.join("etc/third"), b"a third file\n").unwrap();
+        fs::rename(dir.join("etc/third"), dir.join("etc/issue")).unwrap();
+
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "GETATTR");
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(6), "size");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A host save that keeps a backup leaves the guest's file under another
+    // name. Once the guest knows that name too, the requests without a handle
+    // go by it, also while a later handle holds the host's file.
+    #[test]
+    fn path_to_the_nodes_own_file_is_preferred_over_one_to_a_later_file() {
+        let (dir, mut dev, issue, _fh) = open_issue();
+        fs::rename(dir.join("etc/issue"), dir.join("etc/issue~")).unwrap();
+        fs::write(dir.join("etc/issue"), b"written by the host\n").unwrap();
+        let _reopened = open_rw(&mut dev, issue);
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        assert_eq!(lookup_node(&mut dev, etc, b"issue~"), issue);
+
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(6), "size");
+        let out = dev.handle_fuse(&request(SETATTR, issue, &setattr_mode_owner_times()), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+        assert_ne!(
+            fs::metadata(dir.join("etc/issue")).unwrap().mtime(),
+            1_000_000_000,
+            "the host's file keeps its time"
+        );
+        let mut link = issue.to_le_bytes().to_vec();
+        link.extend_from_slice(b"keep\0");
+        let out = dev.handle_fuse(&request(LINK, etc, &link), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "LINK");
+        assert_eq!(fs::read(dir.join("etc/keep")).unwrap(), b"hello\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The owner record is cached on the node, which can stand for two files
+    // once the guest reopens a replaced file by its cached name. A reply must
+    // not pair one file's size with the other file's owner.
+    #[test]
+    fn owner_record_follows_the_file_a_reply_is_for() {
+        let chown = setattr_mode_owner_times();
+        let size = |out: &[u8]| get_u64(out, OUT_HEADER_LEN + 16 + 8);
+        let uid = |out: &[u8]| get_u32(out, OUT_HEADER_LEN + 16 + 68);
+
+        // The guest's file has a record, and the host's file has none.
+        let (dir, mut dev, issue, fh) = open_issue();
+        let out = dev.handle_fuse(&request(SETATTR, issue, &chown), 4096);
+        assert_eq!(uid(&out), Some(1000));
+        replace_issue(&dir);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!((size(&out), uid(&out)), (Some(6), Some(1000)));
+        let reopened = open_rw(&mut dev, issue);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(size(&out), Some(20), "the host's file, by its name");
+        assert_ne!(uid(&out), Some(1000), "which has no record");
+        // No name leads to the guest's file, which a request with its handle
+        // still reaches.
+        let mut by_handle = vec![0u8; 16];
+        by_handle[0..4].copy_from_slice(&FUSE_GETATTR_FH.to_le_bytes());
+        by_handle[8..16].copy_from_slice(&fh.to_le_bytes());
+        let out = dev.handle_fuse(&request(GETATTR, issue, &by_handle), 4096);
+        assert_eq!((size(&out), uid(&out)), (Some(6), Some(1000)));
+        release_handle(&mut dev, issue, reopened);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!((size(&out), uid(&out)), (Some(6), Some(1000)));
+        release_handle(&mut dev, issue, fh);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(size(&out), Some(20), "by the name alone");
+        assert_ne!(uid(&out), Some(1000));
+        let _ = fs::remove_dir_all(dir);
+
+        // The host's file gets a record through a later handle, and the guest's
+        // file has none.
+        let (dir, mut dev, issue, _fh) = open_issue();
+        replace_issue(&dir);
+        let reopened = open_rw(&mut dev, issue);
+        let out = dev.handle_fuse(&request(SETATTR, issue, &chown), 4096);
+        assert_eq!((size(&out), uid(&out)), (Some(20), Some(1000)));
+        release_handle(&mut dev, issue, reopened);
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(size(&out), Some(6), "the guest's file, by its handle");
+        assert_ne!(uid(&out), Some(1000), "which has no record");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The guest's file keeps a backup name on the host, and only a later handle
+    // on the host's file is open. A lookup of the backup name answers for the
+    // guest's file, with that file's owner, and a request for the node still
+    // answers for the file the handle holds.
+    #[test]
+    fn lookup_of_another_name_answers_with_the_owner_of_its_own_file() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        let issue = lookup_node(&mut dev, etc, b"issue");
+        let chown = setattr_mode_owner_times();
+        let out = dev.handle_fuse(&request(SETATTR, issue, &chown), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+        fs::rename(dir.join("etc/issue"), dir.join("etc/issue~")).unwrap();
+        fs::write(dir.join("etc/issue"), b"written by the host\n").unwrap();
+        let _later = open_rw(&mut dev, issue);
+
+        let entry = dev.handle_fuse(&request(LOOKUP, etc, b"issue~\0"), 4096);
+        assert_eq!(get_u64(&entry, OUT_HEADER_LEN), Some(issue), "the node");
+        let attr = OUT_HEADER_LEN + 40;
+        assert_eq!(get_u64(&entry, attr + 8), Some(6), "size");
+        assert_eq!(get_u32(&entry, attr + 68), Some(1000), "uid");
+        let out = dev.handle_fuse(&request(GETATTR, issue, &[0u8; 16]), 4096);
+        assert_eq!(get_u64(&out, OUT_HEADER_LEN + 16 + 8), Some(20), "size");
+        assert_ne!(get_u32(&out, OUT_HEADER_LEN + 16 + 68), Some(1000), "uid");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A name that leads to the file is used although an earlier name of the
+    // node cannot be reached.
+    #[test]
+    fn reachable_name_of_an_open_file_is_used_past_an_unreachable_one() {
+        let (dir, mut dev, issue, _fh) = open_issue();
+        fs::create_dir(dir.join("other")).unwrap();
+        let other = lookup_node(&mut dev, FUSE_ROOT_ID, b"other");
+        let mut link = issue.to_le_bytes().to_vec();
+        link.extend_from_slice(b"alias\0");
+        let out = dev.handle_fuse(&request(LINK, other, &link), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "LINK");
+
+        // The directory of the first name becomes a regular file. Dropping the
+        // cached descriptor is what an eviction does.
+        fs::rename(dir.join("etc"), dir.join("moved")).unwrap();
+        fs::write(dir.join("etc"), b"not a directory\n").unwrap();
+        dev.dirs.forget_subtree(Path::new("etc"));
+
+        let chown = setattr_mode_owner_times();
+        let out = dev.handle_fuse(&request(SETATTR, issue, &chown), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+        let alias_meta = fs::metadata(dir.join("other/alias")).unwrap();
+        assert_eq!(alias_meta.mtime(), 1_000_000_000);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // A size change without a handle is `truncate` of a name, and is refused as
+    // one. With a handle it is `ftruncate` of a descriptor that was not opened
+    // for writing.
+    #[test]
+    fn size_change_by_name_with_only_a_read_only_handle_is_refused() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let etc = lookup_node(&mut dev, FUSE_ROOT_ID, b"etc");
+        let issue = lookup_node(&mut dev, etc, b"issue");
+        let fh = open_ro(&mut dev, issue);
+        fs::remove_file(dir.join("etc/issue")).unwrap();
+
+        let mut truncate = vec![0u8; 88];
+        truncate[0..4].copy_from_slice(&FATTR_SIZE.to_le_bytes());
+        let out = dev.handle_fuse(&request(SETATTR, issue, &truncate), 4096);
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), -EACCES);
+        truncate[0..4].copy_from_slice(&(FATTR_SIZE | FATTR_FH).to_le_bytes());
+        truncate[8..16].copy_from_slice(&fh.to_le_bytes());
+        let out = dev.handle_fuse(&request(SETATTR, issue, &truncate), 4096);
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), -EBADF);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The guest kernel checks the type in a STATX reply against the inode it
+    // holds, and a program that asks for the creation time reaches a socket
+    // through STATX alone.
+    #[test]
+    fn statx_of_socket_agrees_with_getattr() {
+        let (dir, mut dev) = fixture_with_access(true);
+        let mut payload = Vec::new();
+        put_u32(&mut payload, S_IFSOCK | 0o700);
+        put_u32(&mut payload, 0);
+        put_u32(&mut payload, 0);
+        put_u32(&mut payload, 0);
+        payload.extend_from_slice(b"control.sock\0");
+        let out = dev.handle_fuse(&request(MKNOD, FUSE_ROOT_ID, &payload), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "MKNOD");
+        let node = lookup_node(&mut dev, FUSE_ROOT_ID, b"control.sock");
+        let mut chown = vec![0u8; 88];
+        chown[0..4].copy_from_slice(&(FATTR_UID | FATTR_GID).to_le_bytes());
+        chown[76..80].copy_from_slice(&1000u32.to_le_bytes());
+        chown[80..84].copy_from_slice(&1001u32.to_le_bytes());
+        let out = dev.handle_fuse(&request(SETATTR, node, &chown), 4096);
+        assert_eq!(get_u32(&out, 4), Some(0), "SETATTR");
+
+        let attr = dev.handle_fuse(&request(GETATTR, node, &[0u8; 16]), 4096);
+        assert_eq!(get_u32(&attr, 4), Some(0), "GETATTR");
+        let statx = dev.handle_fuse(&request(STATX, node, &[0u8; 24]), 4096);
+        assert_eq!(get_u32(&statx, 4), Some(0), "STATX");
+        assert_eq!(statx.len(), OUT_HEADER_LEN + 288);
+
+        let mask = get_u32(&statx, OUT_HEADER_LEN + 32).unwrap();
+        assert_eq!(mask, STATX_BASIC_STATS | STATX_BTIME);
+        let mode = u32::from(u16::from_le_bytes(
+            statx[OUT_HEADER_LEN + 60..OUT_HEADER_LEN + 62]
+                .try_into()
+                .unwrap(),
+        ));
+        assert_eq!(mode, S_IFSOCK | 0o700);
+        assert_eq!(Some(mode), get_u32(&attr, OUT_HEADER_LEN + 16 + 60));
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 64), Some(node), "ino");
+        assert_eq!(
+            get_u64(&statx, OUT_HEADER_LEN + 64),
+            get_u64(&attr, OUT_HEADER_LEN + 16),
+        );
+        assert_eq!(get_u32(&statx, OUT_HEADER_LEN + 52), Some(1000), "uid");
+        assert_eq!(get_u32(&statx, OUT_HEADER_LEN + 56), Some(1001), "gid");
+        // Birth time, then the modification time that GETATTR reports too.
+        let seconds = get_u64(&attr, OUT_HEADER_LEN + 16 + 32);
+        assert_ne!(seconds, Some(0));
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 32 + 80), seconds, "btime");
+        assert_eq!(get_u64(&statx, OUT_HEADER_LEN + 32 + 112), seconds, "mtime");
         let _ = fs::remove_dir_all(dir);
     }
 }

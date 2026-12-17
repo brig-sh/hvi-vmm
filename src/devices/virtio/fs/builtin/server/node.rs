@@ -68,7 +68,7 @@ pub(super) struct SocketNode {
     /// unreachable.
     pub(super) ino: u64,
     /// Seconds and nanoseconds since the epoch, reported for all three of
-    /// atime, mtime and ctime.
+    /// atime, mtime and ctime, and for the birth time in a STATX reply.
     ///
     /// There is no host file to read a time from. A zero time would date every
     /// socket to 1 January 1970, which misleads anything that ages or sorts
@@ -89,13 +89,19 @@ pub(super) struct Node {
     /// unlink can tell whether the node is held without walking the handle
     /// table.
     pub(super) open_handles: u64,
-    /// The cached `com.nofire.hvi.linux-attr` xattr, or `None` when it has not
-    /// been read.
+    /// The number of open handles that hold a file other than the inode of
+    /// `key`.
     ///
-    /// `Some(None)` records that the xattr is absent, so a miss costs no
+    /// It is zero unless an OPEN found a file at the node's name that the host
+    /// put there after the lookup.
+    pub(super) foreign_handles: u64,
+    /// The cached `HVI_XATTR_LINUX_ATTR` xattr with the `(dev, ino)` of the
+    /// file it belongs to, or `None` when it has not been read.
+    ///
+    /// An inner `None` records that the xattr is absent, so a miss costs no
     /// syscall either. The cache is cleared when the server writes the xattr or
     /// changes ownership or mode, and when the node gains a path.
-    pub(super) guest_attr: Option<Option<GuestAttr>>,
+    pub(super) guest_attr: Option<((u64, u64), Option<GuestAttr>)>,
 }
 
 impl Server {
@@ -261,6 +267,7 @@ impl Server {
                 paths: vec![path.to_owned()],
                 lookups: 0,
                 open_handles: 0,
+                foreign_handles: 0,
                 guest_attr: None,
             },
         );
@@ -321,7 +328,9 @@ impl Server {
         self.require_writable()?;
         let old_node = get_u64(input, 0).ok_or(EINVAL)?;
         let name = dispatch::nul_name(input, 8)?;
-        let old_path = self.node_path(old_node)?.to_owned();
+        // The host links by name, so a file the guest holds open with no name
+        // left has nothing to link from.
+        let old_path = self.request_path(old_node)?.ok_or(ENOENT)?;
         let new_path = self.child_path(new_parent, name)?;
         let (old_fd, old_name, new_fd, new_name) = self.path_entries(&old_path, &new_path)?;
         host::link(old_fd.as_fd(), &old_name, new_fd.as_fd(), &new_name)?;
@@ -576,19 +585,21 @@ impl Server {
     /// The export root has no parent to be asked through, so it is opened from
     /// its own descriptor; everything else goes through its parent's.
     ///
-    /// A node the guest unlinked while holding it open has no parent entry left
-    /// to open, and would fail with ENOENT for a file the guest can still reach
-    /// through its descriptor. Such a node resolves to a duplicate of one of
-    /// its handles instead, so no caller needs a fallback of its own.
+    /// A node the guest holds open may have no entry that leads to the file it
+    /// holds: the guest unlinked it, or the host removed, renamed or replaced
+    /// the entry. The guest can still reach the file through its descriptor, so
+    /// such a node resolves to a duplicate of one of its handles, and no caller
+    /// needs a fallback of its own.
     pub(super) fn open_node(&mut self, node: u64) -> Result<OwnedFd, i32> {
-        if self.is_orphan(node) {
-            let (_, handle) = self.node_handle(node).ok_or(ENOENT)?;
+        let Some(path) = self.request_path(node)? else {
+            let (_, handle) = self.fallback_handle(node).ok_or(ENOENT)?;
             return host::dup_cloexec(handle.file.as_fd());
-        }
-        if self.node_relative_path(node)?.as_os_str().is_empty() {
+        };
+        let relative = self.relative_path(&path)?;
+        if relative.as_os_str().is_empty() {
             return host::dup_cloexec(self.dirs.root_fd());
         }
-        let (dirfd, name) = self.node_entry(node)?;
+        let (dirfd, name) = self.path_entry(&relative)?;
         host::open_entry_nofollow(dirfd, &name)
     }
 
@@ -631,11 +642,10 @@ impl Server {
     /// node has more than one.
     pub(super) fn node_path(&self, node: u64) -> Result<&Path, i32> {
         let remembered = self.nodes.get(&node).ok_or(ENOENT)?;
-        // With one alias there is nothing to choose between: a stale path still
-        // fails at the caller's own syscall with the same errno, so skipping
-        // the stat here changes no observable behavior. Only hard links and
-        // concurrent renames leave more than one path, and only then is the
-        // scan below needed.
+        // With one alias there is nothing to choose between, so it is returned
+        // without a stat, although the host may have removed it or put another
+        // inode there. Only hard links and concurrent renames leave more than
+        // one path, and only then is the scan below needed.
         if let [only] = remembered.paths.as_slice() {
             return Ok(only.as_path());
         }
@@ -712,6 +722,7 @@ impl Server {
                 paths: vec![path],
                 lookups: 0,
                 open_handles: 0,
+                foreign_handles: 0,
                 guest_attr: None,
             },
         );
@@ -780,25 +791,31 @@ impl Server {
         self.drop_fh0_listing(node);
     }
 
-    /// Records that a new handle names `node`.
-    pub(super) fn hold_node(&mut self, node: u64) {
+    /// Records that a new handle, on the file `key`, names `node`.
+    pub(super) fn hold_node(&mut self, node: u64, key: (u64, u64)) {
         if let Some(remembered) = self.nodes.get_mut(&node) {
             remembered.open_handles = remembered.open_handles.saturating_add(1);
+            if key != remembered.key {
+                remembered.foreign_handles = remembered.foreign_handles.saturating_add(1);
+            }
         }
     }
 
-    /// Records that a handle naming `node` has gone, and drops the node if that
-    /// was the last thing referring to it.
+    /// Records that a handle of `node`, on the file `key`, has gone.
     ///
+    /// The node is dropped if the handle was the last thing referring to it.
     /// This is the other half of the rule in `forget_count`: whichever of the
     /// two arrives last does the removal. The kernel takes an `igrab` across
     /// RELEASE, so a guest that behaves sends FORGET afterwards and the node
     /// goes there; a guest that does not still leaves nothing behind.
-    pub(super) fn release_node(&mut self, node: u64) {
+    pub(super) fn release_node(&mut self, node: u64, key: (u64, u64)) {
         let Some(remembered) = self.nodes.get_mut(&node) else {
             return;
         };
         remembered.open_handles = remembered.open_handles.saturating_sub(1);
+        if key != remembered.key {
+            remembered.foreign_handles = remembered.foreign_handles.saturating_sub(1);
+        }
         if remembered.open_handles != 0 || remembered.lookups != 0 || node == FUSE_ROOT_ID {
             return;
         }
@@ -846,6 +863,86 @@ impl Server {
         }
     }
 
+    /// Returns whether the guest holds `node` open.
+    pub(super) fn is_held(&self, node: u64) -> bool {
+        self.nodes
+            .get(&node)
+            .is_some_and(|remembered| remembered.open_handles != 0)
+    }
+
+    /// Returns a path of `node` that leads to a file one of its handles holds,
+    /// with the stat that showed it, or `None` when no path does.
+    ///
+    /// FUSE names an inode and this server finds it by path, so a change the
+    /// host makes to a name reaches no request. `None` means that the host
+    /// removed, renamed or replaced each entry while the guest held the file
+    /// open.
+    ///
+    /// A path to the node's own inode is preferred over one to a file that a
+    /// later OPEN found at a name, whatever the order of the paths. The handles
+    /// are asked which files they hold only when one holds such a file.
+    ///
+    /// A missing entry counts as no path. Every other stat error is about the
+    /// path, such as EACCES on a directory whose mode changed, ENOTDIR, ELOOP
+    /// or EIO. It is the guest's answer when no path leads to a held file,
+    /// because a handle would report success for a path the guest cannot reach.
+    pub(super) fn find_held_path(&mut self, node: u64) -> Result<Option<(PathBuf, Stat)>, i32> {
+        let remembered = self.nodes.get(&node).ok_or(ENOENT)?;
+        let key = remembered.key;
+        let key_held = remembered.open_handles > remembered.foreign_handles;
+        let paths = remembered.paths.clone();
+        let foreign_keys: Vec<(u64, u64)> = if remembered.foreign_handles == 0 {
+            Vec::new()
+        } else {
+            self.handles
+                .values()
+                .filter(|handle| handle.node == node)
+                .map(file::Handle::key)
+                .filter(|held| *held != key)
+                .collect()
+        };
+        let mut foreign_path = None;
+        let mut path_error = None;
+        for path in paths {
+            match self.stat_path(&path) {
+                Ok(meta) if key_held && (meta.dev(), meta.ino()) == key => {
+                    return Ok(Some((path, meta)))
+                }
+                Ok(meta) if foreign_keys.contains(&(meta.dev(), meta.ino())) => {
+                    foreign_path.get_or_insert((path, meta));
+                }
+                Ok(_) | Err(ENOENT) => {}
+                Err(err) => {
+                    path_error.get_or_insert(err);
+                }
+            }
+        }
+        if foreign_path.is_some() {
+            return Ok(foreign_path);
+        }
+        if let Some(err) = path_error {
+            return Err(err);
+        }
+        Ok(None)
+    }
+
+    /// Returns the path by which a request without a handle reaches the file of
+    /// `node`, or `None` when it has to use one of the node's handles.
+    ///
+    /// A node the guest holds open is reached by a path only while the path
+    /// leads to a file one of its handles holds. The check costs a stat for
+    /// each path tried. A node the guest does not hold open is reached by its
+    /// path alone.
+    pub(super) fn request_path(&mut self, node: u64) -> Result<Option<PathBuf>, i32> {
+        if self.is_orphan(node) {
+            return Ok(None);
+        }
+        if self.is_held(node) {
+            return Ok(self.find_held_path(node)?.map(|(path, _)| path));
+        }
+        Ok(Some(self.node_path(node)?.to_owned()))
+    }
+
     /// Returns whether `node` is one the guest unlinked while still holding it.
     ///
     /// Such a node is still in the table, but no path leads to it any more.
@@ -879,6 +976,26 @@ impl Server {
             any.get_or_insert((*fh, handle));
         }
         any
+    }
+
+    /// Returns the handle of `node` that serves a request without one when no
+    /// path leads to a file the guest holds.
+    ///
+    /// For an orphan it is the handle [`node_handle`](Self::node_handle) picks.
+    /// For a node whose name the host changed, a handle on the node's own inode
+    /// is preferred over one on a file that a later OPEN found at the name,
+    /// and a writable handle over a read-only one on the same file. Hash-map
+    /// order decides between later files when no handle holds the node's inode.
+    pub(super) fn fallback_handle(&self, node: u64) -> Option<(u64, &file::Handle)> {
+        if self.is_orphan(node) {
+            return self.node_handle(node);
+        }
+        let key = self.nodes.get(&node)?.key;
+        self.handles
+            .iter()
+            .filter(|(_, handle)| handle.node == node)
+            .max_by_key(|(_, handle)| (handle.key() == key, handle.writable))
+            .map(|(fh, handle)| (*fh, handle))
     }
 }
 
