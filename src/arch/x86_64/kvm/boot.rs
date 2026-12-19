@@ -33,7 +33,7 @@ use super::vcpu::{run_cpu, VcpuContext};
 use crate::arch::x86_64::acpi::TriggerMode;
 use crate::arch::x86_64::boot::load_guest;
 use crate::arch::x86_64::layout::{ram_regions, virtio_slots, COM1_GSI};
-use crate::arch::x86_64::pio::port_bus;
+use crate::arch::x86_64::pio;
 use crate::config::{BootConfig, IrqChip, Stop};
 use crate::devices::irq;
 use crate::devices::legacy::nmi_status::NmiStatus;
@@ -170,12 +170,12 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
         mut host,
     } = devices.finish();
     let uart = Arc::new(Mutex::new(Uart16550::new()));
-    let mut port_bus = port_bus(&uart)?;
+    let mut pio_bus = pio::Bus::new(&uart)?;
     // The IOAPIC hvi serves has no PIT beside it, so the port KVM's PIT would
     // answer is served here too.
     if let Some(ioapic) = &ioapic {
         ioapic.attach(&mut mmio_bus)?;
-        NmiStatus::attach(&mut port_bus)?;
+        NmiStatus::attach(&mut pio_bus)?;
     }
     let context = VcpuContext {
         guest: Arc::new(Guest {
@@ -195,7 +195,7 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
             )),
             plugin_threads: PluginThreads::new(),
         }),
-        port_bus: Arc::new(port_bus),
+        pio_bus: Arc::new(pio_bus),
         plugin: cfg.plugin.clone(),
     };
 

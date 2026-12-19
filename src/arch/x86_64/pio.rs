@@ -18,36 +18,74 @@
 use std::sync::{Arc, Mutex};
 
 use crate::arch::x86_64::layout::{ACPI_PM_PORT, COM1_PORT, I8042_COMMAND_PORT, RTC_PORT};
-use crate::devices::bus::{self, Bus};
+use crate::config::Stop;
+use crate::devices::bus;
 use crate::devices::legacy::acpi_pm::{PmRegisters, PM_REGISTERS_LEN};
 use crate::devices::legacy::i8042::I8042;
 use crate::devices::legacy::rtc_cmos::{RtcCmos, RTC_REGISTERS_LEN};
 use crate::devices::legacy::uart16550::{Uart16550, UART_REGISTERS_LEN};
 
-/// Returns the bus of an x86-64 guest's port I/O, with `uart` as COM1.
-///
-/// # Errors
-///
-/// Errors if two ranges overlap.
-pub(crate) fn port_bus(uart: &Arc<Mutex<Uart16550>>) -> Result<Bus, String> {
-    let mut ports = Bus::new();
-    ports.insert(
-        u64::from(COM1_PORT),
-        u64::from(UART_REGISTERS_LEN),
-        Arc::clone(uart) as Arc<dyn bus::Device>,
-    )?;
-    ports.insert(
-        u64::from(RTC_PORT),
-        u64::from(RTC_REGISTERS_LEN),
-        Arc::new(Mutex::new(RtcCmos::new())),
-    )?;
-    ports.insert(u64::from(I8042_COMMAND_PORT), 1, Arc::new(I8042))?;
-    ports.insert(
-        u64::from(ACPI_PM_PORT),
-        u64::from(PM_REGISTERS_LEN),
-        Arc::new(Mutex::new(PmRegisters::default())),
-    )?;
-    Ok(ports)
+/// The bus of an x86-64 guest's port I/O.
+pub(crate) struct Bus(bus::Bus);
+
+impl Bus {
+    /// Returns the bus with the legacy devices on their ports and `uart` as
+    /// COM1.
+    ///
+    /// # Errors
+    ///
+    /// Errors if two ranges overlap.
+    pub(crate) fn new(uart: &Arc<Mutex<Uart16550>>) -> Result<Self, String> {
+        let mut ports = Self(bus::Bus::new());
+        ports.insert(
+            COM1_PORT,
+            UART_REGISTERS_LEN,
+            Arc::clone(uart) as Arc<dyn bus::Device>,
+        )?;
+        ports.insert(
+            RTC_PORT,
+            RTC_REGISTERS_LEN,
+            Arc::new(Mutex::new(RtcCmos::new())),
+        )?;
+        ports.insert(I8042_COMMAND_PORT, 1, Arc::new(I8042))?;
+        ports.insert(
+            ACPI_PM_PORT,
+            PM_REGISTERS_LEN,
+            Arc::new(Mutex::new(PmRegisters::default())),
+        )?;
+        Ok(ports)
+    }
+
+    /// Puts `device` on the `len` ports from `port`.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the ports overlap a range already on the bus.
+    pub(crate) fn insert(
+        &mut self,
+        port: u16,
+        len: u16,
+        device: Arc<dyn bus::Device>,
+    ) -> Result<(), String> {
+        self.0.insert(u64::from(port), u64::from(len), device)
+    }
+
+    /// Fills `data` from the device on `port`.
+    ///
+    /// A port no device claims reads all ones, as an absent port does on a PC.
+    pub(crate) fn read(&self, port: u16, data: &mut [u8]) {
+        if self.0.read(u64::from(port), data).is_err() {
+            data.fill(0xff);
+        }
+    }
+
+    /// Writes `data` to the device on `port`.
+    ///
+    /// Returns the stop the write asks for, or `None` when it asks for none. A
+    /// write to a port no device claims is dropped.
+    pub(crate) fn write(&self, port: u16, data: &[u8]) -> Option<Stop> {
+        self.0.write(u64::from(port), data).unwrap_or(None)
+    }
 }
 
 #[cfg(test)]
@@ -55,22 +93,27 @@ mod pio_tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use super::*;
-    use crate::config::Stop;
     use crate::devices::bus::UnclaimedError;
     use crate::devices::irq;
     use crate::devices::legacy::acpi_pm::{PM1_CONTROL, SLP_EN, SLP_TYP_S5, SLP_TYP_SHIFT};
     use crate::devices::legacy::nmi_status::NmiStatus;
 
     /// Returns the byte a read of `port` gets.
-    fn read_byte(ports: &Bus, port: u16) -> u8 {
+    fn read_byte(ports: &bus::Bus, port: u16) -> u8 {
         let mut data = [0];
         ports.read(u64::from(port), &mut data).unwrap();
         data[0]
     }
 
-    /// Returns the bus with a COM1 of its own.
-    fn ports() -> Bus {
-        port_bus(&Arc::new(Mutex::new(Uart16550::new()))).unwrap()
+    /// Returns the [`bus::Bus`] inside a [`pio_bus`], which reports an
+    /// unclaimed port as an error.
+    fn ports() -> bus::Bus {
+        pio_bus().0
+    }
+
+    /// Returns the port I/O bus with a COM1 of its own.
+    fn pio_bus() -> Bus {
+        Bus::new(&Arc::new(Mutex::new(Uart16550::new()))).unwrap()
     }
 
     // A routing mistake that leaves 0x70 or 0x71 to the 0xff of an unclaimed
@@ -97,7 +140,7 @@ mod pio_tests {
         let line = Arc::new(EdgeCounter::default());
         let mut com1 = Uart16550::new();
         com1.connect_irq(Arc::clone(&line) as Arc<dyn irq::Line>);
-        let ports = port_bus(&Arc::new(Mutex::new(com1))).unwrap();
+        let ports = Bus::new(&Arc::new(Mutex::new(com1))).unwrap().0;
         const IER: u16 = COM1_PORT + 1;
         const IIR: u16 = COM1_PORT + 2;
 
@@ -181,8 +224,9 @@ mod pio_tests {
 
     #[test]
     fn nmi_status_port_answers_and_the_pic_ports_are_unclaimed() {
-        let mut ports = ports();
+        let mut ports = pio_bus();
         NmiStatus::attach(&mut ports).unwrap();
+        let ports = ports.0;
         ports.write(0x61, &[0xff]).unwrap();
         assert_eq!(
             read_byte(&ports, 0x61),
@@ -193,5 +237,22 @@ mod pio_tests {
         for port in [0x20, 0x21, 0xa0, 0xa1, 0x62] {
             assert!(ports.read(port, &mut data).is_err(), "port {port:#x}");
         }
+    }
+
+    #[test]
+    fn unclaimed_port_reads_all_ones_and_drops_a_write() {
+        let ports = pio_bus();
+        let mut data = [0; 2];
+        ports.read(0x60, &mut data);
+        assert_eq!(data, [0xff; 2]);
+        assert!(ports.write(0x60, &[0xfe]).is_none());
+    }
+
+    #[test]
+    fn write_returns_the_stop_its_device_asks_for() {
+        assert!(matches!(
+            pio_bus().write(I8042_COMMAND_PORT, &[0xfe]),
+            Some(Stop::SystemReset)
+        ));
     }
 }
