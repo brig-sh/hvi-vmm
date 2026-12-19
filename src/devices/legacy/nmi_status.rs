@@ -18,8 +18,9 @@
 use std::sync::Arc;
 
 use crate::arch::x86_64::layout::NMI_STATUS_PORT;
+use crate::arch::x86_64::pio;
 use crate::config::Stop;
-use crate::devices::bus::{self, Bus};
+use crate::devices::bus;
 
 /// The NMI status and control port of a PC, which reads
 /// [`NmiStatus::TIMER_OUT`] and ignores writes.
@@ -35,13 +36,13 @@ impl NmiStatus {
     /// it to rise after a countdown does not wait for good.
     const TIMER_OUT: u8 = 0x20;
 
-    /// Puts the port on `port_bus`.
+    /// Puts the port on `pio_bus`.
     ///
     /// # Errors
     ///
     /// Errors if the port overlaps a range already on the bus.
-    pub(crate) fn attach(port_bus: &mut Bus) -> Result<(), String> {
-        port_bus.insert(u64::from(NMI_STATUS_PORT), 1, Arc::new(Self))
+    pub(crate) fn attach(pio_bus: &mut pio::Bus) -> Result<(), String> {
+        pio_bus.insert(NMI_STATUS_PORT, 1, Arc::new(Self))
     }
 }
 

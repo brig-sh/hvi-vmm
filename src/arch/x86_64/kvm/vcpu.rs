@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use kvm_ioctls::{VcpuExit, VcpuFd};
 
+use crate::arch::x86_64::pio;
 use crate::config::Stop;
-use crate::devices::bus::Bus;
 use crate::hypervisor::guest::{Guest, SafepointVcpu};
 use crate::hypervisor::kvm::{run_vcpu, unhandled_exit, Kicker};
 use crate::hypervisor::vcpus::Outcome;
@@ -41,10 +41,10 @@ const MIN_NOTIFIED_PAUSE: Duration = Duration::from_secs(1);
 /// The state a vCPU thread needs beyond its own vCPU.
 #[derive(Clone)]
 pub(super) struct VcpuContext {
-    /// The guest's RAM, virtio devices and vCPUs.
+    /// The guest's RAM, MMIO devices and vCPUs.
     pub(super) guest: Arc<Guest<Kicker>>,
-    /// The devices the vCPU reaches through port I/O.
-    pub(super) port_bus: Arc<Bus>,
+    /// The devices a vCPU reaches through port I/O.
+    pub(super) pio_bus: Arc<pio::Bus>,
     /// The plugin, if the caller supplied one.
     pub(super) plugin: Option<Arc<dyn Plugin>>,
 }
@@ -78,17 +78,10 @@ pub(super) fn run_cpu(cpu_id: u32, vcpu: VcpuFd, kick_handle: VcpuFd, context: V
                         stderrln!("[trace] vcpu{cpu_id} IoIn {port:#x}");
                         n_exit += 1;
                     }
-                    // A port no device claims reads all ones, as an absent port
-                    // does on a PC.
-                    if context.port_bus.read(u64::from(port), data).is_err() {
-                        data.fill(0xff);
-                    }
+                    context.pio_bus.read(port, data);
                 }
                 VcpuExit::IoOut(port, data) => {
-                    let stop = context
-                        .port_bus
-                        .write(u64::from(port), data)
-                        .unwrap_or(None);
+                    let stop = context.pio_bus.write(port, data);
                     // A write that ends the run is traced past the first exits
                     // too.
                     if dbg && (n_exit < 80 || stop.is_some()) {

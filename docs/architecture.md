@@ -40,7 +40,8 @@ usual mistake:
 Porting to a new host backend means a new `arch/<arch>/<hypervisor>/` directory
 with `Kick`, `irq::Chip`, `irq::Line` and `irq::Trigger` implementations, a
 `Guest` built from them, and an exit loop that hands each decoded MMIO access to
-`Guest::read_mmio` or `Guest::write_mmio`. It also needs its `mod` line in
+`Guest::read_mmio` or `Guest::write_mmio`. An x86-64 backend also builds a
+`pio::Bus` and hands it each port access. It also needs its `mod` line in
 `arch/<arch>/mod.rs`, its `use ... as backend` line and its target in the build
 guard, both in `lib.rs`, and its dependencies in `Cargo.toml`. Porting to a new
 guest architecture is a much larger job.
