@@ -51,7 +51,7 @@
   <text x="40" y="440" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#1e40af">0x9_fc00   MP table (EBDA)</text>
   <text x="40" y="458" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#1e40af">0x2_0000   kernel command line</text>
   <text x="40" y="476" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#1e40af">0xc000     boot GDT</text>
-  <text x="40" y="494" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#1e40af">0x9000/a000/b000  PML4 / PDPT / PD</text>
+  <text x="40" y="494" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#1e40af">0x9000/a000/d000  PML4 / PDPT / PDs</text>
   <text x="40" y="512" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#1e40af">0x7000     boot_params (zero page)</text>
   <text x="40" y="530" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#1e40af">0x6ff0     boot stack   |   0x0  RAM_BASE</text>
 
