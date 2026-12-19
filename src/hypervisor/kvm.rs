@@ -324,17 +324,16 @@ pub(crate) fn run_guest<S: Clone + Send + 'static>(
     run_to_stop(guest, threads, failure, io_threads)
 }
 
-/// Runs vCPU `cpu` on the calling thread until the VM stops.
+/// Runs vCPU `cpu` on the calling thread until the VM stops, through
+/// [`Guest::run_vcpu`].
 ///
-/// Each pass clears the vCPU's `immediate_exit` byte, checks the running flag,
-/// parks at the quiesce checkpoint, lets `plugin` look at the guest from the
-/// boot vCPU, and then enters the guest once. The exits both KVM backends treat
-/// the same are serviced here: a PSCI system event is how the guest asked to
-/// stop, and an entry failure, an internal error and a `KVM_RUN` error are
-/// failures. Every other exit goes to `handle_exit`, which services it and
-/// returns `ControlFlow::Break` with the run's outcome to end the loop. A run a
-/// kick cut short reaches it as [`VcpuExit::Intr`]. A break reports its outcome
-/// through [`Vcpus::report`](crate::hypervisor::vcpus::Vcpus::report).
+/// Each pass clears the vCPU's `immediate_exit` byte before the running flag is
+/// read, and then enters the guest once. The exits both KVM backends treat the
+/// same are serviced here: a PSCI system event is how the guest asked to stop,
+/// and an entry failure, an internal error and a `KVM_RUN` error are failures.
+/// Every other exit goes to `handle_exit`, which services it and returns
+/// `ControlFlow::Break` with the run's outcome to end the loop. A run a kick
+/// cut short reaches it as [`VcpuExit::Intr`].
 pub(crate) fn run_vcpu(
     cpu: u32,
     mut vcpu: VcpuFd,
@@ -358,57 +357,48 @@ pub(crate) fn run_vcpu(
     });
     // Every KVM vCPU enters `KVM_RUN` at once. One the guest has not brought up
     // yet waits inside the run, where a kick reaches it.
-    guest.vcpus.mark_started(cpu);
-    // The plugin runs on vcpu0, between guest entries, because only this thread
-    // can read this vCPU's registers.
-    let plugin = plugin.filter(|_| cpu == 0);
-
-    loop {
-        // The byte is cleared before the running flag is read, so a kick that
-        // lands from here on ends the run below at once.
-        immediate_exit(&mut vcpu).store(0, Ordering::SeqCst);
-        if !guest.vcpus.is_running() {
-            break;
-        }
-        // Safe point for every vCPU: park here while vcpu0 lets a plugin look
-        // at the guest.
-        guest.pass_safepoint(&vcpu, plugin);
-        let run = vcpu.run();
-        ran.set(true);
-        let flow = match run {
-            Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {
-                // A run that a kick cut short has completed the MMIO exit
-                // before it and left `exit_reason` as it was. Linux 5.0 to 5.2
-                // on arm64 complete the exit again on the next run, and so do
-                // the stable series that took the same change back to 4.14.
-                // That skips one more guest instruction, so the reason is
-                // cleared here. x86 does not read the field when it enters the
-                // guest.
-                vcpu.get_kvm_run().exit_reason = KVM_EXIT_INTR;
-                handle_exit(VcpuExit::Intr)
+    guest.run_vcpu(
+        cpu,
+        &mut vcpu,
+        plugin,
+        |vcpu| immediate_exit(vcpu).store(0, Ordering::SeqCst),
+        |vcpu| {
+            let run = vcpu.run();
+            ran.set(true);
+            match run {
+                Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {
+                    // A run that a kick cut short has completed the MMIO exit
+                    // before it and left `exit_reason` as it was. Linux 5.0 to
+                    // 5.2 on arm64 complete the exit again on the next run, and
+                    // so do the stable series that took the same change back to
+                    // 4.14. That skips one more guest instruction, so the
+                    // reason is cleared here. x86 does not read the field when
+                    // it enters the guest.
+                    vcpu.get_kvm_run().exit_reason = KVM_EXIT_INTR;
+                    handle_exit(VcpuExit::Intr)
+                }
+                // PSCI `SYSTEM_RESET` or `SYSTEM_OFF`. An x86 guest raises
+                // none.
+                Ok(VcpuExit::SystemEvent(event, _)) => {
+                    ControlFlow::Break(Outcome::Stopped(if event == KVM_SYSTEM_EVENT_RESET {
+                        Stop::SystemReset
+                    } else {
+                        Stop::SystemOff
+                    }))
+                }
+                Ok(VcpuExit::FailEntry(reason, entry_cpu)) => ControlFlow::Break(Outcome::Failed(
+                    format!("vcpu{cpu}: KVM entry failed reason={reason:#x} cpu={entry_cpu}"),
+                )),
+                Ok(VcpuExit::InternalError) => {
+                    ControlFlow::Break(Outcome::Failed(format!("vcpu{cpu}: KVM internal error")))
+                }
+                Err(e) => {
+                    ControlFlow::Break(Outcome::Failed(format!("vcpu{cpu}: KVM_RUN error: {e}")))
+                }
+                Ok(exit) => handle_exit(exit),
             }
-            // PSCI `SYSTEM_RESET` or `SYSTEM_OFF`. An x86 guest raises none.
-            Ok(VcpuExit::SystemEvent(event, _)) => {
-                ControlFlow::Break(Outcome::Stopped(if event == KVM_SYSTEM_EVENT_RESET {
-                    Stop::SystemReset
-                } else {
-                    Stop::SystemOff
-                }))
-            }
-            Ok(VcpuExit::FailEntry(reason, entry_cpu)) => ControlFlow::Break(Outcome::Failed(
-                format!("vcpu{cpu}: KVM entry failed reason={reason:#x} cpu={entry_cpu}"),
-            )),
-            Ok(VcpuExit::InternalError) => {
-                ControlFlow::Break(Outcome::Failed(format!("vcpu{cpu}: KVM internal error")))
-            }
-            Err(e) => ControlFlow::Break(Outcome::Failed(format!("vcpu{cpu}: KVM_RUN error: {e}"))),
-            Ok(exit) => handle_exit(exit),
-        };
-        if let ControlFlow::Break(outcome) = flow {
-            guest.vcpus.report(outcome);
-            break;
-        }
-    }
+        },
+    );
 }
 
 /// Returns the failure that ends the run of vCPU `cpu`, for an exit its backend

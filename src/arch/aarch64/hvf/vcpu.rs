@@ -116,6 +116,7 @@ pub(super) fn run_cpu(cpu_id: u32, context: VcpuContext) {
         cpu_id,
         &mut shared,
         context.plugin.as_deref(),
+        |_| {},
         |vcpu| match vcpu.run() {
             Ok(()) => {
                 ran.set(true);

@@ -22,7 +22,6 @@
 //! gets at a safe point, where only the registers depend on the backend.
 
 use std::cell::Cell;
-#[cfg(target_os = "macos")]
 use std::ops::ControlFlow;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
@@ -33,9 +32,7 @@ use crate::devices::bus::{Bus, ReportLimiter};
 use crate::devices::virtio::block::VirtioBlk;
 use crate::devices::virtio::net::VirtioNet;
 use crate::events::Ledger;
-#[cfg(target_os = "macos")]
-use crate::hypervisor::vcpus::Outcome;
-use crate::hypervisor::vcpus::{Kick, Vcpus};
+use crate::hypervisor::vcpus::{Kick, Outcome, Vcpus};
 use crate::memory::{GuestRam, SharedRam};
 use crate::plugin::{CpuHandle, GuestArch, IoSink, Plugin, RamRegion, RegsView, VmHandle};
 use crate::teardown::{StopToken, STOP_TIMEOUT};
@@ -244,11 +241,16 @@ impl<K: Kick> Guest<K> {
 
     /// Runs vCPU `cpu` on the calling thread until the VM stops.
     ///
-    /// It marks the vCPU started. Each pass then checks the running flag,
-    /// passes the safe point, where `plugin` looks at the guest from the boot
-    /// vCPU, and calls `step`. `step` enters the guest once and serves the
-    /// exit. It returns `ControlFlow::Break` with the run's outcome to end the
-    /// loop, and the loop reports that outcome through [`Vcpus::report`].
+    /// It marks the vCPU started. Each pass then calls `rearm`, checks the
+    /// running flag, passes the safe point, where `plugin` looks at the guest
+    /// from the boot vCPU, and calls `step`. `step` enters the guest once and
+    /// serves the exit. It returns `ControlFlow::Break` with the run's outcome
+    /// to end the loop, and the loop reports that outcome through
+    /// [`Vcpus::report`].
+    ///
+    /// `rearm` resets what a kick sets to end a run, for a hypervisor that
+    /// keeps such state. It runs before the running flag is read, so a kick
+    /// from then on ends the pass's run at once.
     ///
     /// The plugin runs on vcpu0 only, between guest entries, because only the
     /// vCPU's own thread can read its registers. A panic in the loop unwinds to
@@ -256,17 +258,18 @@ impl<K: Kick> Guest<K> {
     // The loop is compiled with the backend's step and what the step calls,
     // which run at every guest exit.
     #[inline]
-    #[cfg(target_os = "macos")]
     pub(crate) fn run_vcpu<V: SafepointVcpu>(
         &self,
         cpu: u32,
         vcpu: &mut V,
         plugin: Option<&dyn Plugin>,
+        mut rearm: impl FnMut(&mut V),
         mut step: impl FnMut(&mut V) -> ControlFlow<Outcome>,
     ) {
         self.vcpus.mark_started(cpu);
         let plugin = plugin.filter(|_| cpu == 0);
         loop {
+            rearm(vcpu);
             if !self.vcpus.is_running() {
                 break;
             }
