@@ -190,7 +190,6 @@ logs a redistributor region that does not match the table:
 | i8042 status and reset command | PIO `0x64` |
 | ACPI PM1 event, PM1 control and reset registers | PIO `0x600` / `0x604` / `0x606`, SCI on GSI 23 |
 | IOAPIC / LAPIC | `0xfec0_0000` / `0xfee0_0000` |
-| 8259 PIC pair, with the split irqchip | PIO `0x20` / `0xa0`, read 0 |
 | NMI status port, with the split irqchip | PIO `0x61`, reads `0x20` |
 | RAM, high half | `0x1_0000_0000` upward |
 
@@ -324,8 +323,9 @@ APIC timer in that mode and skips calibrating it at boot.
 With the split irqchip, the default, the guest has no PIT and no PIC, so it
 depends on the TSC-deadline mode. Linux leaves the PIT unused when kvm-clock
 gives it the TSC frequency, KVM's CPUID offers ARAT and the TSC-deadline bit is
-set (`apic_needs_pit` in Linux 6.18). The 8259's ports read 0, so Linux's probe
-finds no PIC and every interrupt goes through the IOAPIC.
+set (`apic_needs_pit` in Linux 6.18). No device claims the 8259's ports, which
+read all ones as an absent port does on a PC, so Linux's probe finds no PIC and
+every interrupt goes through the IOAPIC.
 [guest-images.md](guest-images.md#building-your-own) lists the kernel options
 this needs.
 
