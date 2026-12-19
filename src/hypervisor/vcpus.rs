@@ -349,11 +349,12 @@ impl<K: Kick> Vcpus<K> {
     /// panicked. Each holds an [`ExitGuard`] for its whole run, so every way
     /// out of it, a panic included, reports the exit and wakes the loop in
     /// [`run_to_stop`](crate::run::run_to_stop). A panic that leaves `run` is
-    /// reported first, as that vCPU's failure with its message. A failed spawn
-    /// stops the VM and spawns no further thread. The threads spawned before it
-    /// are returned beside the error, so the caller can join them. `per_vcpu`
-    /// must yield one item per vCPU. When it does not, the VM is stopped and no
-    /// thread is spawned.
+    /// reported first, as that vCPU's failure with its message and the detail
+    /// [`report_on_panic`] gave for it, such as where the guest was. A failed
+    /// spawn stops the VM and spawns no further thread. The threads spawned
+    /// before it are returned beside the error, so the caller can join
+    /// them. `per_vcpu` must yield one item per vCPU. When it does not, the
+    /// VM is stopped and no thread is spawned.
     pub(crate) fn spawn<T, I>(
         self: &Arc<Self>,
         per_vcpu: I,
@@ -395,8 +396,12 @@ impl<K: Kick> Vcpus<K> {
                     let unwound =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(id, item)));
                     if let Err(payload) = unwound {
+                        let detail = UNWOUND_DETAIL
+                            .take()
+                            .map(|detail| format!("; {detail}"))
+                            .unwrap_or_default();
                         exit.vcpus.report(Outcome::Failed(format!(
-                            "vcpu{id}: panicked ({})",
+                            "vcpu{id}: panicked ({}){detail}",
                             crate::panic_message(payload.as_ref())
                         )));
                     }
@@ -540,6 +545,10 @@ thread_local! {
     /// The detail the calling thread's vCPU loop gives for a panic report,
     /// until the guard from [`report_on_panic`] drops.
     static PANIC_DETAIL: RefCell<Option<PanicDetail>> = const { RefCell::new(None) };
+
+    /// The detail the guard from [`report_on_panic`] read as a panic unwound
+    /// past it, for [`Vcpus::spawn`] to report.
+    static UNWOUND_DETAIL: Cell<Option<String>> = const { Cell::new(None) };
 }
 
 /// Makes `detail` part of the report of a panic on the calling thread, until
@@ -562,12 +571,23 @@ pub(crate) fn panic_detail() -> Option<String> {
 
 /// A guard that keeps a vCPU's detail in the report of a panic on its thread
 /// until it drops.
+///
+/// A drop while a panic unwinds reads the detail one last time, while what it
+/// reads still exists, and keeps it for [`Vcpus::spawn`]'s report.
 #[must_use]
 pub(crate) struct PanicDetailGuard(std::marker::PhantomData<*const ()>);
 
 impl Drop for PanicDetailGuard {
     fn drop(&mut self) {
-        let _ = PANIC_DETAIL.try_with(|slot| slot.borrow_mut().take());
+        let detail = PANIC_DETAIL
+            .try_with(|slot| slot.borrow_mut().take())
+            .ok()
+            .flatten();
+        if std::thread::panicking() {
+            if let Some(text) = detail.and_then(|detail| detail()) {
+                let _ = UNWOUND_DETAIL.try_with(|slot| slot.set(Some(text)));
+            }
+        }
     }
 }
 
@@ -863,6 +883,23 @@ mod tests {
         assert!(matches!(
             vcpus.outcome(),
             Outcome::Failed(text) if text == "vcpu0: panicked (the vCPU loop panicked)"
+        ));
+    }
+
+    #[test]
+    fn spawned_thread_that_panics_reports_its_detail() {
+        let vcpus = Arc::new(test_vcpus(1, CountingKicker::default()));
+        let (threads, spawned) = vcpus.spawn([()], |_, ()| {
+            let _detail = report_on_panic(|| Some("pc 0x1000".to_owned()));
+            panic!("the vCPU loop panicked")
+        });
+        spawned.unwrap();
+        threads
+            .join_timeout(&vcpus, Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(
+            vcpus.outcome(),
+            Outcome::Failed(text) if text == "vcpu0: panicked (the vCPU loop panicked); pc 0x1000"
         ));
     }
 

@@ -22,6 +22,8 @@
 //! gets at a safe point, where only the registers depend on the backend.
 
 use std::cell::Cell;
+#[cfg(target_os = "macos")]
+use std::ops::ControlFlow;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +33,8 @@ use crate::devices::bus::{Bus, ReportLimiter};
 use crate::devices::virtio::block::VirtioBlk;
 use crate::devices::virtio::net::VirtioNet;
 use crate::events::Ledger;
+#[cfg(target_os = "macos")]
+use crate::hypervisor::vcpus::Outcome;
 use crate::hypervisor::vcpus::{Kick, Vcpus};
 use crate::memory::{GuestRam, SharedRam};
 use crate::plugin::{CpuHandle, GuestArch, IoSink, Plugin, RamRegion, RegsView, VmHandle};
@@ -237,6 +241,42 @@ impl<K: Kick> Guest<K> {
             vcpu.notify_guest_paused(cpu.paused_time());
         }
     }
+
+    /// Runs vCPU `cpu` on the calling thread until the VM stops.
+    ///
+    /// It marks the vCPU started. Each pass then checks the running flag,
+    /// passes the safe point, where `plugin` looks at the guest from the boot
+    /// vCPU, and calls `step`. `step` enters the guest once and serves the
+    /// exit. It returns `ControlFlow::Break` with the run's outcome to end the
+    /// loop, and the loop reports that outcome through [`Vcpus::report`].
+    ///
+    /// The plugin runs on vcpu0 only, between guest entries, because only the
+    /// vCPU's own thread can read its registers. A panic in the loop unwinds to
+    /// [`Vcpus::spawn`], which reports it.
+    // The loop is compiled with the backend's step and what the step calls,
+    // which run at every guest exit.
+    #[inline]
+    #[cfg(target_os = "macos")]
+    pub(crate) fn run_vcpu<V: SafepointVcpu>(
+        &self,
+        cpu: u32,
+        vcpu: &mut V,
+        plugin: Option<&dyn Plugin>,
+        mut step: impl FnMut(&mut V) -> ControlFlow<Outcome>,
+    ) {
+        self.vcpus.mark_started(cpu);
+        let plugin = plugin.filter(|_| cpu == 0);
+        loop {
+            if !self.vcpus.is_running() {
+                break;
+            }
+            self.pass_safepoint(&*vcpu, plugin);
+            if let ControlFlow::Break(outcome) = step(vcpu) {
+                self.vcpus.report(outcome);
+                break;
+            }
+        }
+    }
 }
 
 impl<K: Kick + 'static> Guest<K> {
@@ -343,6 +383,16 @@ pub(crate) trait SafepointVcpu {
     /// Does nothing on a backend that has no way to notify it, or for a time
     /// too short to look like a lockup.
     fn notify_guest_paused(&self, _paused_for: Duration) {}
+}
+
+impl<V: SafepointVcpu + ?Sized> SafepointVcpu for &V {
+    fn regs(&self) -> RegsView {
+        (**self).regs()
+    }
+
+    fn notify_guest_paused(&self, paused_for: Duration) {
+        (**self).notify_guest_paused(paused_for);
+    }
 }
 
 /// The [`CpuHandle`] over the boot vCPU at a safe point.

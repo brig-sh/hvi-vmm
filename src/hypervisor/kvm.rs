@@ -633,7 +633,14 @@ mod stop_tests {
             "the boot vCPU never reached the plugin"
         );
         let error = outcome.expect_err("boot reported a stop for a panic");
-        assert_eq!(error, "vcpu0: panicked (plugin failure under test)");
+        // Nothing follows the panic but where the guest was. The report leaves
+        // that out when the secondary holds the kicker's table as the panic
+        // unwinds.
+        let detail = error
+            .strip_prefix("vcpu0: panicked (plugin failure under test)")
+            .unwrap_or_else(|| panic!("{error}"));
+        let pc = detail.strip_prefix("; pc 0x").unwrap_or(detail);
+        assert!(pc.chars().all(|c| c.is_ascii_hexdigit()), "{error}");
     }
 
     // A secondary's `KVM_RUN` fails while the boot vCPU is in a guest that

@@ -263,10 +263,9 @@ program counter and, once the vCPU has run, its last exit.
 
 In a binary that unwinds, the other vCPUs are kicked, the quiesce is released so
 no vCPU stays parked, and `boot` returns an error that names the thread. A panic
-that leaves a vCPU thread is caught where the thread starts, and its message
-goes in the error. The macOS backend catches it at the loop instead, to add the
-last exit and the program counter. [embedding.md](embedding.md#panics) has what
-each strategy asks of the binary.
+that leaves a vCPU thread is caught where the thread starts. Its message goes in
+the error, with the program counter and the last exit the backend's loop gave.
+[embedding.md](embedding.md#panics) has what each strategy asks of the binary.
 
 Under hvi's own binary, a panic in `on_attach`, or on a thread it started before
 the VMM has written `vmm.start`, writes no `vmm.stop` record. The process
