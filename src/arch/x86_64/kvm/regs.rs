@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The long-mode state the boot vCPU of an x86-64 guest enters with on KVM:
-//! the shared [`BootRegisters`] in KVM's register format.
+//! The shared [`BootRegisters`] of an x86-64 guest, in KVM's register format.
 
 use kvm_bindings::{kvm_dtable, kvm_segment};
 use kvm_ioctls::VcpuFd;
@@ -53,6 +52,10 @@ impl From<DescriptorTable> for kvm_dtable {
 }
 
 /// Sets the BSP into 64-bit long mode with `registers`.
+///
+/// # Errors
+///
+/// Errors when KVM refuses to get or set the vCPU's registers.
 pub(super) fn load_boot_registers(
     vcpu: &VcpuFd,
     registers: &BootRegisters,

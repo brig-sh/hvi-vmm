@@ -12,25 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The boot GDT of an x86-64 guest: its descriptors and selectors.
+//! The boot GDT of an x86-64 guest, its descriptors and its selectors.
 
 use crate::arch::x86_64::layout::GDT_ADDR;
 use crate::memory::GuestRam;
 
-/// The limit of the boot GDT: a null, a code and a data descriptor.
+/// The limit of the boot GDT, which holds a null, a code and a data descriptor.
 pub(crate) const LIMIT: u16 = 3 * 8 - 1;
 /// The selector of the boot GDT's 64-bit code segment.
 pub(crate) const CODE_SELECTOR: u16 = 0x08;
 /// The selector of the boot GDT's data segment.
 pub(crate) const DATA_SELECTOR: u16 = 0x10;
-/// The boot GDT's 64-bit code descriptor: present, code, long mode, 4 KiB
-/// granularity.
+/// The boot GDT's 64-bit code descriptor, present and with 4 KiB granularity.
 pub(crate) const CODE_DESCRIPTOR: u64 = 0x00af_9b00_0000_ffff;
-/// The boot GDT's data descriptor: present, data, 32-bit, 4 KiB granularity.
+/// The boot GDT's 32-bit data descriptor, present and with 4 KiB granularity.
 pub(crate) const DATA_DESCRIPTOR: u64 = 0x00cf_9300_0000_ffff;
 
-/// Writes the boot GDT, with a null entry and the code and data entries the
-/// boot vCPU's segment registers match.
+/// Writes the boot GDT into `ram`, with a null entry and the code and data
+/// entries the boot vCPU's segment registers match.
+///
+/// # Errors
+///
+/// Errors when the table misses guest RAM.
 pub(crate) fn write(ram: &GuestRam) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ram.write_u64(GDT_ADDR, 0)?;
     ram.write_u64(GDT_ADDR + u64::from(CODE_SELECTOR), CODE_DESCRIPTOR)?;

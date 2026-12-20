@@ -16,10 +16,9 @@
 //! whatever the hypervisor.
 //!
 //! [`BootRegisters`] holds the segments of the boot GDT, the GDT register, the
-//! control registers, EFER and the general registers the boot protocol sets.
-//! Each backend converts it to its own register format. A [`Segment`] is read
-//! from the descriptor `gdt` writes, so the registers and the table cannot
-//! disagree.
+//! control registers, EFER and the general registers the boot protocol sets. A
+//! [`Segment`] is read from the descriptor `gdt` writes, so the registers
+//! always match the table.
 
 use crate::arch::x86_64::gdt;
 use crate::arch::x86_64::layout::{BOOT_STACK, GDT_ADDR, PML4_ADDR};
@@ -36,8 +35,7 @@ const CR4_PAE: u64 = 1 << 5; // physical address extension
 const EFER_LME: u64 = 1 << 8; // long mode enable
 const EFER_LMA: u64 = 1 << 10; // long mode active
 
-/// A segment register, with the fields of the GDT descriptor it is loaded
-/// from.
+/// A segment register, with the fields of the GDT descriptor it is loaded from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Segment {
     /// The base address.
@@ -98,7 +96,7 @@ pub(crate) struct DescriptorTable {
 pub(crate) struct BootRegisters {
     /// CS, the boot GDT's 64-bit code segment.
     pub(crate) cs: Segment,
-    /// DS, and ES, FS, GS and SS: the boot GDT's data segment.
+    /// The boot GDT's data segment, for DS, ES, FS, GS and SS.
     pub(crate) ds: Segment,
     /// The GDT register, which points at the boot GDT.
     pub(crate) gdt: DescriptorTable,
@@ -123,8 +121,8 @@ pub(crate) struct BootRegisters {
 }
 
 impl BootRegisters {
-    /// Returns the entry at `rip` with `zero_page` in RSI, on the boot GDT,
-    /// the identity page tables and the boot stack.
+    /// Returns the registers of an entry at `rip` with `zero_page` in RSI, on
+    /// the boot GDT, the identity page tables and the boot stack.
     pub(crate) fn new(rip: u64, zero_page: u64) -> Self {
         Self {
             cs: Segment::from_descriptor(gdt::CODE_SELECTOR, gdt::CODE_DESCRIPTOR),

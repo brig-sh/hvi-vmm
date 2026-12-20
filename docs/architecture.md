@@ -61,8 +61,8 @@ flowchart TB
         end
         subgraph shared["Shared core"]
             direction LR
-            arch_["arch/aarch64: loader / layout / fdt<br/>arch/x86_64: loader / layout / mptable / acpi"]
-            dev["devices/virtio: mmio / queue / block / net / tap<br/>vsock / fs<br/>devices/legacy: pl011 / uart16550 / rtc_cmos / rtc_pl031 / acpi_pm"]
+            arch_["arch/aarch64: loader / layout / fdt<br/>arch/x86_64: loader / layout / mptable / acpi<br/>boot / paging / gdt / regs / pio"]
+            dev["devices/virtio: mmio / queue / block / net / tap<br/>vsock / fs<br/>devices/legacy: pl011 / uart16550 / rtc_cmos / rtc_pl031 / acpi_pm / ioapic / nmi_status"]
             obs["plugin: the seam<br/>plugin::builtin · events ledger"]
             vm["hypervisor: vcpus / guest / kvm / quiesce"]
             rt["run: spawn / stop / supervisor<br/>io_threads · signal<br/>terminal: filter / raw / input"]
@@ -325,9 +325,9 @@ APIC timer in that mode and skips calibrating it at boot.
 With the split irqchip, the default, the guest has no PIT and no PIC, so it
 depends on the TSC-deadline mode. Linux leaves the PIT unused when kvm-clock
 gives it the TSC frequency, KVM's CPUID offers ARAT and the TSC-deadline bit is
-set (`apic_needs_pit` in Linux 6.18). No device claims the 8259's ports, which
-read all ones as an absent port does on a PC, so Linux's probe finds no PIC and
-every interrupt goes through the IOAPIC.
+set (`apic_needs_pit` in Linux 6.18). No device claims the 8259's ports, so they
+read all ones, as an absent port does on a PC. Linux's probe then finds no PIC,
+and every interrupt goes through the IOAPIC.
 [guest-images.md](guest-images.md#building-your-own) lists the kernel options
 this needs.
 
@@ -810,9 +810,9 @@ how it works.
 | CLI and configuration | `main.rs`, `config.rs`, `limits.rs` |
 | Backends | `arch/aarch64/hvf/`, `arch/aarch64/kvm/`, `arch/x86_64/kvm/`, `arch/aarch64/smoke.rs` |
 | arm64 guest support | `arch/aarch64/`: `loader.rs`, `layout.rs`, `fdt.rs`, `esr.rs`, `psci.rs` |
-| x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs` |
+| x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs`, `boot.rs`, `paging.rs`, `gdt.rs`, `regs.rs`, `pio.rs` |
 | Guest memory | `memory/`: `guest.rs`, `shared.rs`, `region.rs`, `io.rs` |
-| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/builtin/device.rs`, `fs/builtin/server/`, `fs/builtin/budget.rs`, `fs/builtin/export.rs`, `fs/builtin/queues.rs`, `fs/builtin/worker.rs`, `fs/config_space.rs`, `fs/vhost_user/connection.rs`, `fs/vhost_user/device.rs`, `fs/vhost_user/export.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
+| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/builtin/device.rs`, `fs/builtin/server/`, `fs/builtin/budget.rs`, `fs/builtin/export.rs`, `fs/builtin/queues.rs`, `fs/builtin/worker.rs`, `fs/config_space.rs`, `fs/vhost_user/connection.rs`, `fs/vhost_user/device.rs`, `fs/vhost_user/export.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`, `ioapic.rs`, `nmi_status.rs`; `devices/irq.rs` |
 | Host terminal | `terminal/`: `filter.rs`, `raw.rs`, `input.rs` |
 | Confinement | `sandbox/seatbelt.rs` (macOS), `sandbox/seccomp/` (Linux): `mod.rs`, `allowlists.rs`, `selftest.rs` |
 | Extension and observation | `plugin/mod.rs`, `plugin/api.rs`, `hypervisor/guest.rs`, `plugin/builtin.rs`, `events.rs`, `examples/watch_guest.rs` |

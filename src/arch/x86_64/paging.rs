@@ -18,21 +18,27 @@
 use crate::arch::x86_64::layout::{PDPT_ADDR, PD_ADDR, PD_COUNT, PML4_ADDR};
 use crate::memory::GuestRam;
 
-/// The entry maps a page or points at a table.
+/// The present bit of an entry, set when it maps a page or points at a table.
 const PRESENT: u64 = 1 << 0;
-/// Writes through the entry are allowed.
+/// The writable bit of an entry, set when writes through it are allowed.
 const WRITABLE: u64 = 1 << 1;
-/// The entry of a page directory maps a 2 MiB page.
+/// The page-size bit of a page directory entry, set when it maps a 2 MiB page.
 const LARGE_PAGE: u64 = 1 << 7;
+/// The size of a table.
 const TABLE_SIZE: u64 = 0x1000;
+/// The number of entries in a table.
 const ENTRIES_PER_TABLE: u64 = 512;
 
 /// Identity-maps the first 4 GiB with 2 MiB pages, which every long-mode CPU
 /// has.
 ///
-/// `PML4[0]` points at the PDPT, `PDPT[0..4]` at one page directory each, and
-/// every directory entry is a page. They cover RAM, the virtio MMIO hole and
-/// the APIC region.
+/// `PML4[0]` points at the PDPT, and each of `PDPT[0..4]` points at one page
+/// directory. Every directory entry maps a page. The pages cover RAM, the
+/// virtio MMIO hole and the APIC region.
+///
+/// # Errors
+///
+/// Errors when a table misses guest RAM.
 pub(crate) fn write_identity_map(
     ram: &GuestRam,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -53,11 +59,14 @@ mod tests {
     use super::*;
     use crate::arch::x86_64::layout::{HIGH_MEM_START, IOAPIC_ADDR, LAPIC_ADDR, VIRTIO_MMIO_BASE};
 
-    const TABLE_ADDR: u64 = 0x000f_ffff_ffff_f000;
+    /// The bits of an entry that hold a physical address.
+    const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
     /// Returns the physical address the boot tables in `ram` map `addr` to and
-    /// the size of the page that maps it, walking from the PML4 as a CPU does,
-    /// or `None` where an entry is not present.
+    /// the size of the page that maps it, or `None` when an entry is not
+    /// present.
+    ///
+    /// The walk starts at the PML4, as a CPU's does.
     fn translate(ram: &GuestRam, addr: u64) -> Option<(u64, u64)> {
         let index = |shift: u32| (addr >> shift) & 0x1ff;
         let mut table = PML4_ADDR;
@@ -68,10 +77,10 @@ mod tests {
             }
             match page {
                 Some(size) if entry & LARGE_PAGE != 0 => {
-                    let base = entry & TABLE_ADDR & !(size - 1);
+                    let base = entry & ADDRESS & !(size - 1);
                     return Some((base | (addr & (size - 1)), size));
                 }
-                _ => table = entry & TABLE_ADDR,
+                _ => table = entry & ADDRESS,
             }
         }
         None
