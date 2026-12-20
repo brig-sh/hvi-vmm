@@ -39,6 +39,7 @@ use crate::arch::x86_64::loader::{splice_kernel_args, LoadedKernel};
 use crate::arch::x86_64::mptable;
 use crate::arch::x86_64::paging::write_boot_page_tables;
 use crate::arch::x86_64::pio::port_bus;
+use crate::arch::x86_64::regs::BootRegisters;
 use crate::config::{BootConfig, IrqChip, Stop};
 use crate::devices::irq;
 use crate::devices::legacy::nmi_status::NmiStatus;
@@ -174,13 +175,13 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     // What the guest gets depends on the host's KVM, so the trace prints leaf 1
     // and KVM's feature leaf.
     if trace {
-        for entry in cpuid.as_slice() {
-            if entry.function == 1 || entry.function == 0x4000_0001 {
+        for registers in cpuid.as_slice() {
+            if registers.function == 1 || registers.function == 0x4000_0001 {
                 stderrln!(
                     "[trace] CPUID {:#x}: eax={:#010x} ecx={:#010x}",
-                    entry.function,
-                    entry.eax,
-                    entry.ecx
+                    registers.function,
+                    registers.eax,
+                    registers.ecx
                 );
             }
         }
@@ -191,7 +192,10 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
         let vcpu = vm.create_vcpu(u64::from(id))?;
         vcpu.set_cpuid2(&cpuid)?;
         if id == 0 {
-            setup_long_mode(&vcpu, kernel.entry, kernel.zero_page_addr)?;
+            setup_long_mode(
+                &vcpu,
+                &BootRegisters::new(kernel.entry, kernel.zero_page_addr),
+            )?;
         }
         kick_handles.push(kick_handle(&vm, &vcpu)?);
         vcpus.push(vcpu);
