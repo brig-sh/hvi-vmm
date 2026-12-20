@@ -30,6 +30,8 @@ mod region;
 mod shared;
 
 pub use guest::{GuestRam, GuestRamView};
+#[cfg(test)]
+pub(crate) use io::tests::file_with;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) use io::IOV_MAX;
 pub(crate) use io::{read_vectored_at_volatile, write_vectored_at_volatile};

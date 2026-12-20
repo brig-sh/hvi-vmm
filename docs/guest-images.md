@@ -42,7 +42,8 @@ ls /boot/vmlinuz-*
 ```
 
 Debian and Ubuntu ship a `bzImage` at `/boot/vmlinuz-*`. Pass it directly. The
-`vmlinux` from a kernel build tree also boots.
+`vmlinux` from a kernel build tree also boots. hvi reads only the segments it
+loads, so a `vmlinux` with debug information boots as fast as a stripped one.
 
 ### Building your own
 

@@ -146,6 +146,7 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     if let (Some(addr), Some(initramfs)) = (kernel.initrd_addr, &cfg.initramfs) {
         ram.write(addr, initramfs)?;
     }
+    cfg.release_images();
     // The in-kernel IOAPIC's virtio triggers hold a level-triggered line, and
     // both tables tell the guest so.
     let virtio = acpi::virtio_devices(devices.records(), mode == IrqChip::Kernel);

@@ -1,7 +1,7 @@
 # Embedding hvi
 
 hvi is a library as well as a command. The `hvi` binary is a thin CLI over it:
-it parses flags, reads the kernel, and hands a `BootConfig` to the active
+it parses flags, opens the kernel, and hands a `BootConfig` to the active
 backend. Everything of substance is in the library.
 
 This page is the path from running the CLI to linking the VMM. For attaching a
@@ -98,10 +98,10 @@ fails with "the image is open elsewhere" while it lives.
 ## A minimal caller
 
 ```rust
-use hvi::config::BootConfig;
+use hvi::config::{BootConfig, KernelImage};
 
 let cfg = BootConfig {
-    kernel: std::fs::read("Image")?,
+    kernel: KernelImage::open("Image")?,
     initramfs: Some(std::fs::read("initramfs.cpio")?),
     mem_bytes: 1024 << 20,
     cmdline: String::from("earlycon console=ttyAMA0 panic=-1"),
@@ -142,8 +142,8 @@ cargo build --release --example watch_guest
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `kernel` | `Vec<u8>` | The image bytes. arm64 `Image`, x86-64 `bzImage` or uncompressed `vmlinux`, matching the target. |
-| `initramfs` | `Option<Vec<u8>>` | Bytes, not a path. |
+| `kernel` | `KernelImage` | arm64 `Image`, x86-64 `bzImage` or uncompressed `vmlinux`, matching the target. `KernelImage::open(path)` keeps a regular file open, and the loader reads what it places straight into guest RAM. It reads a pipe or a device into memory. `KernelImage::try_from(file)` does the same for a file the embedder opened. A `Vec<u8>` converts with `.into()`. The boot closes the file, or frees the bytes, once the kernel is in guest RAM. |
+| `initramfs` | `Option<Vec<u8>>` | Bytes, not a path. The boot frees them once they are in guest RAM. |
 | `mem_bytes` | `u64` | Guest RAM. |
 | `cmdline` | `String` | The backend appends what its own devices need. |
 | `disks` | `Vec<DiskConfig>` | virtio-blk disks, in guest order. `DiskConfig::rw(path)`, `DiskConfig::ro(path)` or `DiskConfig::parse(spec)`. A disk without a `serial` answers `disk<N>` for its index `N`. |
