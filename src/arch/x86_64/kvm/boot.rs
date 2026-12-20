@@ -29,7 +29,7 @@ use kvm_ioctls::{Cap, Kvm};
 use super::cpuid::guest_cpuid;
 use super::ioapic::{IoApic, KernelIoApic};
 use super::regs::setup_long_mode;
-use super::vcpu::{port_bus, run_cpu, VcpuContext};
+use super::vcpu::{run_cpu, VcpuContext};
 use crate::arch::x86_64::acpi;
 use crate::arch::x86_64::gdt::write_boot_gdt;
 use crate::arch::x86_64::layout::{
@@ -38,6 +38,7 @@ use crate::arch::x86_64::layout::{
 use crate::arch::x86_64::loader::{splice_kernel_args, LoadedKernel};
 use crate::arch::x86_64::mptable;
 use crate::arch::x86_64::paging::write_boot_page_tables;
+use crate::arch::x86_64::pio::port_bus;
 use crate::config::{BootConfig, IrqChip, Stop};
 use crate::devices::irq;
 use crate::devices::legacy::uart16550::Uart16550;
