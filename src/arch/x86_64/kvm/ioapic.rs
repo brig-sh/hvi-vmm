@@ -358,7 +358,7 @@ mod kvm_tests {
     use crate::memory::GuestRam;
 
     /// The offset of the register select register, IOREGSEL.
-    const SELECT: u64 = 0x00;
+    const REGISTER_SELECT: u64 = 0x00;
     /// The offset of the register window, IOWIN.
     const WINDOW: u64 = 0x10;
     /// The index of the first redirection table register, entry 0's low half.
@@ -469,9 +469,9 @@ mod kvm_tests {
         // Physical destination 0, the vCPU's APIC id, then the vector,
         // unmasked, fixed and edge-triggered.
         let low = REDIRECTION_TABLE + 2 * GSI as u8;
-        ioapic.write(SELECT, &[low + 1]);
+        ioapic.write(REGISTER_SELECT, &[low + 1]);
         ioapic.write(WINDOW, &0u32.to_le_bytes());
-        ioapic.write(SELECT, &[low]);
+        ioapic.write(REGISTER_SELECT, &[low]);
         ioapic.write(WINDOW, &u32::from(VECTOR).to_le_bytes());
         ioapic.trigger(GSI).unwrap().trigger().unwrap();
 

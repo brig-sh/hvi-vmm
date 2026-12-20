@@ -18,10 +18,13 @@
 use crate::arch::x86_64::layout::{PDPT_ADDR, PD_ADDR, PD_COUNT, PML4_ADDR};
 use crate::memory::GuestRam;
 
-// Page-table entry bits.
-const PDE64_PRESENT_RW_PS: u64 = 0x83; // present | writable | page-size (2 MiB)
-const PDE64_PRESENT_RW: u64 = 0x03; // present | writable (table)
-const PAGE_SIZE: u64 = 0x1000;
+/// The entry maps a page or points at a table.
+const PRESENT: u64 = 1 << 0;
+/// Writes through the entry are allowed.
+const WRITABLE: u64 = 1 << 1;
+/// The entry of a page directory maps a 2 MiB page.
+const LARGE_PAGE: u64 = 1 << 7;
+const TABLE_SIZE: u64 = 0x1000;
 const ENTRIES_PER_TABLE: u64 = 512;
 
 /// Identity-maps the first 4 GiB with 2 MiB pages, which every long-mode CPU
@@ -30,16 +33,16 @@ const ENTRIES_PER_TABLE: u64 = 512;
 /// `PML4[0]` points at the PDPT, `PDPT[0..4]` at one page directory each, and
 /// every directory entry is a page. They cover RAM, the virtio MMIO hole and
 /// the APIC region.
-pub(crate) fn write_boot_page_tables(
+pub(crate) fn write_identity_map(
     ram: &GuestRam,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    ram.write_u64(PML4_ADDR, PDPT_ADDR | PDE64_PRESENT_RW)?;
+    ram.write_u64(PML4_ADDR, PDPT_ADDR | PRESENT | WRITABLE)?;
     for gib in 0..PD_COUNT {
-        let pd = PD_ADDR + gib * PAGE_SIZE;
-        ram.write_u64(PDPT_ADDR + gib * 8, pd | PDE64_PRESENT_RW)?;
+        let pd = PD_ADDR + gib * TABLE_SIZE;
+        ram.write_u64(PDPT_ADDR + gib * 8, pd | PRESENT | WRITABLE)?;
         for entry in 0..ENTRIES_PER_TABLE {
             let page = (gib << 30) | (entry << 21);
-            ram.write_u64(pd + entry * 8, page | PDE64_PRESENT_RW_PS)?;
+            ram.write_u64(pd + entry * 8, page | PRESENT | WRITABLE | LARGE_PAGE)?;
         }
     }
     Ok(())
@@ -50,8 +53,6 @@ mod tests {
     use super::*;
     use crate::arch::x86_64::layout::{HIGH_MEM_START, IOAPIC_ADDR, LAPIC_ADDR, VIRTIO_MMIO_BASE};
 
-    const PRESENT: u64 = 1 << 0;
-    const PAGE_SIZE_BIT: u64 = 1 << 7;
     const TABLE_ADDR: u64 = 0x000f_ffff_ffff_f000;
 
     /// Returns the physical address the boot tables in `ram` map `addr` to and
@@ -66,7 +67,7 @@ mod tests {
                 return None;
             }
             match page {
-                Some(size) if entry & PAGE_SIZE_BIT != 0 => {
+                Some(size) if entry & LARGE_PAGE != 0 => {
                     let base = entry & TABLE_ADDR & !(size - 1);
                     return Some((base | (addr & (size - 1)), size));
                 }
@@ -79,7 +80,7 @@ mod tests {
     #[test]
     fn boot_page_tables_map_the_first_4_gib_onto_itself_in_2_mib_pages() {
         let ram = GuestRam::from_ranges(&[(0, 2 << 20)]);
-        write_boot_page_tables(&ram).unwrap();
+        write_identity_map(&ram).unwrap();
 
         for addr in [
             0,

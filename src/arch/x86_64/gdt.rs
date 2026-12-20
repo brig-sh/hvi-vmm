@@ -31,9 +31,7 @@ pub(crate) const DATA_DESCRIPTOR: u64 = 0x00cf_9300_0000_ffff;
 
 /// Writes the boot GDT, with a null entry and the code and data entries the
 /// boot vCPU's segment registers match.
-pub(crate) fn write_boot_gdt(
-    ram: &GuestRam,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn write(ram: &GuestRam) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ram.write_u64(GDT_ADDR, 0)?;
     ram.write_u64(GDT_ADDR + u64::from(CODE_SELECTOR), CODE_DESCRIPTOR)?;
     ram.write_u64(GDT_ADDR + u64::from(DATA_SELECTOR), DATA_DESCRIPTOR)?;

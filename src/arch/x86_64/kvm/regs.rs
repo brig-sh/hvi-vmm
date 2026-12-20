@@ -53,7 +53,7 @@ impl From<DescriptorTable> for kvm_dtable {
 }
 
 /// Sets the BSP into 64-bit long mode with `registers`.
-pub(super) fn setup_long_mode(
+pub(super) fn load_boot_registers(
     vcpu: &VcpuFd,
     registers: &BootRegisters,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
