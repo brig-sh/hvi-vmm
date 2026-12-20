@@ -36,10 +36,10 @@
 //! `HVI_X86_TRACE=1` for exit and register tracing.
 //!
 //! `boot` builds the VM, its RAM, devices and vCPUs, and runs it. `vcpu` runs
-//! each vCPU thread and routes its exits to the devices. `ioapic` holds the two
-//! IOAPICs the devices' lines and triggers can be on. `regs` holds the
-//! long-mode state the boot vCPU enters with, and `cpuid` the CPUID every vCPU
-//! gets.
+//! each vCPU thread and routes its exits to the devices. `ioapic` holds KVM's
+//! in-kernel IOAPIC and the KVM routing of the IOAPIC hvi serves. `regs` loads
+//! the long-mode entry into the boot vCPU, and `cpuid` holds the CPUID every
+//! vCPU gets.
 
 mod boot;
 mod cpuid;
