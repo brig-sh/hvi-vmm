@@ -16,8 +16,13 @@
 //! hypervisor backend.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use vm_memory::bitmap::BitmapSlice;
+use vm_memory::{ReadVolatile, VolatileMemoryError, VolatileSlice};
 
 /// Access granted to a host directory exported through virtio-fs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,9 +656,203 @@ pub fn check_disks(disks: &[DiskConfig]) -> Result<(), String> {
     Ok(())
 }
 
+/// A kernel image for [`BootConfig::kernel`], an open file or bytes in memory.
+///
+/// The loader reads the parts of a file it places straight into guest RAM. A
+/// `vmlinux` carries sections it does not load, and those are never read.
+pub enum KernelImage {
+    /// An open image file, read from its start. The loader seeks in it, so
+    /// it must be a regular file.
+    File(File),
+    /// The image bytes.
+    Bytes(Vec<u8>),
+}
+
+impl KernelImage {
+    /// Opens the image at `path`.
+    ///
+    /// A regular file stays open, and the loader reads from it. The loader
+    /// seeks in the image, so a pipe, a FIFO or a device is read into memory
+    /// here.
+    ///
+    /// # Errors
+    ///
+    /// Errors when `path` cannot be opened or read. A directory fails here
+    /// with `EISDIR`.
+    // The path is the operator's and no part of it comes from a guest; see
+    // clippy.toml.
+    #[allow(clippy::disallowed_methods)]
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::try_from(File::open(path)?)
+    }
+
+    /// Returns the size of the image in bytes.
+    ///
+    /// A file's size is the offset of its end, which is what `linux-loader`
+    /// copies up to.
+    ///
+    /// # Errors
+    ///
+    /// Errors when the file cannot seek.
+    pub fn size(&self) -> io::Result<u64> {
+        match self {
+            Self::File(file) => {
+                let mut file: &File = file;
+                file.seek(SeekFrom::End(0))
+            }
+            Self::Bytes(bytes) => Ok(bytes.len() as u64),
+        }
+    }
+
+    /// Returns the first `len` bytes of the image, or the whole image when it
+    /// is shorter.
+    ///
+    /// # Errors
+    ///
+    /// Errors when the file cannot be read.
+    pub(crate) fn head(&self, len: usize) -> io::Result<Vec<u8>> {
+        let mut reader = self.reader();
+        reader.rewind()?;
+        let mut head = Vec::with_capacity(len);
+        reader.take(len as u64).read_to_end(&mut head)?;
+        Ok(head)
+    }
+
+    /// Returns a reader over the image for `linux-loader`.
+    ///
+    /// A file's readers share its offset, and `linux-loader` seeks before it
+    /// reads.
+    pub(crate) fn reader(&self) -> KernelReader<'_> {
+        match self {
+            Self::File(file) => KernelReader::File(file),
+            Self::Bytes(bytes) => KernelReader::Bytes(Cursor::new(bytes)),
+        }
+    }
+}
+
+impl From<Vec<u8>> for KernelImage {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+/// Keeps a regular file open, and reads anything else into memory, as
+/// [`KernelImage::open`] does.
+///
+/// # Errors
+///
+/// Errors when the file's metadata or contents cannot be read. A directory
+/// fails with `EISDIR`.
+impl TryFrom<File> for KernelImage {
+    type Error = io::Error;
+
+    fn try_from(mut file: File) -> io::Result<Self> {
+        if file.metadata()?.is_file() {
+            return Ok(Self::File(file));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Self::Bytes(bytes))
+    }
+}
+
+impl fmt::Debug for KernelImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(file) => f.debug_tuple("File").field(file).finish(),
+            Self::Bytes(bytes) => write!(f, "Bytes({} bytes)", bytes.len()),
+        }
+    }
+}
+
+/// A reader over a [`KernelImage`], with the volatile reads `linux-loader`
+/// uses to fill guest RAM.
+pub(crate) enum KernelReader<'a> {
+    /// Reads the file with `read(2)`, so the bytes land in guest RAM directly.
+    File(&'a File),
+    /// Copies from the bytes.
+    Bytes(Cursor<&'a [u8]>),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes this thread's kernel readers returned, for the tests that
+    /// check what a load reads.
+    static KERNEL_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Adds `n` to this thread's count of kernel bytes read.
+#[cfg(test)]
+fn count_read(n: usize) {
+    KERNEL_BYTES_READ.with(|c| c.set(c.get() + n as u64));
+}
+
+/// Does nothing outside the tests.
+#[cfg(not(test))]
+fn count_read(_: usize) {}
+
+/// Returns this thread's count of kernel bytes read and resets it.
+#[cfg(test)]
+pub(crate) fn take_kernel_bytes_read() -> u64 {
+    KERNEL_BYTES_READ.with(|c| c.replace(0))
+}
+
+impl Read for KernelReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = match self {
+            Self::File(file) => file.read(buf),
+            Self::Bytes(bytes) => bytes.read(buf),
+        }?;
+        count_read(n);
+        Ok(n)
+    }
+}
+
+impl Seek for KernelReader<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::File(file) => file.seek(pos),
+            Self::Bytes(bytes) => bytes.seek(pos),
+        }
+    }
+}
+
+impl ReadVolatile for KernelReader<'_> {
+    fn read_volatile<B: BitmapSlice>(
+        &mut self,
+        buf: &mut VolatileSlice<B>,
+    ) -> Result<usize, VolatileMemoryError> {
+        let file = match self {
+            Self::File(file) => file,
+            Self::Bytes(bytes) => {
+                let n = bytes.read_volatile(buf)?;
+                count_read(n);
+                return Ok(n);
+            }
+        };
+        // `linux-loader` takes a short count as the end of the image, and a
+        // file on FUSE or NFS can return one before its end.
+        let mut filled = 0;
+        while filled < buf.len() {
+            match file.read_volatile(&mut buf.offset(filled)?) {
+                Ok(0) => break,
+                Ok(n) => {
+                    count_read(n);
+                    filled += n;
+                }
+                Err(VolatileMemoryError::IOError(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(filled)
+    }
+}
+
 /// Inputs for a boot, which [`boot`](crate::boot) takes.
 pub struct BootConfig {
-    pub kernel: Vec<u8>,
+    /// The arm64 `Image`, or the x86-64 `bzImage` or `vmlinux`, that matches
+    /// the target.
+    pub kernel: KernelImage,
     pub initramfs: Option<Vec<u8>>,
     pub mem_bytes: u64,
     pub cmdline: String,
@@ -754,6 +953,16 @@ impl BootConfig {
     #[must_use]
     pub fn open_file_limit(&self) -> usize {
         self.max_open_files.unwrap_or(DEFAULT_MAX_OPEN_FILES)
+    }
+
+    /// Drops the kernel and the initramfs once a backend has placed them in
+    /// guest RAM.
+    ///
+    /// A kernel file closes here, so its descriptor is not open inside the
+    /// sandbox for the run.
+    pub(crate) fn release_images(&mut self) {
+        self.kernel = KernelImage::Bytes(Vec::new());
+        self.initramfs = None;
     }
 
     /// Refuses an open-file limit that cannot hold what hvi reserves for
@@ -906,7 +1115,7 @@ impl BootConfig {
     /// for a test to fill in.
     pub(crate) fn with_no_devices(vcpus: u32) -> Self {
         Self {
-            kernel: Vec::new(),
+            kernel: Vec::new().into(),
             initramfs: None,
             mem_bytes: 128 << 20,
             cmdline: String::new(),
@@ -927,6 +1136,14 @@ impl BootConfig {
             sandbox: false,
             stop: None,
         }
+    }
+}
+
+#[cfg(test)]
+impl KernelImage {
+    /// Returns `bytes` as an open file whose path is already removed.
+    pub(crate) fn temp_file(bytes: &[u8]) -> Self {
+        Self::File(crate::memory::file_with(bytes))
     }
 }
 
@@ -1010,7 +1227,7 @@ impl std::error::Error for BootError {
 mod tests {
     use super::{
         check_disks, check_export_overlap, check_fs, disk_serial, BootConfig, BootError,
-        CachePolicy, DiskConfig, FsConfig, FsShare, FsSpec, IrqChip, ShareMode,
+        CachePolicy, DiskConfig, FsConfig, FsShare, FsSpec, IrqChip, KernelImage, ShareMode,
     };
     use crate::hypervisor::vcpus::Outcome;
     use std::path::{Path, PathBuf};
@@ -1675,6 +1892,133 @@ mod tests {
             ..BootConfig::with_no_devices(1)
         };
         assert_eq!(cfg.check().unwrap_err(), "--irqchip kernel: x86-64 only");
+    }
+
+    /// Returns a 1000-byte pattern for the image tests.
+    fn image_bytes() -> Vec<u8> {
+        (0..1000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn file_image_reads_as_its_bytes() {
+        let bytes = image_bytes();
+        for image in [
+            KernelImage::temp_file(&bytes),
+            KernelImage::from(bytes.clone()),
+        ] {
+            assert_eq!(image.size().unwrap(), 1000, "{image:?}");
+            assert_eq!(image.head(16).unwrap(), bytes[..16], "{image:?}");
+            assert_eq!(image.head(4096).unwrap(), bytes, "shorter than asked");
+        }
+    }
+
+    // `linux-loader` seeks to each segment and reads it with `read_volatile`.
+    #[test]
+    fn file_reader_seeks_and_reads_into_volatile_memory() {
+        use std::io::{Seek, SeekFrom};
+        use vm_memory::{ReadVolatile, VolatileSlice};
+        let bytes = image_bytes();
+        for image in [
+            KernelImage::temp_file(&bytes),
+            KernelImage::from(bytes.clone()),
+        ] {
+            let mut reader = image.reader();
+            reader.seek(SeekFrom::Start(100)).unwrap();
+            let mut buf = vec![0u8; 300];
+            reader
+                .read_exact_volatile(&mut VolatileSlice::from(&mut buf[..]))
+                .unwrap();
+            assert_eq!(buf, bytes[100..400], "{image:?}");
+            // `head` starts from the beginning wherever a reader left off.
+            assert_eq!(image.head(4).unwrap(), bytes[..4], "{image:?}");
+        }
+    }
+
+    // A short count from the file is not the end of the image. A socket
+    // returns what has arrived, so the second half comes in a second read.
+    #[test]
+    fn file_reader_fills_the_slice_across_short_reads() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use vm_memory::{ReadVolatile, VolatileSlice};
+        let bytes = image_bytes();
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        let image = KernelImage::File(std::fs::File::from(OwnedFd::from(rx)));
+        let (first, second) = bytes.split_at(400);
+        tx.write_all(first).unwrap();
+        let second = second.to_vec();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx.write_all(&second).unwrap();
+        });
+        let mut buf = vec![0u8; 2000];
+        let n = image
+            .reader()
+            .read_volatile(&mut VolatileSlice::from(&mut buf[..]))
+            .unwrap();
+        writer.join().unwrap();
+        assert_eq!(n, bytes.len(), "reads to the end of the stream");
+        assert_eq!(buf[..n], bytes);
+    }
+
+    // An embedder can hand over a file `open` never saw, and the loader
+    // cannot seek in a socket.
+    #[test]
+    fn try_from_reads_a_socket_into_memory() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let bytes = image_bytes();
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        tx.write_all(&bytes).unwrap();
+        drop(tx);
+        let image = KernelImage::try_from(std::fs::File::from(OwnedFd::from(rx))).unwrap();
+        assert!(matches!(image, KernelImage::Bytes(_)), "{image:?}");
+        assert_eq!(image.head(4096).unwrap(), bytes);
+    }
+
+    // The loader seeks in the image, and a FIFO cannot seek.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn open_reads_a_fifo_into_memory() {
+        let bytes = image_bytes();
+        let path = std::env::temp_dir().join(format!("hvi-kernel-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let writer = std::thread::spawn({
+            let (path, bytes) = (path.clone(), bytes.clone());
+            move || std::fs::write(path, bytes).unwrap()
+        });
+        let image = KernelImage::open(&path).unwrap();
+        writer.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(image, KernelImage::Bytes(_)), "{image:?}");
+        assert_eq!(image.size().unwrap(), 1000);
+        assert_eq!(image.head(4096).unwrap(), bytes);
+    }
+
+    #[test]
+    fn open_keeps_a_regular_file_open() {
+        let bytes = image_bytes();
+        let path = std::env::temp_dir().join(format!("hvi-kernel-reg-{}", std::process::id()));
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(&path, &bytes).unwrap();
+        let image = KernelImage::open(&path).unwrap();
+        #[allow(clippy::disallowed_methods)]
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(image, KernelImage::File(_)), "{image:?}");
+        assert_eq!(image.head(4096).unwrap(), bytes);
+    }
+
+    // A directory opens for reading, so `open` has to refuse it itself, before
+    // a boot builds the VM.
+    #[test]
+    fn open_refuses_a_directory() {
+        let err = KernelImage::open(std::env::temp_dir()).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EISDIR), "{err}");
     }
 
     #[cfg(target_arch = "x86_64")]

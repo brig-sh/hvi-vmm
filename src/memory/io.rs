@@ -141,14 +141,14 @@ fn vectored(
 // files.
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::memory::GuestRam;
 
     const BASE: u64 = 0x1000_0000;
 
     /// Returns a file of its own holding `contents`, unlinked at once.
-    fn file_with(contents: &[u8]) -> File {
+    pub(crate) fn file_with(contents: &[u8]) -> File {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);

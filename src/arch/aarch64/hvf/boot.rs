@@ -130,6 +130,7 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
         cmdline: &cfg.cmdline,
     }
     .load(ram.memory(), cfg.mem_bytes, &gic, num_cpus, &fdt_devices)?;
+    cfg.release_images();
 
     let Devices {
         mmio_bus,
