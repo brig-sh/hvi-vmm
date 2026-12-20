@@ -12,70 +12,107 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The long-mode state the boot vCPU of an x86-64 guest enters with: the
-//! segment and control registers that point at the boot tables.
+//! The long-mode state the boot vCPU of an x86-64 guest enters with on KVM:
+//! the shared [`BootRegisters`] in KVM's register format.
 
 use kvm_bindings::{kvm_dtable, kvm_segment};
 use kvm_ioctls::VcpuFd;
 
-use crate::arch::x86_64::layout::{BOOT_STACK, GDT_ADDR, PML4_ADDR};
+use crate::arch::x86_64::regs::{BootRegisters, DescriptorTable, Segment};
 
-// Long-mode control-register values.
-const CR0_PE_PG: u64 = 0x8005_0033; // PE|MP|ET|NE|WP|AM|PG
-const CR4_PAE: u64 = 0x0000_0020; // PAE
-const EFER_LME_LMA: u64 = 0x0000_0500; // LME|LMA
-
-/// Returns a flat segment for `KVM_SET_SREGS`, with base 0 and a 4 GiB limit.
-fn seg(selector: u16, code: bool) -> kvm_segment {
-    kvm_segment {
-        base: 0,
-        limit: 0xf_ffff,
-        selector,
-        type_: if code { 0b1011 } else { 0b0011 }, // exec/read vs read/write, accessed
-        present: 1,
-        dpl: 0,
-        db: u8::from(!code), // data=1, 64-bit code=0
-        s: 1,
-        l: u8::from(code), // 64-bit code segment
-        g: 1,
-        avl: 0,
-        unusable: 0,
-        padding: 0,
+impl From<Segment> for kvm_segment {
+    /// Returns the segment for `KVM_SET_SREGS`, with its 20-bit limit, as KVM
+    /// takes it.
+    fn from(segment: Segment) -> Self {
+        Self {
+            base: segment.base,
+            limit: segment.limit,
+            selector: segment.selector,
+            type_: segment.type_,
+            present: u8::from(segment.present),
+            dpl: segment.dpl,
+            db: u8::from(segment.db),
+            s: u8::from(segment.s),
+            l: u8::from(segment.l),
+            g: u8::from(segment.g),
+            avl: u8::from(segment.avl),
+            unusable: 0,
+            padding: 0,
+        }
     }
 }
 
-/// Sets the BSP into 64-bit long mode with `rip=entry`, `rsi=zero_page`.
+impl From<DescriptorTable> for kvm_dtable {
+    fn from(table: DescriptorTable) -> Self {
+        Self {
+            base: table.base,
+            limit: table.limit,
+            padding: [0; 3],
+        }
+    }
+}
+
+/// Sets the BSP into 64-bit long mode with `registers`.
 pub(super) fn setup_long_mode(
     vcpu: &VcpuFd,
-    entry: u64,
-    zero_page: u64,
+    registers: &BootRegisters,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut sregs = vcpu.get_sregs()?;
-    let cs = seg(0x08, true);
-    let ds = seg(0x10, false);
+    let cs = kvm_segment::from(registers.cs);
+    let ds = kvm_segment::from(registers.ds);
     sregs.cs = cs;
     sregs.ds = ds;
     sregs.es = ds;
     sregs.fs = ds;
     sregs.gs = ds;
     sregs.ss = ds;
-    sregs.gdt = kvm_dtable {
-        base: GDT_ADDR,
-        limit: 3 * 8 - 1,
-        padding: [0; 3],
-    };
-    sregs.cr3 = PML4_ADDR;
-    sregs.cr0 = CR0_PE_PG;
-    sregs.cr4 = CR4_PAE;
-    sregs.efer = EFER_LME_LMA;
+    sregs.gdt = registers.gdt.into();
+    sregs.cr3 = registers.cr3;
+    sregs.cr0 = registers.cr0;
+    sregs.cr4 = registers.cr4;
+    sregs.efer = registers.efer;
     vcpu.set_sregs(&sregs)?;
 
     let mut regs = vcpu.get_regs()?;
-    regs.rip = entry;
-    regs.rsi = zero_page; // boot_params
-    regs.rsp = BOOT_STACK;
-    regs.rbp = BOOT_STACK;
-    regs.rflags = 0x2; // reserved bit set
+    regs.rip = registers.rip;
+    regs.rsi = registers.rsi; // boot_params
+    regs.rsp = registers.rsp;
+    regs.rbp = registers.rbp;
+    regs.rflags = registers.rflags;
     vcpu.set_regs(&regs)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns the flat code or data segment of selector `selector`, in KVM's
+    /// format, with every field written out.
+    fn flat_segment(selector: u16, code: bool) -> kvm_segment {
+        kvm_segment {
+            base: 0,
+            limit: 0xf_ffff,
+            selector,
+            type_: if code { 0b1011 } else { 0b0011 },
+            present: 1,
+            dpl: 0,
+            db: u8::from(!code),
+            s: 1,
+            l: u8::from(code),
+            g: 1,
+            avl: 0,
+            unusable: 0,
+            padding: 0,
+        }
+    }
+
+    #[test]
+    fn entry_converts_to_flat_kvm_segments() {
+        let registers = BootRegisters::new(0x0100_0200, 0x7000);
+        assert_eq!(kvm_segment::from(registers.cs), flat_segment(0x08, true));
+        assert_eq!(kvm_segment::from(registers.ds), flat_segment(0x10, false));
+        let gdt = kvm_dtable::from(registers.gdt);
+        assert_eq!((gdt.base, gdt.limit, gdt.padding), (0xc000, 23, [0; 3]));
+    }
 }

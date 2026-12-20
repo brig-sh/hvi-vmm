@@ -19,14 +19,16 @@
 //! address map. `mptable` describes the CPUs to a guest booted without ACPI.
 //! `acpi` builds the ACPI tables, which describe the CPUs to a guest with ACPI
 //! and give it its power-off and reset. `paging` and `gdt` write the page
-//! tables and the GDT the boot vCPU enters long mode on, and `pio` builds the
-//! bus of the legacy devices on port I/O. `kvm` runs the guest on Linux.
+//! tables and the GDT the boot vCPU enters long mode on, `regs` holds the
+//! registers it enters with, and `pio` the bus of the legacy devices on port
+//! I/O. `kvm` runs the guest on Linux.
 
 pub(crate) mod gdt;
 pub mod layout;
 pub mod loader;
 pub(crate) mod paging;
 pub(crate) mod pio;
+pub(crate) mod regs;
 
 /// The most vCPUs an x86-64 guest can have.
 ///
