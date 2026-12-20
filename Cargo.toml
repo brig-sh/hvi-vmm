@@ -71,6 +71,11 @@ vm-superio = "0.8.2"
 # (`arch::aarch64::fdt`).
 vm-fdt = "0.3.0"
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+# The ACPI tables an x86-64 guest powers off and resets through
+# (`arch::x86_64::acpi`).
+acpi_tables = "0.2.1"
+
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 applevisor = "1.0.0"
 # Raw Hypervisor.framework entry points. Needed for hv_vm_map on a host pointer
@@ -90,8 +95,6 @@ kvm-ioctls = "0.25"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
 # See the aarch64 section above.
 seccompiler = "0.5"
-# The ACPI tables an x86-64 guest powers off and resets through.
-acpi_tables = "0.2.1"
 
 # virtio-fs on Linux is served out of process by virtiofsd, so what the VMM
 # needs is the frontend half of vhost-user: the handshake, the memory table and

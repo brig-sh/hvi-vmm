@@ -20,12 +20,18 @@
 //! `acpi` builds the ACPI tables, which describe the CPUs to a guest with ACPI
 //! and give it its power-off and reset. `paging` and `gdt` write the page
 //! tables and the GDT the boot vCPU enters long mode on, `regs` holds the
-//! registers it enters with, and `pio` the bus of the legacy devices on port
-//! I/O. `kvm` runs the guest on Linux.
+//! registers it enters with, `boot` the boot steps every backend takes, and
+//! `pio` the bus of the legacy devices on port I/O. `kvm` runs the guest on
+//! Linux.
 
+pub mod acpi;
+pub(crate) mod boot;
 pub(crate) mod gdt;
+#[cfg(target_os = "linux")]
+pub(crate) mod kvm;
 pub mod layout;
 pub mod loader;
+pub mod mptable;
 pub(crate) mod paging;
 pub(crate) mod pio;
 pub(crate) mod regs;
@@ -36,10 +42,3 @@ pub(crate) mod regs;
 /// up, and the IOAPIC the id after the last vCPU's. With 254 vCPUs the IOAPIC
 /// takes 254, and 255, the broadcast id, stays unused.
 pub const MAX_VCPUS: u32 = 254;
-
-#[cfg(target_os = "linux")]
-pub mod acpi;
-#[cfg(target_os = "linux")]
-pub(crate) mod kvm;
-#[cfg(target_os = "linux")]
-pub mod mptable;
