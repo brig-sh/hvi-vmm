@@ -23,12 +23,10 @@
 use std::error::Error;
 
 use crate::arch::x86_64::acpi::TriggerMode;
-use crate::arch::x86_64::gdt::write_boot_gdt;
 use crate::arch::x86_64::layout::{ACPI_ADDR, MPTABLE_ADDR};
 use crate::arch::x86_64::loader::{splice_kernel_args, LoadedKernel};
-use crate::arch::x86_64::paging::write_boot_page_tables;
 use crate::arch::x86_64::regs::BootRegisters;
-use crate::arch::x86_64::{acpi, mptable};
+use crate::arch::x86_64::{acpi, gdt, mptable, paging};
 use crate::config::BootConfig;
 use crate::devices::manager::DeviceRecord;
 use crate::memory::GuestRam;
@@ -67,8 +65,8 @@ pub(crate) fn load_guest(
         .collect();
     ram.write(MPTABLE_ADDR, &mptable::build(num_cpus, &level_lines))?;
     ram.write(ACPI_ADDR, &acpi::build(num_cpus, &virtio))?;
-    write_boot_page_tables(ram)?;
-    write_boot_gdt(ram)?;
+    paging::write_identity_map(ram)?;
+    gdt::write(ram)?;
     let registers = BootRegisters::new(kernel.entry, kernel.zero_page_addr);
     Ok((kernel, registers))
 }

@@ -28,7 +28,7 @@ use kvm_ioctls::{Cap, Kvm};
 
 use super::cpuid::guest_cpuid;
 use super::ioapic::{KernelIoApic, SplitIoApic};
-use super::regs::setup_long_mode;
+use super::regs::load_boot_registers;
 use super::vcpu::{run_cpu, VcpuContext};
 use crate::arch::x86_64::acpi::TriggerMode;
 use crate::arch::x86_64::boot::load_guest;
@@ -157,7 +157,7 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
         let vcpu = vm.create_vcpu(u64::from(id))?;
         vcpu.set_cpuid2(&cpuid)?;
         if id == 0 {
-            setup_long_mode(&vcpu, &registers)?;
+            load_boot_registers(&vcpu, &registers)?;
         }
         kick_handles.push(kick_handle(&vm, &vcpu)?);
         vcpus.push(vcpu);

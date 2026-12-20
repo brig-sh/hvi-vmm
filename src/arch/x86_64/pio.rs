@@ -89,7 +89,7 @@ impl Bus {
 }
 
 #[cfg(test)]
-mod pio_tests {
+mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use super::*;

@@ -53,7 +53,7 @@ use crate::LOG_PREFIX;
 const INPUTS: usize = IOAPIC_INPUTS as usize;
 
 /// The offset of the register select register, IOREGSEL.
-const SELECT: u64 = 0x00;
+const REGISTER_SELECT: u64 = 0x00;
 /// The offset of the register window, IOWIN.
 const WINDOW: u64 = 0x10;
 /// The length of an [`IoApic`]'s range, the one KVM's in-kernel IOAPIC claims.
@@ -68,7 +68,7 @@ const ARBITRATION: u8 = 0x02;
 /// The index of the first redirection table register, entry 0's low half.
 const REDIRECTION_TABLE: u8 = 0x10;
 /// The version the version register reports, an 82093AA's.
-const VERSION_ID: u32 = 0x11;
+const VERSION_VALUE: u32 = 0x11;
 
 /// How the hypervisor delivers an [`IoApic`]'s inputs.
 pub(crate) trait MsiRouting: Send + Sync {
@@ -120,13 +120,13 @@ impl Msi {
     /// The redirection hint bit of the address.
     const REDIRECTION_HINT: u32 = 1 << 3;
     /// The destination mode bit of the address, set for logical.
-    pub(crate) const LOGICAL: u32 = 1 << 2;
+    pub(crate) const DESTINATION_MODE: u32 = 1 << 2;
     /// The shift of the delivery mode field in the data.
     pub(crate) const DELIVERY_MODE_SHIFT: u32 = 8;
     /// The level bit of the data, set to assert a level-triggered interrupt.
-    const ASSERT: u32 = 1 << 14;
+    const LEVEL: u32 = 1 << 14;
     /// The trigger mode bit of the data, set for level.
-    const LEVEL: u32 = 1 << 15;
+    const TRIGGER_MODE: u32 = 1 << 15;
 }
 
 /// A redirection entry of an IOAPIC, in the 82093AA's 64-bit layout.
@@ -138,20 +138,20 @@ impl Entry {
     const VECTOR: u64 = 0xff;
     /// The shift of the delivery mode field.
     const DELIVERY_MODE_SHIFT: u32 = 8;
-    /// The delivery mode field, shifted down.
-    const DELIVERY_MODE: u64 = 0b111;
+    /// The delivery mode field.
+    const DELIVERY_MODE: u64 = 0b111 << Self::DELIVERY_MODE_SHIFT;
     /// The fixed delivery mode.
-    const FIXED: u64 = 0b000;
+    const DELIVERY_MODE_FIXED: u64 = 0b000;
     /// The lowest priority delivery mode.
-    const LOWEST_PRIORITY: u64 = 0b001;
+    const DELIVERY_MODE_LOWEST_PRIORITY: u64 = 0b001;
     /// The destination mode bit, set for logical.
-    const LOGICAL: u64 = 1 << 11;
+    const DESTINATION_MODE: u64 = 1 << 11;
     /// The delivery status bit, which the guest cannot write.
     const DELIVERY_STATUS: u64 = 1 << 12;
     /// The remote IRR bit, which the guest cannot write.
     const REMOTE_IRR: u64 = 1 << 14;
     /// The trigger mode bit, set for level.
-    const LEVEL: u64 = 1 << 15;
+    const TRIGGER_MODE: u64 = 1 << 15;
     /// The mask bit.
     const MASK: u64 = 1 << 16;
     /// The shift of the destination field.
@@ -203,23 +203,25 @@ impl Entry {
     /// polarity are not part of the MSI.
     fn msi(self) -> Option<Msi> {
         let vector = self.0 & Self::VECTOR;
-        let delivery_mode = (self.0 >> Self::DELIVERY_MODE_SHIFT) & Self::DELIVERY_MODE;
-        if !matches!(delivery_mode, Self::FIXED | Self::LOWEST_PRIORITY)
-            || vector < Self::FIRST_VECTOR
+        let delivery_mode = (self.0 & Self::DELIVERY_MODE) >> Self::DELIVERY_MODE_SHIFT;
+        if !matches!(
+            delivery_mode,
+            Self::DELIVERY_MODE_FIXED | Self::DELIVERY_MODE_LOWEST_PRIORITY
+        ) || vector < Self::FIRST_VECTOR
         {
             return None;
         }
         let destination = (self.0 >> Self::DESTINATION_SHIFT) as u32;
         let mut address = Msi::ADDRESS | (destination << Msi::DESTINATION_SHIFT);
-        if delivery_mode == Self::LOWEST_PRIORITY {
+        if delivery_mode == Self::DELIVERY_MODE_LOWEST_PRIORITY {
             address |= Msi::REDIRECTION_HINT;
         }
-        if self.0 & Self::LOGICAL != 0 {
-            address |= Msi::LOGICAL;
+        if self.0 & Self::DESTINATION_MODE != 0 {
+            address |= Msi::DESTINATION_MODE;
         }
         let mut data = vector as u32 | ((delivery_mode as u32) << Msi::DELIVERY_MODE_SHIFT);
-        if self.0 & Self::LEVEL != 0 {
-            data |= Msi::LEVEL | Msi::ASSERT;
+        if self.0 & Self::TRIGGER_MODE != 0 {
+            data |= Msi::TRIGGER_MODE | Msi::LEVEL;
         }
         Some(Msi { address, data })
     }
@@ -260,7 +262,7 @@ impl Registers {
     fn read_window(&self) -> u32 {
         match self.select {
             ID | ARBITRATION => u32::from(self.id) << 24,
-            VERSION => ((INPUTS as u32 - 1) << 16) | VERSION_ID,
+            VERSION => ((INPUTS as u32 - 1) << 16) | VERSION_VALUE,
             _ => self
                 .selected_entry()
                 .map_or(u32::MAX, |(input, high)| self.entries[input].half(high)),
@@ -424,7 +426,7 @@ impl<R: MsiRouting> bus::Device for IoApic<R> {
     fn read(&self, offset: u64, data: &mut [u8]) {
         let registers = self.registers.lock().unwrap();
         let value = match offset {
-            SELECT => u32::from(registers.select),
+            REGISTER_SELECT => u32::from(registers.select),
             WINDOW => registers.read_window(),
             _ => 0,
         };
@@ -442,7 +444,7 @@ impl<R: MsiRouting> bus::Device for IoApic<R> {
         let value = u32::from_le_bytes(bytes);
         let mut registers = self.registers.lock().unwrap();
         match offset {
-            SELECT => registers.select = value as u8,
+            REGISTER_SELECT => registers.select = value as u8,
             WINDOW => self.write_window(&mut registers, value),
             _ => {}
         }
@@ -628,13 +630,13 @@ mod tests {
 
     /// Writes register `index` through the window.
     fn write_register(ioapic: &IoApic<Routing>, index: u8, value: u32) {
-        ioapic.write(SELECT, &[index]);
+        ioapic.write(REGISTER_SELECT, &[index]);
         ioapic.write(WINDOW, &value.to_le_bytes());
     }
 
     /// Returns register `index`, read through the window.
     fn read_register(ioapic: &IoApic<Routing>, index: u8) -> u32 {
-        ioapic.write(SELECT, &[index]);
+        ioapic.write(REGISTER_SELECT, &[index]);
         let mut data = [0; 4];
         ioapic.read(WINDOW, &mut data);
         u32::from_le_bytes(data)
@@ -677,9 +679,9 @@ mod tests {
     #[test]
     fn select_keeps_eight_bits_and_reads_back() {
         let (ioapic, _) = recording();
-        ioapic.write(SELECT, &0x0000_0123_u32.to_le_bytes());
+        ioapic.write(REGISTER_SELECT, &0x0000_0123_u32.to_le_bytes());
         let mut data = [0xaa; 4];
-        ioapic.read(SELECT, &mut data);
+        ioapic.read(REGISTER_SELECT, &mut data);
         assert_eq!(u32::from_le_bytes(data), 0x23);
     }
 
@@ -735,7 +737,7 @@ mod tests {
     #[test]
     fn narrow_and_wide_accesses_take_the_low_bytes() {
         let (ioapic, _) = recording();
-        ioapic.write(SELECT, &[VERSION]);
+        ioapic.write(REGISTER_SELECT, &[VERSION]);
         let mut wide = [0xaa; 8];
         ioapic.read(WINDOW, &mut wide);
         assert_eq!(wide, [0x11, 0, 0x17, 0, 0, 0, 0, 0]);
@@ -743,7 +745,7 @@ mod tests {
         ioapic.read(WINDOW, &mut byte);
         assert_eq!(byte, [0x11]);
         // A one-byte write to the window writes the register zero-extended.
-        ioapic.write(SELECT, &[REDIRECTION_TABLE]);
+        ioapic.write(REGISTER_SELECT, &[REDIRECTION_TABLE]);
         ioapic.write(WINDOW, &[0x31]);
         assert_eq!(read_register(&ioapic, REDIRECTION_TABLE), 0x31);
     }
