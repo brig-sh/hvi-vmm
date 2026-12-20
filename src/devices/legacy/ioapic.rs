@@ -22,12 +22,17 @@
 //! a trigger asks the routing to signal the GSI. KVM signals through an irqfd
 //! on an MSI route.
 //!
-//! Every input is edge-triggered, as every hvi device drives it. An input
+//! Every hvi device has an input to itself and drives it as an edge. An input
 //! holds an edge that arrives while the guest has it masked, or while it has no
-//! route, and sends it when the guest unmasks it with a route. A
-//! level-triggered entry gets its route too, but the IOAPIC keeps no remote
-//! IRR and takes no EOI. The IOAPIC has no 8259 beside it, and the 8259's ports
-//! are unclaimed.
+//! route, and sends it when the guest unmasks it with a route.
+//!
+//! The IOAPIC keeps no remote IRR and takes no EOI, so it does not send an
+//! input again while its line stays high. A level-triggered entry still gets
+//! its route, with the trigger mode in the MSI, and a routing delivers as the
+//! route says, so the guest's local APIC sees the mode the guest programmed.
+//! That serves a guest while no device holds a line high and no two devices
+//! share an input. The IOAPIC has no 8259 beside it, and the 8259's ports are
+//! unclaimed.
 //!
 //! The registers follow the 82093AA's layout and answer as KVM's in-kernel
 //! IOAPIC does, so a guest reads the same values with either.
@@ -76,7 +81,8 @@ pub(crate) trait MsiRouting: Send + Sync {
     /// the routes it had.
     fn set_routes(&self, routes: &[(u32, Msi)]) -> io::Result<()>;
 
-    /// Delivers one edge on `gsi`, by its route.
+    /// Delivers one interrupt on `gsi`, edge-triggered or level-triggered as
+    /// the MSI of its route says.
     ///
     /// # Errors
     ///
