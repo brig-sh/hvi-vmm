@@ -40,11 +40,11 @@ pub const MPTABLE_ADDR: u64 = EBDA_START;
 ///
 /// The e820 map leaves the area out, so the guest never takes it for RAM.
 pub const ACPI_ADDR: u64 = 0xe_0000;
-/// Boot page tables for the initial long-mode identity map: the PML4, the
-/// PDPT, and the page directories, one page each for [`PD_COUNT`]
-/// directories from `PD_ADDR` up.
+/// The PML4 of the boot page tables, the initial long-mode identity map.
 pub const PML4_ADDR: u64 = 0x9000;
+/// The PDPT of the boot page tables.
 pub const PDPT_ADDR: u64 = 0xa000;
+/// The first of the [`PD_COUNT`] boot page directories, one page each.
 pub const PD_ADDR: u64 = 0xd000;
 /// The number of boot page directories, each of which maps 1 GiB.
 pub const PD_COUNT: u64 = 4;

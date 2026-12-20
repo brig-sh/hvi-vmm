@@ -388,6 +388,8 @@ pub(crate) trait SafepointVcpu {
     fn notify_guest_paused(&self, _paused_for: Duration) {}
 }
 
+// A backend whose loop holds its vCPU by shared reference passes the safe point
+// with the reference.
 impl<V: SafepointVcpu + ?Sized> SafepointVcpu for &V {
     fn regs(&self) -> RegsView {
         (**self).regs()

@@ -109,8 +109,8 @@ pub(super) fn run_cpu(cpu_id: u32, context: VcpuContext) {
         }
     }
 
-    // The loop lends each run a reference, since the panic report shares the
-    // vCPU.
+    // `run_vcpu` takes the vCPU mutably, and the panic report holds a second
+    // `Rc` to it, so the loop gets a shared reference.
     let mut shared: &Vcpu = &vcpu;
     context.guest.run_vcpu(
         cpu_id,

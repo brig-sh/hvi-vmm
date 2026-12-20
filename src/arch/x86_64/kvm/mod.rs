@@ -20,8 +20,8 @@
 //! (`create_irq_chip`, `create_pit2`), as `BootConfig::irqchip` chooses. The
 //! guest brings up its APs with INIT-SIPI-SIPI, which the kernel handles. The
 //! VMM enters the BSP in long mode and runs every vCPU thread. The shared
-//! `super::boot` loads the guest and `super::regs` gives the long-mode entry,
-//! with RSI pointing at the zero page.
+//! `super::boot` loads the guest. `super::regs` holds the long-mode entry,
+//! whose RSI points at the zero page.
 //!
 //! Devices are the shared virtio-mmio blk/net/vsock, whose registers are served
 //! on `KVM_EXIT_MMIO`, plus a 16550 serial on port I/O (`KVM_EXIT_IO`). The

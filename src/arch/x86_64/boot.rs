@@ -12,13 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The steps of an x86-64 boot that are the same whatever the hypervisor: the
-//! kernel, the initramfs, the MP table, the ACPI tables and the long-mode
-//! tables written into guest RAM.
+//! The steps of an x86-64 boot that are the same whatever the hypervisor.
 //!
-//! Each backend maps the guest RAM into its VM, attaches the devices, calls
-//! [`load_guest`] with their records, and loads the
-//! [`BootRegisters`] it returns into the boot vCPU.
+//! [`load_guest`] writes the kernel, the initramfs, the MP table, the ACPI
+//! tables and the long-mode tables into the guest RAM.
 
 use std::error::Error;
 
@@ -31,15 +28,15 @@ use crate::config::BootConfig;
 use crate::devices::manager::DeviceRecord;
 use crate::memory::GuestRam;
 
-/// Loads the guest of `cfg` into `ram`, with the virtio devices `records` on
-/// lines of `trigger_mode`, and returns the loaded kernel and the registers the
-/// boot vCPU enters it with.
+/// Loads the guest of `cfg` into `ram`.
 ///
-/// It writes the kernel, its zero page and its command line (the caller's
-/// arguments and the ttyS0 console; the devices are in the DSDT), the
-/// initramfs, the MP table and the ACPI tables, and then the identity page
-/// tables and the boot GDT. Both tables declare the virtio lines as the
-/// IOAPIC delivers them.
+/// It returns the loaded kernel and the registers the boot vCPU enters it with.
+///
+/// It writes the kernel, its zero page and its command line, which holds the
+/// arguments of `cfg` and the ttyS0 console. It then writes the initramfs, the
+/// MP table, the ACPI tables, the identity page tables and the boot GDT. The MP
+/// table and the ACPI tables describe the attached virtio devices `records`,
+/// with lines of `trigger_mode`.
 ///
 /// # Errors
 ///

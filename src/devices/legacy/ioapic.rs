@@ -15,24 +15,22 @@
 //! The IOAPIC hvi serves for a hypervisor that runs only the local APICs, such
 //! as KVM's split irqchip.
 //!
-//! An [`IoApic`] holds the register file and the inputs, and hands the
-//! hypervisor what it needs to deliver them through an [`MsiRouting`]. Each
-//! input is the GSI of the same number. Its route is the MSI its redirection
-//! entry describes, which the IOAPIC gives the routing whenever it changes, and
-//! a trigger asks the routing to signal the GSI. KVM signals through an irqfd
-//! on an MSI route.
+//! An [`IoApic`] holds the register file and the inputs, and delivers the
+//! inputs through the hypervisor's [`MsiRouting`]. Each input is the GSI of the
+//! same number. Its route is the MSI its redirection entry describes. The
+//! IOAPIC gives the routing each route when it changes. A trigger of an input
+//! signals its GSI through the routing.
 //!
 //! Every hvi device has an input to itself and drives it as an edge. An input
-//! holds an edge that arrives while the guest has it masked, or while it has no
-//! route, and sends it when the guest unmasks it with a route.
+//! holds an edge that arrives while it is masked or has no route. It sends the
+//! edge once the guest unmasks it and it has a route.
 //!
 //! The IOAPIC keeps no remote IRR and takes no EOI, so it does not send an
-//! input again while its line stays high. A level-triggered entry still gets
-//! its route, with the trigger mode in the MSI, and a routing delivers as the
-//! route says, so the guest's local APIC sees the mode the guest programmed.
-//! That serves a guest while no device holds a line high and no two devices
-//! share an input. The IOAPIC has no 8259 beside it, and the 8259's ports are
-//! unclaimed.
+//! input again while its line stays high. A level-triggered entry gets its
+//! route too, with the trigger mode in the MSI. A routing delivers as the route
+//! says, so the guest's local APIC sees the mode the guest programmed. That
+//! serves a guest while no device holds a line high and no two devices share an
+//! input. The IOAPIC has no 8259 beside it.
 //!
 //! The registers follow the 82093AA's layout and answer as KVM's in-kernel
 //! IOAPIC does, so a guest reads the same values with either.
@@ -53,9 +51,9 @@ use crate::LOG_PREFIX;
 const INPUTS: usize = IOAPIC_INPUTS as usize;
 
 /// The offset of the register select register, IOREGSEL.
-const REGISTER_SELECT: u64 = 0x00;
+pub(crate) const REGISTER_SELECT: u64 = 0x00;
 /// The offset of the register window, IOWIN.
-const WINDOW: u64 = 0x10;
+pub(crate) const WINDOW: u64 = 0x10;
 /// The length of an [`IoApic`]'s range, the one KVM's in-kernel IOAPIC claims.
 const REGISTERS_LEN: u64 = 0x100;
 
@@ -66,19 +64,21 @@ const VERSION: u8 = 0x01;
 /// The index of the arbitration register.
 const ARBITRATION: u8 = 0x02;
 /// The index of the first redirection table register, entry 0's low half.
-const REDIRECTION_TABLE: u8 = 0x10;
+pub(crate) const REDIRECTION_TABLE: u8 = 0x10;
 /// The version the version register reports, an 82093AA's.
 const VERSION_VALUE: u32 = 0x11;
 
 /// How the hypervisor delivers an [`IoApic`]'s inputs.
 pub(crate) trait MsiRouting: Send + Sync {
-    /// Replaces the routes of the IOAPIC's GSIs with `routes`, each an MSI
-    /// with its GSI. A GSI not in `routes` has no route.
+    /// Replaces the routes of the IOAPIC's GSIs with `routes`, each an MSI with
+    /// its GSI.
+    ///
+    /// A GSI not in `routes` has no route.
     ///
     /// # Errors
     ///
-    /// Errors when the hypervisor refuses the routes. The IOAPIC then keeps
-    /// the routes it had.
+    /// Errors when the hypervisor refuses the routes, which then stay as they
+    /// were.
     fn set_routes(&self, routes: &[(u32, Msi)]) -> io::Result<()>;
 
     /// Delivers one interrupt on `gsi`, edge-triggered or level-triggered as
@@ -89,14 +89,13 @@ pub(crate) trait MsiRouting: Send + Sync {
     /// Errors when the hypervisor does not deliver it.
     fn signal(&self, gsi: u32) -> io::Result<()>;
 
-    /// Makes every write to `fd` deliver an edge on `gsi` in the kernel.
-    ///
-    /// The default answers that the hypervisor cannot take an eventfd.
+    /// Makes every write to `fd` deliver an interrupt on `gsi` in the kernel,
+    /// as [`signal`](Self::signal) delivers one.
     ///
     /// # Errors
     ///
-    /// Errors with [`Unsupported`](io::ErrorKind::Unsupported) by default,
-    /// and otherwise when the hypervisor refuses `fd`.
+    /// Errors with [`Unsupported`](io::ErrorKind::Unsupported) by default, and
+    /// otherwise when the hypervisor refuses `fd`.
     #[cfg(target_os = "linux")]
     fn register_irqfd(&self, _fd: &EventFd, _gsi: u32) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
@@ -227,8 +226,8 @@ impl Entry {
     }
 }
 
-/// Returns the MSI of a redirection entry with the bits `entry`, for a test
-/// that sets routes of its own.
+/// Returns the MSI of the redirection entry `entry`, or `None` when it has no
+/// route.
 #[cfg(test)]
 pub(crate) fn entry_msi(entry: u64) -> Option<Msi> {
     Entry(entry).msi()
@@ -298,11 +297,11 @@ impl Registers {
     }
 }
 
-/// An IOAPIC that hvi serves, delivering through the routing `R`.
+/// An IOAPIC that hvi serves, which delivers through the routing `R`.
 ///
-/// Its inputs are the GSIs 0 to 23. The guest programs it through two
-/// registers in its MMIO range: IOREGSEL selects a register and IOWIN reads or
-/// writes it.
+/// Its inputs are the GSIs 0 to 23. The guest programs it through two registers
+/// in its MMIO range. IOREGSEL selects a register, and IOWIN reads or writes
+/// it.
 pub(crate) struct IoApic<R> {
     /// The registers, which the vCPUs read and write.
     registers: Mutex<Registers>,
@@ -365,24 +364,23 @@ impl<R: MsiRouting> IoApic<R> {
     /// Writes `value` to the register `registers` selects.
     ///
     /// It also applies a change to a redirection entry. The routes are set only
-    /// when the entry's MSI differs from the one the input is routed with,
-    /// since KVM waits for an SRCU grace period on each update and the guest
-    /// masks and unmasks an input more often than it moves it. A write to the
-    /// high half of a masked entry sets no route. Linux moves an input by
-    /// masking it, then writing the high half and then the low half. KVM
-    /// delivers a further eventfd on the input while it is masked, so a route
-    /// set between the two writes would deliver that edge to the new
-    /// destination with the old vector. The write to the low half sets the
-    /// route of the whole entry.
+    /// when the entry's MSI differs from the one the input is routed with. Each
+    /// update costs an SRCU grace period in KVM, and the guest masks and
+    /// unmasks an input more often than it moves it. A write to the high half
+    /// of a masked entry sets no route. Linux moves an input by masking it,
+    /// then writing the high half and then the low half. KVM delivers a further
+    /// eventfd on the input while it is masked, so a route set between the two
+    /// writes would deliver that edge to the new destination with the old
+    /// vector. The write to the low half sets the route of the whole entry.
     ///
     /// The routes are set before an unmask sends the edge the input holds, so
     /// the edge takes the new route. An input with no route stays held like a
-    /// masked one, so it loses no edge of hvi's own devices, and KVM drops a
-    /// further eventfd's edge on it. When the hypervisor refuses an update, the
-    /// input keeps the route it had, or none. One that had a route delivers by
-    /// it: Linux changes a routed entry to move the interrupt, and serves the
-    /// vector it had until the first interrupt on the new one. The next write
-    /// that would set a route tries the update again.
+    /// masked one, so it loses no edge of hvi's own devices. KVM drops a
+    /// further eventfd's edge on such an input. When the hypervisor refuses an
+    /// update, the input keeps the route it had, or none. An input that had a
+    /// route delivers by it. Linux moves an interrupt by changing a routed
+    /// entry, and serves the old vector until the first interrupt on the new
+    /// one. The next write that would set a route tries the update again.
     fn write_window(&self, registers: &mut Registers, value: u32) {
         let Some((input, high)) = registers.write_window(value) else {
             return;
@@ -540,7 +538,7 @@ mod tests {
 
     /// What an [`IoApic`]'s routing was asked to do.
     struct Recorded {
-        /// The edges signalled on each GSI and not yet counted.
+        /// The edges signaled on each GSI and not yet counted.
         signals: Vec<AtomicU64>,
         /// Each route table set, in order.
         routes: Vec<Vec<(u32, Msi)>>,
@@ -556,8 +554,8 @@ mod tests {
     }
 
     impl Recorded {
-        /// Returns the number of edges signalled on `gsi` since the last
-        /// count, as a read of an irqfd empties it.
+        /// Returns the number of edges signaled on `gsi` since the last count,
+        /// and starts a new count.
         fn edges(&self, gsi: u32) -> u64 {
             self.signals[gsi as usize].swap(0, Ordering::SeqCst)
         }
@@ -583,8 +581,8 @@ mod tests {
         }
     }
 
-    /// Returns an IOAPIC whose routing passes each route table to
-    /// `set_routes`, and the record its signals go to.
+    /// Returns an IOAPIC whose routing passes each route table to `set_routes`
+    /// and records its signals in `recorded`.
     fn with_setter(recorded: &Arc<Mutex<Recorded>>, set_routes: RouteSetter) -> IoApic<Routing> {
         IoApic::new(Routing {
             recorded: Arc::clone(recorded),
@@ -607,8 +605,8 @@ mod tests {
         (ioapic, recorded)
     }
 
-    /// Returns an IOAPIC whose routing refuses every route table while
-    /// `refuse` is set, and records the rest.
+    /// Returns an IOAPIC whose routing refuses every route table while `refuse`
+    /// is set and records the rest, and the record.
     fn refusing(
         refuse: &Arc<std::sync::atomic::AtomicBool>,
     ) -> (IoApic<Routing>, Arc<Mutex<Recorded>>) {
@@ -652,7 +650,8 @@ mod tests {
         write_register(ioapic, REDIRECTION_TABLE + 2 * gsi as u8 + 1, value);
     }
 
-    /// Returns the MSI of an entry with the given fields.
+    /// Returns the MSI of an entry with the bits `fields`, or `None` when it
+    /// has no route.
     fn msi(fields: u64) -> Option<Msi> {
         Entry(fields).msi()
     }
@@ -910,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn unmasked_trigger_writes_the_irqfd() {
+    fn unmasked_trigger_signals_each_edge() {
         let (ioapic, recorded) = recording();
         write_low(&ioapic, GSI, VECTOR);
         let trigger = ioapic.trigger(GSI).unwrap();
@@ -969,10 +968,8 @@ mod tests {
         assert_eq!(recorded.lock().unwrap().edges(GSI), 1);
     }
 
-    // An entry the guest programs level-triggered still takes each rise as an
-    // edge: no remote IRR holds the second.
     #[test]
-    fn a_level_entry_is_delivered_per_edge_with_no_remote_irr() {
+    fn level_entry_is_delivered_per_edge_with_no_remote_irr() {
         let (ioapic, recorded) = recording();
         let level_low = VECTOR | 1 << 15;
         write_low(&ioapic, GSI, level_low | 1 << 14);
@@ -985,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn an_input_past_the_last_has_no_trigger() {
+    fn input_past_the_last_has_no_trigger() {
         let (ioapic, _) = recording();
         let missing = ioapic.trigger(30).map(|_| ()).unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::InvalidInput);

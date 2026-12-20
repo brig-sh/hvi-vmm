@@ -22,18 +22,19 @@ use crate::arch::x86_64::pio;
 use crate::config::Stop;
 use crate::devices::bus;
 
-/// The NMI status and control port of a PC, which reads
-/// [`NmiStatus::TIMER_OUT`] and ignores writes.
+/// The NMI status and control port of a PC, which reads `TIMER_OUT` and ignores
+/// writes.
 ///
-/// Linux reads the port for the reason of an NMI no handler claims. The two
-/// top bits say a system error or an I/O check raised it, and hvi raises
-/// neither. KVM serves the port only beside its PIT, which a guest of the
-/// split irqchip does not have.
+/// Linux reads the port for the reason of an NMI no handler claims. The two top
+/// bits mark a system error or an I/O check as the cause, and hvi raises
+/// neither.
 pub(crate) struct NmiStatus;
 
 impl NmiStatus {
-    /// The output of PIT channel 2, which reads set, so a guest that waits for
-    /// it to rise after a countdown does not wait for good.
+    /// The output bit of PIT channel 2, which reads set.
+    ///
+    /// A guest that waits for it to rise after a countdown ends its wait at
+    /// once.
     const TIMER_OUT: u8 = 0x20;
 
     /// Puts the port on `pio_bus`.

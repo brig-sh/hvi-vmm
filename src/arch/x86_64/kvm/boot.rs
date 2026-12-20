@@ -121,8 +121,8 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     });
     devices.attach_virtio_devices(&cfg, shared_ram.as_raw_fd())?;
 
-    // The kernel, the initramfs and the tables. The in-kernel IOAPIC's virtio
-    // triggers hold a level-triggered line, and both tables tell the guest so.
+    // The in-kernel IOAPIC's virtio triggers hold a level-triggered line, and
+    // the MP table and the ACPI tables tell the guest so.
     let trigger_mode = match mode {
         IrqChip::Kernel => TriggerMode::Level,
         IrqChip::Split => TriggerMode::Edge,
@@ -171,8 +171,8 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     } = devices.finish();
     let uart = Arc::new(Mutex::new(Uart16550::new()));
     let mut pio_bus = pio::Bus::new(&uart)?;
-    // The IOAPIC hvi serves has no PIT beside it, so the port KVM's PIT would
-    // answer is served here too.
+    // KVM runs no PIT with the split irqchip, so hvi serves the NMI status
+    // port.
     if let Some(ioapic) = &ioapic {
         ioapic.attach(&mut mmio_bus)?;
         NmiStatus::attach(&mut pio_bus)?;

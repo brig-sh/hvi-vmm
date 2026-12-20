@@ -18,12 +18,9 @@
 //! [`KernelIoApic`] is KVM's in-kernel IOAPIC, which `KVM_CREATE_IRQCHIP`
 //! creates with a PIC and a PIT beside it. [`SplitIoApic`] is the IOAPIC that
 //! hvi serves itself (`devices::legacy::ioapic`) over KVM's split irqchip, in
-//! which KVM runs only the local APICs. Its [`Routing`] makes each input the
-//! KVM GSI of the same number, whose route is the MSI the input's redirection
-//! entry describes, and an irqfd on that GSI delivers the input's interrupt.
-//! KVM delivers an irqfd on an MSI route in the thread that writes it. A
-//! level-triggered entry gets its route too, and the vCPU loop ignores the EOI
-//! exit KVM reports for it.
+//! which KVM runs only the local APICs. Its [`Routing`] delivers each input
+//! through an irqfd on the KVM GSI of the same number. KVM delivers an irqfd on
+//! an MSI route in the thread that writes it.
 
 use std::io;
 use std::sync::Arc;
@@ -88,8 +85,10 @@ pub(super) type SplitIoApic = ioapic::IoApic<Routing>;
 /// GSI.
 type RouteSetter = Box<dyn Fn(&[(u32, Msi)]) -> io::Result<()> + Send + Sync>;
 
-/// The GSI routing of a VM with a split irqchip, as an [`SplitIoApic`] uses it:
-/// an irqfd per input, and the calls that register an irqfd and set the routes.
+/// The GSI routing of a VM with a split irqchip, as a [`SplitIoApic`] uses it.
+///
+/// It holds an irqfd per input, and the calls that register an irqfd and set
+/// the routes.
 pub(super) struct Routing {
     /// The function that registers an irqfd.
     register_irqfd: kvm::IrqfdRegistrar,
@@ -125,7 +124,7 @@ impl Routing {
         Ok(routing)
     }
 
-    /// Returns the routing of `vm`: its irqfds and its GSI routing table.
+    /// Returns the routing of `vm`, with its irqfds and its GSI routing table.
     ///
     /// # Errors
     ///
@@ -189,8 +188,9 @@ impl MsiRouting for Routing {
 }
 
 impl SplitIoApic {
-    /// Creates the IOAPIC hvi serves over KVM's split irqchip, after enabling
-    /// the split irqchip on `vm`, which has no vCPU yet.
+    /// Creates the IOAPIC hvi serves over the split irqchip of `vm`.
+    ///
+    /// It enables the split irqchip first, so `vm` must have no vCPU yet.
     ///
     /// # Errors
     ///
@@ -223,6 +223,7 @@ mod tests {
     use irq::{Chip as _, Trigger as _};
 
     use super::*;
+    use crate::devices::legacy::ioapic::{REDIRECTION_TABLE, REGISTER_SELECT, WINDOW};
 
     /// A line that records each level it is set to, in order.
     #[derive(Default)]
@@ -263,8 +264,8 @@ mod tests {
     /// with its GSI.
     type Irqfds = Arc<Mutex<Vec<(EventFd, u32)>>>;
 
-    /// Returns an IOAPIC whose routing records the irqfds it registers, and
-    /// the record.
+    /// Returns an IOAPIC whose routing records the irqfds it registers, and the
+    /// record.
     fn recording() -> (SplitIoApic, Irqfds) {
         let irqfds: Irqfds = Arc::default();
         let registered = Arc::clone(&irqfds);
@@ -297,7 +298,6 @@ mod tests {
         assert_eq!(gsis, (0..24).collect::<Vec<_>>());
     }
 
-    // The shared IOAPIC's edges reach KVM as writes to the input's irqfd.
     #[test]
     fn unmasked_trigger_writes_the_irqfd() {
         let (ioapic, irqfds) = recording();
@@ -305,8 +305,11 @@ mod tests {
         let mut mmio_bus = crate::devices::bus::Bus::new();
         ioapic.attach(&mut mmio_bus).unwrap();
         let base = u64::from(crate::arch::x86_64::layout::IOAPIC_ADDR);
-        mmio_bus.write(base, &[0x10 + 2 * GSI as u8]).unwrap();
-        mmio_bus.write(base + 0x10, &VECTOR.to_le_bytes()).unwrap();
+        let low = REDIRECTION_TABLE + 2 * GSI as u8;
+        mmio_bus.write(base + REGISTER_SELECT, &[low]).unwrap();
+        mmio_bus
+            .write(base + WINDOW, &VECTOR.to_le_bytes())
+            .unwrap();
         let trigger = ioapic.trigger(GSI).unwrap();
         trigger.trigger().unwrap();
         trigger.trigger().unwrap();
@@ -355,14 +358,8 @@ mod kvm_tests {
 
     use super::*;
     use crate::devices::bus::Device as _;
+    use crate::devices::legacy::ioapic::{REDIRECTION_TABLE, REGISTER_SELECT, WINDOW};
     use crate::memory::GuestRam;
-
-    /// The offset of the register select register, IOREGSEL.
-    const REGISTER_SELECT: u64 = 0x00;
-    /// The offset of the register window, IOWIN.
-    const WINDOW: u64 = 0x10;
-    /// The index of the first redirection table register, entry 0's low half.
-    const REDIRECTION_TABLE: u8 = 0x10;
 
     /// Returns a VM with no vCPU, and the IOAPIC hvi serves on its split
     /// irqchip.

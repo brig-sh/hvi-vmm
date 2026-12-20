@@ -352,9 +352,9 @@ impl<K: Kick> Vcpus<K> {
     /// reported first, as that vCPU's failure with its message and the detail
     /// [`report_on_panic`] gave for it, such as where the guest was. A failed
     /// spawn stops the VM and spawns no further thread. The threads spawned
-    /// before it are returned beside the error, so the caller can join
-    /// them. `per_vcpu` must yield one item per vCPU. When it does not, the
-    /// VM is stopped and no thread is spawned.
+    /// before it are returned beside the error, so the caller can join them.
+    /// `per_vcpu` must yield one item per vCPU. When it does not, the VM is
+    /// stopped and no thread is spawned.
     pub(crate) fn spawn<T, I>(
         self: &Arc<Self>,
         per_vcpu: I,
@@ -572,8 +572,9 @@ pub(crate) fn panic_detail() -> Option<String> {
 /// A guard that keeps a vCPU's detail in the report of a panic on its thread
 /// until it drops.
 ///
-/// A drop while a panic unwinds reads the detail one last time, while what it
-/// reads still exists, and keeps it for [`Vcpus::spawn`]'s report.
+/// A drop during a panic reads the detail and keeps it for the report of
+/// [`Vcpus::spawn`]. What the detail reads is gone once the panic has unwound
+/// out of the vCPU's loop.
 #[must_use]
 pub(crate) struct PanicDetailGuard(std::marker::PhantomData<*const ()>);
 

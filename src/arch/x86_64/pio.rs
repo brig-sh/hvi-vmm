@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The bus of an x86-64 guest's port I/O, with the legacy PC devices on their
-//! ports.
+//! The bus of an x86-64 guest's port I/O, with COM1, the CMOS RTC, the i8042
+//! and the ACPI PM registers on their ports.
 
 use std::sync::{Arc, Mutex};
 
@@ -161,7 +161,7 @@ mod tests {
         );
     }
 
-    // KVM hands over an `outw` as one slice of bytes for one port.
+    // A port exit carries an `outw` as one slice of bytes for one port.
     #[test]
     fn com1_takes_several_bytes_as_writes_to_one_port() {
         let ports = ports();
