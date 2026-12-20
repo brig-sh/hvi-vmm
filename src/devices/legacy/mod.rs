@@ -19,12 +19,15 @@
 //! through the ACPI registers or the i8042. An arm64 guest reads the PL031 RTC
 //! for the wall clock at boot.
 //!
-//! An x86-64 guest whose hypervisor serves no PIT, as on KVM's split irqchip,
-//! also gets its NMI status port from here.
+//! An x86-64 guest on a hypervisor that runs only the local APICs, such as
+//! KVM's split irqchip, also gets its IOAPIC and its NMI status port from here,
+//! and no PIC, no PIT and no PM timer.
 
 pub mod acpi_pm;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod i8042;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod ioapic;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod nmi_status;
 pub mod pl011;
