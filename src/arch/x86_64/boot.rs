@@ -72,3 +72,60 @@ pub(crate) fn load_guest(
     let registers = BootRegisters::new(kernel.entry, kernel.zero_page_addr);
     Ok((kernel, registers))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::x86_64::layout::{CMDLINE_ADDR, GDT_ADDR, PML4_ADDR};
+    use crate::arch::x86_64::loader::tests::synthetic_bzimage;
+    use crate::devices::manager::DeviceKind;
+
+    /// Returns the `len` bytes of `ram` at `addr`.
+    fn bytes(ram: &GuestRam, addr: u64, len: usize) -> Vec<u8> {
+        let mut data = vec![0; len];
+        ram.read(addr, &mut data).unwrap();
+        data
+    }
+
+    #[test]
+    fn loaded_guest_has_its_tables_initramfs_and_command_line_in_place() {
+        let initramfs = vec![0x5a; 0x3000];
+        let cfg = BootConfig {
+            kernel: synthetic_bzimage().into(),
+            initramfs: Some(initramfs.clone()),
+            cmdline: "quiet".into(),
+            ..BootConfig::with_no_devices(2)
+        };
+        let ram = GuestRam::from_ranges(&[(0, 64 << 20)]);
+        let records = [DeviceRecord {
+            kind: DeviceKind::Block,
+            range: 0xd000_0000..0xd000_0200,
+            irq: 5,
+        }];
+        let (kernel, _) = load_guest(&cfg, &ram, &records, TriggerMode::Edge).unwrap();
+
+        assert_eq!(bytes(&ram, MPTABLE_ADDR, 4), b"_MP_");
+        assert_eq!(bytes(&ram, ACPI_ADDR, 8), b"RSD PTR ");
+        let initrd = kernel.initrd_addr.unwrap();
+        assert_eq!(bytes(&ram, initrd, initramfs.len()), initramfs);
+        let cmdline = bytes(&ram, CMDLINE_ADDR, 64);
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        assert!(cmdline.starts_with("quiet console=ttyS0\0"), "{cmdline:?}");
+        assert_ne!(ram.read_u64(PML4_ADDR).unwrap(), 0);
+        assert_ne!(ram.read_u64(GDT_ADDR + 8).unwrap(), 0);
+    }
+
+    #[test]
+    fn boot_registers_start_at_the_loaded_kernel_with_its_zero_page() {
+        let cfg = BootConfig {
+            kernel: synthetic_bzimage().into(),
+            ..BootConfig::with_no_devices(1)
+        };
+        let ram = GuestRam::from_ranges(&[(0, 64 << 20)]);
+        let (kernel, registers) = load_guest(&cfg, &ram, &[], TriggerMode::Edge).unwrap();
+        assert_eq!(
+            (registers.rip, registers.rsi),
+            (kernel.entry, kernel.zero_page_addr)
+        );
+    }
+}
