@@ -41,6 +41,7 @@ use crate::arch::x86_64::paging::write_boot_page_tables;
 use crate::arch::x86_64::pio::port_bus;
 use crate::config::{BootConfig, IrqChip, Stop};
 use crate::devices::irq;
+use crate::devices::legacy::nmi_status::NmiStatus;
 use crate::devices::legacy::uart16550::Uart16550;
 use crate::devices::manager::{DeviceManager, Devices};
 use crate::events::Ledger;
@@ -204,8 +205,11 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     } = devices.finish();
     let uart = Arc::new(Mutex::new(Uart16550::new()));
     let mut port_bus = port_bus(&uart)?;
+    // The IOAPIC hvi serves has no PIT beside it, so the port KVM's PIT would
+    // answer is served here too.
     if let Some(ioapic) = &ioapic {
-        ioapic.attach(&mut mmio_bus, &mut port_bus)?;
+        ioapic.attach(&mut mmio_bus)?;
+        NmiStatus::attach(&mut port_bus)?;
     }
     let context = VcpuContext {
         guest: Arc::new(Guest {

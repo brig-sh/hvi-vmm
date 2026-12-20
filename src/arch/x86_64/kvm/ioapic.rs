@@ -28,8 +28,7 @@
 //! input masked and sends it when the guest unmasks the input. A
 //! level-triggered entry gets its route too, but the IOAPIC keeps no remote
 //! IRR, and the vCPU loop ignores the EOI exit KVM reports for it. A split
-//! irqchip has no PIC and no PIT. The 8259's ports are unclaimed, and
-//! [`NmiStatus`] answers the port KVM serves beside its PIT.
+//! irqchip has no PIC and no PIT, and the 8259's ports are unclaimed.
 //!
 //! The registers follow the 82093AA's layout and answer as KVM's in-kernel
 //! IOAPIC does, so a guest reads the same values in either mode.
@@ -44,7 +43,7 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, VmFd};
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::arch::x86_64::layout::{IOAPIC_ADDR, IOAPIC_INPUTS, NMI_STATUS_PORT};
+use crate::arch::x86_64::layout::{IOAPIC_ADDR, IOAPIC_INPUTS};
 use crate::config::Stop;
 use crate::devices::bus::{self, Bus};
 use crate::devices::irq;
@@ -404,24 +403,17 @@ impl IoApic {
         })
     }
 
-    /// Puts the IOAPIC at its address on `mmio_bus`, and [`NmiStatus`] at its
-    /// port on `port_bus`.
+    /// Puts the IOAPIC at its address on `mmio_bus`.
     ///
     /// # Errors
     ///
-    /// Errors if a range overlaps one already on its bus.
-    pub(super) fn attach(
-        self: &Arc<Self>,
-        mmio_bus: &mut Bus,
-        port_bus: &mut Bus,
-    ) -> Result<(), String> {
+    /// Errors if the range overlaps one already on the bus.
+    pub(super) fn attach(self: &Arc<Self>, mmio_bus: &mut Bus) -> Result<(), String> {
         mmio_bus.insert(
             u64::from(IOAPIC_ADDR),
             REGISTERS_LEN,
             Arc::clone(self) as Arc<dyn bus::Device>,
-        )?;
-        port_bus.insert(u64::from(NMI_STATUS_PORT), 1, Arc::new(NmiStatus))?;
-        Ok(())
+        )
     }
 
     /// Returns input `gsi`, or `None` if the IOAPIC has no such input.
@@ -621,31 +613,6 @@ impl irq::Line for Input {
         } else {
             Ok(())
         }
-    }
-}
-
-/// The NMI status and control port beside an [`IoApic`], which reads
-/// [`NmiStatus::TIMER_OUT`] and ignores writes.
-///
-/// Linux reads the port for the reason of an NMI no handler claims. The two
-/// top bits say a system error or an I/O check raised it, and hvi raises
-/// neither. KVM serves the port only beside its PIT, which a guest of the
-/// split irqchip does not have.
-pub(super) struct NmiStatus;
-
-impl NmiStatus {
-    /// The output of PIT channel 2, which reads set, so a guest that waits for
-    /// it to rise after a countdown does not wait for good.
-    const TIMER_OUT: u8 = 0x20;
-}
-
-impl bus::Device for NmiStatus {
-    fn read(&self, _offset: u64, data: &mut [u8]) {
-        data.fill(Self::TIMER_OUT);
-    }
-
-    fn write(&self, _offset: u64, _data: &[u8]) -> Option<Stop> {
-        None
     }
 }
 
@@ -1162,19 +1129,11 @@ mod tests {
     }
 
     #[test]
-    fn nmi_port_answers_the_pic_ports_are_unclaimed_and_the_ioapic_is_at_its_address() {
+    fn ioapic_is_at_its_address() {
         let (ioapic, _) = recording();
         let ioapic = Arc::new(ioapic);
         let mut mmio_bus = Bus::new();
-        let mut port_bus = Bus::new();
-        ioapic.attach(&mut mmio_bus, &mut port_bus).unwrap();
-        port_bus.write(0x61, &[0xff]).unwrap();
-        let mut data = [0xaa];
-        port_bus.read(0x61, &mut data).unwrap();
-        assert_eq!(data, [0x20], "neither NMI reason, and the timer's output");
-        for port in [0x20, 0x21, 0xa0, 0xa1, 0x62] {
-            assert!(port_bus.read(port, &mut data).is_err(), "port {port:#x}");
-        }
+        ioapic.attach(&mut mmio_bus).unwrap();
         let base = u64::from(IOAPIC_ADDR);
         mmio_bus.write(base, &[VERSION]).unwrap();
         let mut version = [0; 4];
