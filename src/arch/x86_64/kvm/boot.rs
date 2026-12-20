@@ -30,14 +30,10 @@ use super::cpuid::guest_cpuid;
 use super::ioapic::{IoApic, KernelIoApic};
 use super::regs::setup_long_mode;
 use super::vcpu::{run_cpu, VcpuContext};
-use crate::arch::x86_64::acpi::{self, TriggerMode};
-use crate::arch::x86_64::gdt::write_boot_gdt;
-use crate::arch::x86_64::layout::{ram_regions, virtio_slots, ACPI_ADDR, COM1_GSI, MPTABLE_ADDR};
-use crate::arch::x86_64::loader::{splice_kernel_args, LoadedKernel};
-use crate::arch::x86_64::mptable;
-use crate::arch::x86_64::paging::write_boot_page_tables;
+use crate::arch::x86_64::acpi::TriggerMode;
+use crate::arch::x86_64::boot::load_guest;
+use crate::arch::x86_64::layout::{ram_regions, virtio_slots, COM1_GSI};
 use crate::arch::x86_64::pio::port_bus;
-use crate::arch::x86_64::regs::BootRegisters;
 use crate::config::{BootConfig, IrqChip, Stop};
 use crate::devices::irq;
 use crate::devices::legacy::nmi_status::NmiStatus;
@@ -125,38 +121,17 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     });
     devices.attach_virtio_devices(&cfg, shared_ram.as_raw_fd())?;
 
-    // Kernel command line: the caller's args and the ttyS0 console. The devices
-    // are in the DSDT.
-    let ours = "console=ttyS0";
-    let cmdline = splice_kernel_args(cfg.cmdline.trim(), ours);
-
-    // Load the kernel, write boot_params and the command line, then place the
-    // initrd, the MP table and the ACPI tables.
-    let initrd_len = cfg.initramfs.as_ref().map_or(0, |v| v.len() as u64);
-    let kernel = LoadedKernel::load(ram.memory(), &cfg.kernel, &cmdline, initrd_len)?;
-    if let (Some(addr), Some(initramfs)) = (kernel.initrd_addr, &cfg.initramfs) {
-        ram.write(addr, initramfs)?;
-    }
-    cfg.release_images();
-    // The in-kernel IOAPIC's virtio triggers hold a level-triggered line, and
-    // both tables tell the guest so.
+    // The kernel, the initramfs and the tables. The in-kernel IOAPIC's virtio
+    // triggers hold a level-triggered line, and both tables tell the guest so.
     let trigger_mode = match mode {
         IrqChip::Kernel => TriggerMode::Level,
         IrqChip::Split => TriggerMode::Edge,
     };
-    let virtio = acpi::virtio_devices(devices.records(), trigger_mode);
-    let level_triggered: Vec<u32> = virtio
-        .iter()
-        .filter(|device| device.trigger_mode == TriggerMode::Level)
-        .map(|device| device.gsi)
-        .collect();
-    ram.write(MPTABLE_ADDR, &mptable::build(num_cpus, &level_triggered))?;
-    ram.write(ACPI_ADDR, &acpi::build(num_cpus, &virtio))?;
-    write_boot_page_tables(&ram)?;
-    write_boot_gdt(&ram)?;
+    let (kernel, registers) = load_guest(&cfg, &ram, devices.records(), trigger_mode)?;
+    cfg.release_images();
     eprintln!(
         "{LOG_PREFIX} {num_cpus} vCPU(s)  irqchip {mode}  {} entry@{:#x}",
-        kernel.format, kernel.entry
+        kernel.format, registers.rip
     );
 
     // vCPUs. The BSP enters in long mode; APs wait for the guest's SIPI.
@@ -165,13 +140,13 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     // What the guest gets depends on the host's KVM, so the trace prints leaf 1
     // and KVM's feature leaf.
     if trace {
-        for registers in cpuid.as_slice() {
-            if registers.function == 1 || registers.function == 0x4000_0001 {
+        for leaf in cpuid.as_slice() {
+            if leaf.function == 1 || leaf.function == 0x4000_0001 {
                 stderrln!(
                     "[trace] CPUID {:#x}: eax={:#010x} ecx={:#010x}",
-                    registers.function,
-                    registers.eax,
-                    registers.ecx
+                    leaf.function,
+                    leaf.eax,
+                    leaf.ecx
                 );
             }
         }
@@ -182,10 +157,7 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
         let vcpu = vm.create_vcpu(u64::from(id))?;
         vcpu.set_cpuid2(&cpuid)?;
         if id == 0 {
-            setup_long_mode(
-                &vcpu,
-                &BootRegisters::new(kernel.entry, kernel.zero_page_addr),
-            )?;
+            setup_long_mode(&vcpu, &registers)?;
         }
         kick_handles.push(kick_handle(&vm, &vcpu)?);
         vcpus.push(vcpu);
