@@ -18,10 +18,15 @@
 //! the MC146818 CMOS RTC for the wall clock at boot, and powers off and resets
 //! through the ACPI registers or the i8042. An arm64 guest reads the PL031 RTC
 //! for the wall clock at boot.
+//!
+//! An x86-64 guest whose hypervisor serves no PIT, as on KVM's split irqchip,
+//! also gets its NMI status port from here.
 
 pub mod acpi_pm;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod i8042;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod nmi_status;
 pub mod pl011;
 pub mod rtc_cmos;
 pub mod rtc_pl031;

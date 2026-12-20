@@ -59,6 +59,7 @@ mod pio_tests {
     use crate::devices::bus::UnclaimedError;
     use crate::devices::irq;
     use crate::devices::legacy::acpi_pm::{PM1_CONTROL, SLP_EN, SLP_TYP_S5, SLP_TYP_SHIFT};
+    use crate::devices::legacy::nmi_status::NmiStatus;
 
     /// Returns the byte a read of `port` gets.
     fn read_byte(ports: &Bus, port: u16) -> u8 {
@@ -175,6 +176,22 @@ mod pio_tests {
             }
             self.high.store(level, Ordering::SeqCst);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn nmi_status_port_answers_and_the_pic_ports_are_unclaimed() {
+        let mut ports = ports();
+        NmiStatus::attach(&mut ports).unwrap();
+        ports.write(0x61, &[0xff]).unwrap();
+        assert_eq!(
+            read_byte(&ports, 0x61),
+            0x20,
+            "neither NMI reason, and the timer's output"
+        );
+        let mut data = [0];
+        for port in [0x20, 0x21, 0xa0, 0xa1, 0x62] {
+            assert!(ports.read(port, &mut data).is_err(), "port {port:#x}");
         }
     }
 }
