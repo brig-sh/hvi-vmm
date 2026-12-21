@@ -15,8 +15,6 @@
 //! The vsock device, whose queues and connections a worker thread serves.
 
 use std::io;
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex, Once};
 
 #[cfg(target_os = "linux")]
@@ -26,6 +24,7 @@ use super::packet::{AGENT_PORT, GUEST_CID};
 use super::worker::{
     Active, Shared, Worker, BRIDGE_DESCRIPTORS, EVENT_QUEUE, MAX_HOST_CONNECTIONS, QUEUES, RX_QUEUE,
 };
+use crate::agent_socket::{self, Bound, Node};
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, Queue, QUEUE_MAX_SIZE};
 use crate::memory::GuestRam;
@@ -50,6 +49,9 @@ pub(crate) struct Agent {
     pub(crate) device: Arc<Mutex<VirtioVsock>>,
     /// The worker, which holds the agent socket.
     pub(crate) worker: Worker,
+    /// The agent socket's node, which [`Node::remove`] unlinks when the run
+    /// stops.
+    pub(crate) node: Node,
 }
 
 /// Returns the device and its worker, bound to the agent socket at `path`, or
@@ -66,9 +68,13 @@ pub(crate) fn open(path: Option<&str>, ram: &Arc<GuestRam>) -> io::Result<Option
     let Some(path) = path else {
         return Ok(None);
     };
-    let listener = bind(path)?;
+    let Bound {
+        listener,
+        gate,
+        node,
+    } = bind(path)?;
     let shared = Arc::new(Shared::new(QUEUES)?);
-    let worker = Worker::new(listener, ram, &shared)?;
+    let worker = Worker::new(listener, gate, ram, &shared)?;
     let device = Arc::new(Mutex::new(VirtioVsock {
         shared,
         activations: 0,
@@ -92,28 +98,25 @@ pub(crate) fn open(path: Option<&str>, ram: &Arc<GuestRam>) -> io::Result<Option
     eprintln!(
         "{LOG_PREFIX} virtio-vsock: agent bridge on {path} (guest cid {GUEST_CID}, port {AGENT_PORT})"
     );
-    Ok(Some(Agent { device, worker }))
+    Ok(Some(Agent {
+        device,
+        worker,
+        node,
+    }))
 }
 
-/// Binds the agent socket at `path`, in non-blocking mode.
+/// Binds the agent socket at `path`, in non-blocking mode, through
+/// [`agent_socket::bind`].
 ///
-/// A stale socket at `path` is replaced first.
+/// [`agent_socket::bind`] replaces only a stale socket, refuses anything else
+/// at `path` and sets the node to mode 0600.
 ///
 /// # Errors
 ///
-/// Errors if the socket cannot be bound, as when a file that is not a socket is
-/// at `path`, or refuses non-blocking mode.
-// The host-path ban in clippy.toml is aimed at the virtio-fs device, where
-// every component of a path comes from the guest. This path is the operator's.
-#[allow(clippy::disallowed_methods)]
-pub(super) fn bind(path: &str) -> io::Result<UnixListener> {
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) {
-        let _ = std::fs::remove_file(path);
-    }
-    let listener = UnixListener::bind(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("binding the agent socket {path}: {e}")))?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
+/// Errors if [`agent_socket::bind`] refuses what is at `path`, or the bind
+/// fails.
+pub(super) fn bind(path: &str) -> io::Result<Bound> {
+    agent_socket::bind(path)
 }
 
 impl virtio::Device for VirtioVsock {
@@ -187,7 +190,7 @@ impl virtio::Device for VirtioVsock {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
 
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, Rings};
@@ -220,7 +223,7 @@ mod tests {
     }
 
     /// Returns the result of binding the agent socket at `path`.
-    fn bind_at(path: &std::path::Path) -> io::Result<UnixListener> {
+    fn bind_at(path: &std::path::Path) -> io::Result<Bound> {
         bind(path.to_str().expect("the temporary path should be UTF-8"))
     }
 
@@ -246,6 +249,22 @@ mod tests {
         let bound = bind_at(&path);
         let _ = std::fs::remove_file(&path);
         bound.expect("the stale socket should be replaced");
+    }
+
+    // The test binds and removes a socket of its own; see clippy.toml.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn open_refuses_a_live_listener_and_leaves_it() {
+        let ram = ram();
+        let path = std::env::temp_dir().join(format!("hvi-agent-live-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let other = UnixListener::bind(&path).unwrap();
+        let opened = open(path.to_str(), &ram).map(|agent| agent.is_some());
+        let still_there = UnixStream::connect(&path).is_ok();
+        drop(other);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(opened.map_err(|e| e.kind()), Err(io::ErrorKind::AddrInUse));
+        assert!(still_there, "the other process lost its socket");
     }
 
     #[test]

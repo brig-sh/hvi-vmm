@@ -15,8 +15,8 @@ constant, under a comment that says why the call is there:
 Rule::syscall(libc::SYS_pwrite64),
 ```
 
-A rule can also match the request of an `ioctl`. No other rule matches an
-argument. Each `ioctl` rule of `block`, `net` and `vsock` allows one request,
+A rule can also match the request of an `ioctl`. Beside those, only the
+`getsockopt` rule of `vsock` matches arguments. Each `ioctl` rule of `block`, `net` and `vsock` allows one request,
 which comes from libc's constant, or is built as the header builds it where libc
 has none:
 
@@ -34,6 +34,16 @@ Rule::ioctl_except(TERMINAL_INPUT),
 ```
 
 A request is compared in its low 32 bits. The module docs of `mod.rs` say why.
+
+The `getsockopt` rule of `vsock` admits only `SOL_SOCKET` with `SO_PEERCRED`,
+the agent socket's peer check, with a condition on each:
+
+```rust
+Rule::syscall_with(
+    libc::SYS_getsockopt,
+    &[(1, libc::SOL_SOCKET as u32), (2, libc::SO_PEERCRED as u32)],
+),
+```
 
 The rules of one syscall are joined, so the syscall is allowed when any of them
 matches. A call that matches no rule traps like an off-list syscall. A list
@@ -69,7 +79,8 @@ A filter per kind of thread:
   connection and no thread.
 - `vsock` covers the vsock device's worker thread, which parses the guest's
   packets, accepts the connections on the agent socket and relays each. Beside
-  what `vmm` allows it has only the calls of its poll, `epoll_ctl` and the wait.
+  what `vmm` allows it has only the calls of its poll, `epoll_ctl` and the wait,
+  and `getsockopt` for the uid of a peer of the agent socket.
   It allows no thread, no new socket, no eventfd and no descriptor passing.
 - `vmm` covers the thread that calls `boot`, the other host-side I/O threads,
   the threads a plugin starts with `VmHandle::spawn`, the stop-signal thread and
@@ -140,13 +151,15 @@ data, so the bar is a demonstrated need, not a suspicion:
    arch, that `vcpu` stays a strict subset of `vmm`, and that `block` does too
    apart from `preadv` and `pwritev`, which only a disk's worker makes, that
    `net` allows nothing `vmm` does not, and that `vsock` adds only the calls of
-   its poll. They also check that no list ever gains `open*`, `socket`,
+   its poll and the read of a peer's uid. They also check that no list ever gains `open*`, `socket`,
    `connect`, `execve`, `seccomp` or `prctl`, each of which would undo the
    reason the filters go in after setup, and that no list allows `clone` or
    `clone3`. They check that `vcpu` gains no positioned read or write, seek or
    file sync, and which `ioctl` requests `block`, `net` and `vsock` allow. The
    opens a glibc build adds are compiled in by the code, behind the filter that
    refuses them. One more runs the `vmm` and `vcpu` `ioctl` rules of the test's
-   own architecture over the refused requests and a few allowed ones.
+   own architecture over the refused requests and a few allowed ones, and
+   another runs every list's `getsockopt` over the peer's credentials and other
+   options.
 4. `hvi seccomp-selftest` -- installs the real filters in child processes and
    checks what survives.

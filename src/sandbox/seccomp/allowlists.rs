@@ -30,13 +30,13 @@ use super::Thread;
 pub(super) struct Rule {
     /// The syscall's number on the architecture hvi is built for.
     pub(super) number: i64,
-    /// What the rule requires of the call's request, when the call is an
-    /// `ioctl`.
+    /// What the rule requires of the call's arguments: of the request, when
+    /// the call is an `ioctl`.
     pub(super) request: Request,
 }
 
-/// What a rule requires of the request of an `ioctl`, the call's second
-/// argument.
+/// What a rule requires of a call's arguments: of the request of an `ioctl`,
+/// the call's second argument, or of the arguments of another call.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Request {
     /// Nothing, so the rule allows the syscall whatever its arguments.
@@ -45,6 +45,9 @@ pub(super) enum Request {
     Is(libc::Ioctl),
     /// The request is none of these.
     IsNot(&'static [libc::Ioctl]),
+    /// Each argument, by its index, is the value beside it, compared in its
+    /// low 32 bits as a request is.
+    Args(&'static [(u8, u32)]),
 }
 
 impl Rule {
@@ -54,6 +57,15 @@ impl Rule {
         Self {
             number,
             request: Request::Any,
+        }
+    }
+
+    /// Returns the rule that allows the syscall `number` when each argument in
+    /// `args`, by its index, is the value beside it.
+    const fn syscall_with(number: libc::c_long, args: &'static [(u8, u32)]) -> Self {
+        Self {
+            number,
+            request: Request::Args(args),
         }
     }
 
@@ -313,6 +325,12 @@ const VSOCK: &[Rule] = &[
     Rule::syscall(libc::SYS_recvfrom),
     // A connection on the agent socket.
     Rule::syscall(libc::SYS_accept4),
+    // The uid of a connection's peer, which the worker reads before it relays
+    // the connection, and no other option.
+    Rule::syscall_with(
+        libc::SYS_getsockopt,
+        &[(1, libc::SOL_SOCKET as u32), (2, libc::SO_PEERCRED as u32)],
+    ),
     // A connection, or the listener, added to the worker's poll.
     Rule::syscall(libc::SYS_epoll_ctl),
     // The worker's wait, as glibc on x86-64 calls it.
@@ -493,6 +511,39 @@ mod tests {
 
     // The request is built in this file, so the number the header gives is
     // spelled out here.
+    // seccompiler compares the level and the option name as plain numbers, so
+    // this ties them to the constants `agent_socket::peer_uid` passes. It also
+    // keeps `ioctl` and the vsock worker's `getsockopt` the only rules with
+    // argument conditions, which is what docs/security.md says.
+    #[test]
+    fn getsockopt_is_pinned_to_peer_credentials() {
+        for thread in Thread::ALL {
+            let conditioned: BTreeSet<i64> = thread
+                .rules()
+                .filter(|rule| rule.request != Request::Any)
+                .map(|rule| rule.number)
+                .collect();
+            let mut want = BTreeSet::from([libc::SYS_ioctl]);
+            if thread == Thread::Vsock {
+                want.insert(libc::SYS_getsockopt);
+            }
+            assert_eq!(conditioned, want, "{thread:?}");
+        }
+        let pinned: Vec<_> = Thread::Vsock
+            .rules()
+            .filter(|rule| rule.number == libc::SYS_getsockopt)
+            .map(|rule| rule.request)
+            .collect();
+        assert!(
+            pinned
+                == [Request::Args(&[
+                    (1, libc::SOL_SOCKET as u32),
+                    (2, libc::SO_PEERCRED as u32)
+                ])],
+            "vsock's getsockopt rule is not SOL_SOCKET with SO_PEERCRED"
+        );
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn kvm_irq_line_is_the_headers_request() {
@@ -611,13 +662,14 @@ mod tests {
     }
 
     // The vsock worker parses the guest's packets. Beside `vmm` it has only the
-    // calls of its poll. It starts no thread, opens no socket of its own, makes
-    // no eventfd, and neither sends nor takes a descriptor.
+    // calls of its poll and the read of a peer's uid. It starts no thread,
+    // opens no socket of its own, makes no eventfd, and neither sends nor takes
+    // a descriptor.
     #[test]
     fn vsock_adds_only_its_poll_to_vmm_and_has_no_thread_or_descriptor_calls() {
         let vmm = numbers(Thread::Vmm);
         let vsock = numbers(Thread::Vsock);
-        let poll = named![SYS_epoll_ctl, SYS_epoll_pwait];
+        let poll = named![SYS_epoll_ctl, SYS_epoll_pwait, SYS_getsockopt];
         #[cfg(target_arch = "x86_64")]
         let poll = poll.into_iter().chain(named![SYS_epoll_wait]);
         let poll: Vec<_> = poll.into_iter().map(|(_, number)| number).collect();

@@ -25,6 +25,7 @@ use mio::{Events, Interest, Token};
 
 use super::muxer::{end_stream, host_has_ended, Muxer, ReadMode, RX_BUFFER_PAYLOAD};
 use super::packet::HDR_LEN;
+use crate::agent_socket::PeerGate;
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{worker, DescriptorChain, Queue};
 use crate::io_threads::HostWork;
@@ -378,6 +379,9 @@ impl Shared {
 pub(crate) struct Worker {
     /// The agent socket.
     listener: UnixListener,
+    /// The check every accepted connection passes before it is relayed or
+    /// parked.
+    gate: PeerGate,
     /// The connections and the packets framed for the guest.
     pub(super) muxer: Muxer,
     /// The guest RAM the queues and the buffers are in.
@@ -439,19 +443,21 @@ impl Drop for Worker {
 
 impl Worker {
     /// Returns the worker that serves the queues of `shared` in `ram` and
-    /// relays the connections on `listener`, which must be in non-blocking
-    /// mode.
+    /// relays the connections on `listener` that `gate` admits. The listener
+    /// must be in non-blocking mode.
     ///
     /// # Errors
     ///
     /// Errors if the poll cannot be made.
     pub(super) fn new(
         listener: UnixListener,
+        gate: PeerGate,
         ram: &Arc<GuestRam>,
         shared: &Arc<Shared>,
     ) -> io::Result<Self> {
         Ok(Self {
             listener,
+            gate,
             muxer: Muxer::new(),
             ram: Arc::clone(ram),
             shared: Arc::clone(shared),
@@ -783,9 +789,10 @@ impl Worker {
     /// Accepts at most [`ACCEPT_BURST`] of the connections queued on the agent
     /// socket.
     ///
-    /// Each goes to [`admit`](Self::admit), or waits in `parked` when the guest
-    /// reset the device during the turn. Returns whether the socket may have
-    /// more queued.
+    /// A connection the gate refuses is closed before it reaches the guest.
+    /// Each other goes to [`admit`](Self::admit), or waits in `parked` when the
+    /// guest reset the device during the turn. Returns whether the socket may
+    /// have more queued.
     fn accept(&mut self) -> bool {
         if self.accept_retry.is_some_and(|at| at > Instant::now()) {
             return false;
@@ -824,6 +831,9 @@ impl Worker {
                 }
             };
             self.accept_failure_reported = false;
+            if !self.gate.admits(&stream) {
+                continue;
+            }
             // The guest reset the device during this turn. The client waits for
             // the next activation, as one in the listener's backlog does.
             if self.current_activation() != self.activation {
@@ -1377,9 +1387,8 @@ mod tests {
                 2 * ACTIVATION_STRIDE as usize,
             )]));
             let shared = Arc::new(Shared::new(QUEUES).unwrap());
-            let listener =
-                bind(path.to_str().expect("the temporary path should be UTF-8")).unwrap();
-            let worker = Worker::new(listener, &ram, &shared).unwrap();
+            let bound = bind(path.to_str().expect("the temporary path should be UTF-8")).unwrap();
+            let worker = Worker::new(bound.listener, bound.gate, &ram, &shared).unwrap();
             let stop = StopSource::new().unwrap();
             worker.watch(&stop.token()).unwrap();
             let guest = Guest::with_buffers(&ram, BASE, size, split_header);
@@ -1505,6 +1514,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+
+    // A client running as another uid never reaches the guest: the worker
+    // closes it before the guest's agent is asked to accept it. A client of
+    // the VMM's own uid that connects next is relayed as before.
+    #[test]
+    fn client_of_another_user_is_closed_before_the_guest_sees_it() {
+        let mut fixture = Fixture::new("gate");
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        fixture.worker.gate = PeerGate::new(uid.wrapping_add(1));
+        let mut refused = fixture.connect();
+        fixture.step();
+        assert!(
+            fixture.guest.take_received().is_empty(),
+            "the guest was asked to accept a refused client"
+        );
+        // The worker closed it during the step, so a read that does not wait
+        // finds the end of the stream. One left open would block.
+        refused.set_nonblocking(true).unwrap();
+        match refused.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("the refused client was left open: {other:?}"),
+        }
+        fixture.worker.gate = PeerGate::new(uid);
+        fixture.accept_client(GUEST_BUF_ALLOC);
     }
 
     #[test]

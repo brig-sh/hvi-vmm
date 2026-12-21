@@ -59,8 +59,8 @@ mod muxer;
 mod packet;
 mod worker;
 
-pub(crate) use device::open;
 pub use device::VirtioVsock;
+pub(crate) use device::{open, Agent};
 pub use packet::{AGENT_PORT, GUEST_CID, HOST_CID};
 #[cfg(target_os = "macos")]
 pub(crate) use worker::BRIDGE_DESCRIPTORS;

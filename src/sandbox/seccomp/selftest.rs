@@ -36,6 +36,29 @@ struct Probe {
     run: fn(),
 }
 
+/// Reads the peer credentials of fd 1, as the vsock worker reads those of a
+/// connection it accepts.
+fn read_peer_credentials() {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: fd 1 is inherited, and the out-buffer is as long as the length
+    // passed with it. The filter passes the call before the kernel looks at the
+    // descriptor.
+    unsafe {
+        libc::getsockopt(
+            1,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+}
+
 /// The outcome an open has under the filters, a refusal in a glibc build and a
 /// trap in a musl build.
 const OPEN_OUTCOME: Outcome = if cfg!(target_env = "gnu") {
@@ -561,6 +584,44 @@ fn probes() -> Vec<Probe> {
                     )
                 };
             },
+        },
+        Probe {
+            what: "read a socket option other than SO_PEERCRED (vsock)",
+            thread: Thread::Vsock,
+            expected: Outcome::Trapped,
+            spawned: false,
+            // The getsockopt rule pins the level and the option name.
+            run: || {
+                let mut v: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: fd 1 is inherited, and the out-buffer is as long as
+                // the length passed with it.
+                unsafe {
+                    libc::getsockopt(
+                        1,
+                        libc::SOL_SOCKET,
+                        libc::SO_TYPE,
+                        (&mut v as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                };
+            },
+        },
+        Probe {
+            what: "read a peer's credentials (vmm)",
+            thread: Thread::Vmm,
+            expected: Outcome::Trapped,
+            spawned: false,
+            // Only the vsock worker checks a peer.
+            run: read_peer_credentials,
+        },
+        Probe {
+            what: "read a peer's credentials (vsock)",
+            thread: Thread::Vsock,
+            expected: Outcome::Allowed,
+            spawned: false,
+            // The vsock worker reads the uid of every connection it accepts.
+            run: read_peer_credentials,
         },
         Probe {
             what: "wait on a poll (vsock)",
