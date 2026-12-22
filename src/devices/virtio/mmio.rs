@@ -27,6 +27,7 @@
 //! The second and third ring registers take the spec's names, *driver* and
 //! *device*, where the kernel header names them *avail* and *used*.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use virtio_bindings::virtio_config::{
@@ -176,6 +177,11 @@ impl DeviceStatus {
 pub(crate) struct Interrupt {
     /// The state behind the lock.
     state: Mutex<InterruptState>,
+    /// Whether a device's thread marked the device as needing a reset.
+    ///
+    /// It is an atomic outside `state`, so a read of it does not take that
+    /// lock.
+    needs_reset: AtomicBool,
 }
 
 /// The state behind [`Interrupt`].
@@ -205,6 +211,7 @@ impl Interrupt {
                 irqfd_registered: false,
                 trigger,
             }),
+            needs_reset: AtomicBool::new(false),
         }
     }
 
@@ -239,6 +246,27 @@ impl Interrupt {
         let mut state = self.state.lock().unwrap();
         state.config_generation = state.config_generation.wrapping_add(1);
         state.raise(VIRTIO_MMIO_INT_CONFIG);
+    }
+
+    /// Marks the device as needing a reset and raises a configuration change
+    /// notification, as a failed activation does.
+    ///
+    /// It takes the interrupt's lock alone, so it does not wait for a vCPU that
+    /// holds the transport's state. A reset clears the mark.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn signal_needs_reset(&self) {
+        self.needs_reset.store(true, Ordering::SeqCst);
+        self.signal_config_change();
+    }
+
+    /// Returns whether a device's thread marked the device as needing a reset.
+    fn needs_reset(&self) -> bool {
+        self.needs_reset.load(Ordering::SeqCst)
+    }
+
+    /// Clears the mark a device's thread set.
+    fn clear_needs_reset(&self) {
+        self.needs_reset.store(false, Ordering::SeqCst);
     }
 
     /// Raises the notification `bit`.
@@ -504,6 +532,7 @@ impl<D: virtio::Device> Transport<D> {
                         .get(state.queue_select as usize)
                         .map_or(0, |&size| u32::from(size)),
                     QUEUE_READY => u32::from(state.is_queue_ready(state.queue_select as usize)),
+                    STATUS if self.interrupt.needs_reset() => state.status.to_bits() | NEEDS_RESET,
                     STATUS => state.status.to_bits(),
                     _ => 0,
                 }
@@ -529,7 +558,7 @@ impl<D: virtio::Device> Transport<D> {
     /// Passes a notification of `queue` to the device, when the device is live
     /// and has the queue.
     fn notify(&self, queue: u32) {
-        let live = self.state.lock().unwrap().is_live();
+        let live = self.state.lock().unwrap().is_live() && !self.interrupt.needs_reset();
         let Some(queue) = u16::try_from(queue)
             .ok()
             .filter(|&queue| usize::from(queue) < self.queue_max_sizes.len())
@@ -559,8 +588,12 @@ impl<D: virtio::Device> Transport<D> {
                 self.reset(&mut state);
                 Vec::new()
             } else if value & FAILED != 0 {
-                state.status.insert(FAILED);
-                self.device.lock().unwrap().driver_failed();
+                // A driver can write FAILED again, and a device's
+                // `driver_failed` may queue work on each call.
+                if state.status.is_disjoint(FAILED) {
+                    state.status.insert(FAILED);
+                    self.device.lock().unwrap().driver_failed();
+                }
                 Vec::new()
             } else if previous != Some(state.status.to_bits()) {
                 Vec::new()
@@ -629,6 +662,9 @@ impl<D: virtio::Device> Transport<D> {
     fn reset(&self, state: &mut TransportState) {
         self.interrupt.reset();
         self.device.lock().unwrap().reset();
+        // A device's thread can mark a failure up to the end of the device's
+        // reset, which waits for it.
+        self.interrupt.clear_needs_reset();
         *state = TransportState::new(&self.queue_max_sizes);
     }
 
@@ -1086,6 +1122,8 @@ mod tests {
         config_writes: Vec<(u64, Vec<u8>)>,
         /// The resets since the stub was built.
         resets: usize,
+        /// The times the transport said the driver had failed.
+        failures: usize,
     }
 
     impl Stub {
@@ -1099,6 +1137,7 @@ mod tests {
                 refuse_activation: false,
                 config_writes: Vec::new(),
                 resets: 0,
+                failures: 0,
             }
         }
     }
@@ -1150,6 +1189,10 @@ mod tests {
             self.resets += 1;
             self.queues.clear();
             self.state = DeviceState::Inactive;
+        }
+
+        fn driver_failed(&mut self) {
+            self.failures += 1;
         }
     }
 
@@ -1268,6 +1311,19 @@ mod tests {
             STATUS_STEPS[0] | FAILED,
             "no step after FAILED"
         );
+    }
+
+    #[test]
+    fn device_is_told_of_failed_once_until_a_reset() {
+        let driver = driver();
+        driver.start(&[RINGS]);
+        for _ in 0..3 {
+            driver.write(STATUS, STATUS_STEPS[3] | FAILED);
+        }
+        assert_eq!(driver.device.lock().unwrap().failures, 1);
+        driver.reset();
+        driver.write(STATUS, FAILED);
+        assert_eq!(driver.device.lock().unwrap().failures, 2);
     }
 
     #[test]
@@ -1402,6 +1458,21 @@ mod tests {
         assert!(device.state.is_active());
         let ready: Vec<bool> = device.queues.iter().map(Option::is_some).collect();
         assert_eq!(ready, [true, false]);
+    }
+
+    // A device's thread reports a failure that comes after DRIVER_OK.
+    #[test]
+    fn device_marked_as_needing_a_reset_reports_it_until_a_reset() {
+        let driver = driver();
+        driver.start(&[RINGS]);
+        driver.transport.interrupt.signal_needs_reset();
+        assert_ne!(driver.read(STATUS) & NEEDS_RESET, 0, "NEEDS_RESET is set");
+        let notified = driver.device.lock().unwrap().notified.len();
+        driver.notify(0);
+        assert_eq!(driver.device.lock().unwrap().notified.len(), notified);
+        assert_ne!(driver.read(INTERRUPT_STATUS) & VIRTIO_MMIO_INT_CONFIG, 0);
+        driver.reset();
+        assert_eq!(driver.read(STATUS), 0, "a reset clears NEEDS_RESET");
     }
 
     #[test]

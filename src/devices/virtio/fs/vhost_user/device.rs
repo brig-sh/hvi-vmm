@@ -18,6 +18,7 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,8 @@ fn queue_count(request_queues: usize) -> usize {
 pub struct ShutdownFds {
     /// The vhost-user socket to the daemon, as a descriptor of its own.
     socket: Arc<OwnedFd>,
+    /// Whether this shutdown has begun, which the connection's thread reads.
+    stopping: Arc<AtomicBool>,
 }
 
 impl ShutdownFds {
@@ -64,9 +67,16 @@ impl ShutdownFds {
     ///
     /// The device stays usable, and its messages fail from then on.
     pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
         shutdown(&*self.socket);
     }
 }
+
+/// How long a DRIVER_OK waits for the daemon's answer to the handover.
+///
+/// The daemon records the rings and maps guest RAM before it answers, and
+/// neither depends on what the guest is doing.
+const HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long [`VhostUserFs::connect`] waits for a daemon's socket, so a daemon
 /// started beside hvi has time to listen.
@@ -121,8 +131,9 @@ pub fn connect_timeout(socket: &Path, timeout: Duration) -> io::Result<UnixStrea
 ///
 /// The connection's thread sends the messages of a handover and of a reset, and
 /// the device waits for it. A message waits on the daemon until it answers, so
-/// a daemon that stops answering holds the thread and the device until
-/// [`ShutdownFds::shutdown`] ends the connection.
+/// a daemon that stops answering holds the thread until
+/// [`ShutdownFds::shutdown`] ends the connection. A reset waits with it, and a
+/// handover for a few seconds.
 pub struct VhostUserFs {
     /// The mount tag, for log lines and errors.
     tag: String,
@@ -132,6 +143,8 @@ pub struct VhostUserFs {
     requests: Requests,
     /// The vhost-user socket to the daemon, as a descriptor of its own.
     socket: Arc<OwnedFd>,
+    /// Whether the VMM's stop has begun to shut the socket down.
+    stopping: Arc<AtomicBool>,
     /// The memfd behind guest RAM, which the daemon maps.
     ram_fd: RawFd,
     /// The eventfd per queue that a queue notification writes for the daemon.
@@ -144,6 +157,8 @@ pub struct VhostUserFs {
     device_features: u64,
     /// The largest size of each queue, the hiprio queue first.
     queue_max_sizes: Vec<u16>,
+    /// How long a DRIVER_OK waits for the daemon's answer to the handover.
+    handover_timeout: Duration,
 }
 
 impl VhostUserFs {
@@ -254,33 +269,38 @@ impl VhostUserFs {
         let mut kick = Vec::with_capacity(queues);
         let mut call = Vec::with_capacity(queues);
         for _ in 0..queues {
-            // The kick side is only written, by KVM or by the vCPU thread that
-            // passes the device a queue notification. The call side is an
-            // irqfd, or is read by a thread per queue that blocks on it.
+            // The kick side is only written: by KVM, by the vCPU thread that
+            // passes the device a queue notification, and by the connection's
+            // thread after a late handover. The call side is an irqfd, or is
+            // read by a thread per queue that blocks on it.
             kick.push(EventFd::new(libc::EFD_NONBLOCK)?);
             call.push(EventFd::new(0)?);
         }
 
         let kick: Arc<[EventFd]> = kick.into();
         let call: Arc<[EventFd]> = call.into();
+        let stopping = Arc::new(AtomicBool::new(false));
         let (connection, requests) = Connection::new(
             frontend,
             tag,
             protocol_features_offered,
             Arc::clone(&kick),
             Arc::clone(&call),
+            Arc::clone(&stopping),
         )?;
         Ok(Self {
             tag: tag.to_string(),
             connection: Some(connection),
             requests,
             socket,
+            stopping,
             ram_fd,
             kick,
             call,
             config: config_space::encode(tag, request_queues as u32),
             device_features: offered & GUEST_FEATURES,
             queue_max_sizes: vec![queue_size; queues],
+            handover_timeout: HANDOVER_TIMEOUT,
         })
     }
 
@@ -322,12 +342,13 @@ impl VhostUserFs {
     /// Returns what a shutdown needs, which it uses without taking the device
     /// lock.
     ///
-    /// A handover that waits on an unresponsive daemon holds that lock, and
-    /// only the shutdown frees it.
+    /// A reset that waits on an unresponsive daemon holds that lock, and only
+    /// the shutdown frees it.
     #[must_use]
     pub fn shutdown_fds(&self) -> ShutdownFds {
         ShutdownFds {
             socket: Arc::clone(&self.socket),
+            stopping: Arc::clone(&self.stopping),
         }
     }
 
@@ -337,9 +358,15 @@ impl VhostUserFs {
         self.connection.take()
     }
 
-    /// Returns what a handover sends the daemon, which is the features the
-    /// driver accepted, guest RAM and the ready `queues`.
-    fn handover(&self, mem: &GuestRam, driver_features: u64, queues: &[Option<Queue>]) -> Handover {
+    /// Returns what a handover needs: the features the driver accepted, guest
+    /// RAM, the ready `queues` and the device's `interrupt`.
+    fn handover(
+        &self,
+        mem: &GuestRam,
+        driver_features: u64,
+        queues: &[Option<Queue>],
+        interrupt: Arc<Interrupt>,
+    ) -> Handover {
         let rings = queues
             .iter()
             .enumerate()
@@ -366,6 +393,7 @@ impl VhostUserFs {
             driver_features,
             regions: self.memory_table(mem),
             rings,
+            interrupt,
         }
     }
 
@@ -414,12 +442,28 @@ impl virtio::Device for VhostUserFs {
         ram: &GuestRam,
         driver_features: u64,
         queues: Vec<Option<Queue>>,
-        _interrupt: Arc<Interrupt>,
+        interrupt: Arc<Interrupt>,
     ) -> io::Result<()> {
-        let handover = self.handover(ram, driver_features, &queues);
-        if let Err(e) = self.requests.call(Request::Handover(handover)) {
+        let handover = self.handover(ram, driver_features, &queues, interrupt);
+        let Some(handed_over) = self
+            .requests
+            .call_timeout(Request::Handover(handover), self.handover_timeout)
+        else {
+            // The rings are the daemon's from here on, whenever it reads the
+            // messages. The driver's requests wait in them until then.
+            stderrln!(
+                "{LOG_PREFIX} virtio-fs {}: handing over the queues: the daemon has not answered \
+                 within {:?}; the guest's requests wait for it",
+                self.tag,
+                self.handover_timeout
+            );
+            return Ok(());
+        };
+        if let Err(e) = handed_over {
             // The daemon may already serve the queues sent before the failure.
-            virtio::Device::reset(self);
+            // The guest reuses the rings only after a reset, which waits for
+            // this request too, so nothing waits here.
+            let _ = self.requests.post(Request::Reset);
             return Err(io::Error::other(format!("virtio-fs {}: {e}", self.tag)));
         }
         Ok(())
@@ -442,6 +486,13 @@ impl virtio::Device for VhostUserFs {
         // A reset goes ahead whatever the daemon answers, and with no thread to
         // ask.
         let _ = self.requests.call(Request::Reset);
+    }
+
+    // The daemon serves the queues from its own process, which the transport's
+    // refusal of a notification does not reach. The guest reuses the rings only
+    // after a reset, which waits for this request too, so nothing waits here.
+    fn driver_failed(&mut self) {
+        let _ = self.requests.post(Request::Reset);
     }
 }
 
@@ -488,14 +539,14 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::JoinHandle;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use vhost::vhost_user::message::{
         FrontendReq, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
     };
     use virtio_bindings::virtio_config::{
-        VIRTIO_CONFIG_S_FAILED as FAILED, VIRTIO_CONFIG_S_NEEDS_RESET as NEEDS_RESET,
-        VIRTIO_F_VERSION_1,
+        VIRTIO_CONFIG_S_DRIVER_OK as DRIVER_OK, VIRTIO_CONFIG_S_FAILED as FAILED,
+        VIRTIO_CONFIG_S_NEEDS_RESET as NEEDS_RESET, VIRTIO_F_VERSION_1,
     };
 
     use vmm_sys_util::eventfd::EventFd;
@@ -507,7 +558,7 @@ mod tests {
         self, CountingTrigger, Driver, IrqfdTrigger, Rings,
     };
     use crate::devices::virtio::mmio::{Interrupt, QUEUE_NUM_MAX, QUEUE_READY, QUEUE_SEL, STATUS};
-    use crate::devices::virtio::Device as _;
+    use crate::devices::virtio::{Device as _, Queue};
     use crate::io_threads::HostWork;
     use crate::memory::{GuestRam, RamRegion, SharedRam};
     use crate::teardown::StopSource;
@@ -554,6 +605,9 @@ mod tests {
         /// How long it waits after it reads `SET_FEATURES`, before it reads the
         /// rest of the handover.
         handover_delay: Duration,
+        /// Whether it closes the socket after that wait, with the handover
+        /// unanswered.
+        exit_in_handover: bool,
     }
 
     impl Default for DaemonConfig {
@@ -563,6 +617,7 @@ mod tests {
                 protocol_features: VhostUserProtocolFeatures::MQ,
                 replies: ReplyPolicy::All,
                 handover_delay: Duration::ZERO,
+                exit_in_handover: false,
             }
         }
     }
@@ -625,6 +680,7 @@ mod tests {
             protocol_features,
             replies,
             handover_delay,
+            exit_in_handover,
         } = config;
         let mut wrong_reply_sent = false;
         let mut handing_over = false;
@@ -641,6 +697,9 @@ mod tests {
             if request == FrontendReq::SET_FEATURES {
                 handing_over = true;
                 std::thread::sleep(handover_delay);
+                if exit_in_handover {
+                    break;
+                }
             }
             let reply = match request {
                 _ if handing_over && matches!(replies, ReplyPolicy::AttachOnly) => None,
@@ -1147,7 +1206,7 @@ mod tests {
     fn shutdown_frees_a_driver_ok_waiting_on_a_silent_daemon() {
         let (daemon, stream) = Daemon::spawn(ReplyPolicy::AttachOnly);
         let (ram, mem) = guest_ram();
-        let driver = driver(stream, &mem, ram.as_raw_fd());
+        let driver = driver_with_timeout(stream, &mem, ram.as_raw_fd(), Duration::from_secs(600));
         let stop = driver.device.lock().unwrap().shutdown_fds();
 
         let (tx, rx) = mpsc::channel();
@@ -1164,6 +1223,292 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("the shutdown freed DRIVER_OK");
         drop(starting.join().expect("the starting thread"));
+        daemon.join();
+    }
+
+    /// Returns a driver of a device whose DRIVER_OK waits `timeout` for the
+    /// daemon behind `stream`.
+    fn driver_with_timeout(
+        stream: UnixStream,
+        mem: &Arc<GuestRam>,
+        ram_fd: i32,
+        timeout: Duration,
+    ) -> Driver<VhostUserFs> {
+        let driver = driver(stream, mem, ram_fd);
+        driver.device.lock().unwrap().handover_timeout = timeout;
+        driver
+    }
+
+    /// Returns a stand-in daemon that takes `delay` to answer a handover.
+    fn slow_daemon(delay: Duration) -> (Daemon, UnixStream) {
+        DaemonConfig {
+            handover_delay: delay,
+            ..DaemonConfig::default()
+        }
+        .spawn()
+    }
+
+    #[test]
+    fn driver_ok_returns_when_a_silent_daemon_passes_the_limit() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::AttachOnly);
+        let (ram, mem) = guest_ram();
+        let driver = driver_with_timeout(stream, &mem, ram.as_raw_fd(), Duration::from_millis(50));
+
+        let (tx, rx) = mpsc::channel();
+        let starting = std::thread::spawn(move || {
+            driver.start(&[rings(BASE)]);
+            tx.send(()).expect("the test is waiting");
+            driver
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("DRIVER_OK returned at its limit");
+        let driver = starting.join().expect("the starting thread");
+        let status = driver.read(STATUS);
+        assert_ne!(status & DRIVER_OK, 0, "DRIVER_OK is set");
+        assert_eq!(status & NEEDS_RESET, 0, "the device failed");
+        driver.device.lock().unwrap().shutdown_fds().shutdown();
+        drop(driver);
+        daemon.join();
+    }
+
+    #[test]
+    fn failed_driver_takes_the_rings_back() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::All);
+        let (ram, mem) = guest_ram();
+        let driver = driver(stream, &mem, ram.as_raw_fd());
+        driver.start(&[rings(BASE)]);
+        driver.write(STATUS, driver.read(STATUS) | FAILED);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !daemon.requests().contains(&FrontendReq::GET_VRING_BASE) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(daemon.requests().contains(&FrontendReq::GET_VRING_BASE));
+        // The reset finds no ring left with the daemon.
+        driver.reset();
+        drop(driver);
+        let taken_back = daemon
+            .join()
+            .iter()
+            .filter(|&&request| request == FrontendReq::GET_VRING_BASE)
+            .count();
+        assert_eq!(taken_back, 1);
+    }
+
+    // The thread is waiting on the daemon, and the write of FAILED must not
+    // wait for it.
+    #[test]
+    fn failed_driver_does_not_wait_for_a_silent_daemon() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::AttachOnly);
+        let (ram, mem) = guest_ram();
+        let driver = driver_with_timeout(stream, &mem, ram.as_raw_fd(), Duration::from_millis(50));
+        driver.start(&[rings(BASE)]);
+
+        let (tx, rx) = mpsc::channel();
+        let failing = std::thread::spawn(move || {
+            driver.write(STATUS, driver.read(STATUS) | FAILED);
+            tx.send(()).expect("the test is waiting");
+            driver
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the write of FAILED returned");
+        let driver = failing.join().expect("the failing thread");
+        driver.device.lock().unwrap().shutdown_fds().shutdown();
+        drop(driver);
+        daemon.join();
+    }
+
+    /// Returns two queues whose handover fails with the first one sent and the
+    /// connection sound: the second queue's rings have no address in `mem`.
+    ///
+    /// The transport refuses such rings, so a test that uses them activates
+    /// the device itself.
+    fn queues_with_an_unmapped_second(mem: &GuestRam) -> Vec<Option<Queue>> {
+        let other = SharedRam::new(RamRegion::ALIGN as usize).expect("allocate");
+        let elsewhere = BASE + RamRegion::ALIGN;
+        let other_mem = GuestRam::new(&other, &[other.region_at(elsewhere)]).expect("map");
+        vec![
+            Some(testing::ready_queue(1024, rings(BASE), mem)),
+            Some(testing::ready_queue(1024, rings(elsewhere), &other_mem)),
+        ]
+    }
+
+    #[test]
+    fn failed_handover_takes_the_rings_back_without_a_wait() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::AttachOnly);
+        let (ram, mem) = guest_ram();
+        let queues = queues_with_an_unmapped_second(&mem);
+        let mut dev = spawn_connection(
+            VhostUserFs::from_stream(stream, "t", 1, 1024, ram.as_raw_fd()).expect("handshake"),
+        );
+        let (interrupt, _trigger) = testing::enabled_interrupt();
+
+        let (tx, rx) = mpsc::channel();
+        let activating = std::thread::spawn(move || {
+            let activated = dev.activate(&mem, 1 << VIRTIO_F_VERSION_1, queues, interrupt);
+            tx.send(activated.is_err()).expect("the test is waiting");
+            dev
+        });
+        let failed = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the failed DRIVER_OK returned");
+        assert!(failed, "the handover succeeded");
+        let dev = activating.join().expect("the activating thread");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !daemon.requests().contains(&FrontendReq::GET_VRING_BASE) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(daemon.requests().contains(&FrontendReq::GET_VRING_BASE));
+        dev.shutdown_fds().shutdown();
+        drop(dev);
+        assert!(daemon.join().contains(&FrontendReq::SET_VRING_ADDR));
+    }
+
+    // With no time to wait, the vCPU has left before the handover fails, or
+    // takes the failure and asks for the rings itself. A guest's notification
+    // reaches the daemon through the queue's eventfd whatever the device's
+    // status reads, so the rings do not stay with it.
+    #[test]
+    fn handover_that_fails_past_the_limit_takes_the_rings_back() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::All);
+        let (ram, mem) = guest_ram();
+        let queues = queues_with_an_unmapped_second(&mem);
+        let mut dev = spawn_connection(
+            VhostUserFs::from_stream(stream, "t", 1, 1024, ram.as_raw_fd()).expect("handshake"),
+        );
+        dev.handover_timeout = Duration::ZERO;
+        let (interrupt, _trigger) = testing::enabled_interrupt();
+        let _ = dev.activate(&mem, 1 << VIRTIO_F_VERSION_1, queues, interrupt);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !daemon.requests().contains(&FrontendReq::GET_VRING_BASE) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(daemon.requests().contains(&FrontendReq::GET_VRING_BASE));
+        drop(dev);
+        assert!(daemon.join().contains(&FrontendReq::SET_VRING_ADDR));
+    }
+
+    // The driver may have notified a queue while the daemon had not enabled it,
+    // and a daemon can drop such a notification. The transport's own
+    // notification at DRIVER_OK is one of those.
+    #[test]
+    fn handover_answered_past_the_limit_notifies_each_queue() {
+        let (daemon, stream) = slow_daemon(Duration::from_millis(300));
+        let (ram, mem) = guest_ram();
+        let driver = driver_with_timeout(stream, &mem, ram.as_raw_fd(), Duration::from_millis(50));
+        driver.start(&[rings(BASE), rings(BASE + 0x1000)]);
+        // Each queue gets the transport's notification at DRIVER_OK and the
+        // thread's once the daemon has answered.
+        let answered = Instant::now() + Duration::from_secs(10);
+        let mut counts = vec![0, 0];
+        while counts != [2, 2] && Instant::now() < answered {
+            std::thread::sleep(Duration::from_millis(10));
+            for (count, new) in counts.iter_mut().zip(kick_counts(&driver)) {
+                *count += new;
+            }
+        }
+        assert_eq!(counts, [2, 2]);
+        drop(driver);
+        daemon.join();
+    }
+
+    #[test]
+    fn handover_answered_within_the_limit_notifies_no_queue() {
+        let (daemon, stream) = slow_daemon(HANDOVER_DELAY);
+        let (ram, mem) = guest_ram();
+        let driver = driver_with_timeout(stream, &mem, ram.as_raw_fd(), Duration::from_secs(60));
+        driver.start(&[rings(BASE)]);
+        // The reset is answered after the handover has ended on the thread.
+        driver.reset();
+        assert_eq!(kick_counts(&driver), [1, 0], "the transport's at DRIVER_OK");
+        drop(driver);
+        daemon.join();
+    }
+
+    // The driver was told the device is live at the limit, so the failure
+    // reaches it as a device that needs a reset.
+    #[test]
+    fn handover_that_fails_past_the_limit_marks_the_device() {
+        let (daemon, stream) = DaemonConfig {
+            handover_delay: Duration::from_millis(300),
+            exit_in_handover: true,
+            ..DaemonConfig::default()
+        }
+        .spawn();
+        let (ram, mem) = guest_ram();
+        let driver = driver_with_timeout(stream, &mem, ram.as_raw_fd(), Duration::from_millis(50));
+        driver.start(&[rings(BASE)]);
+        daemon.join();
+        let end = Instant::now() + Duration::from_secs(10);
+        while driver.read(STATUS) & NEEDS_RESET == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(driver.read(STATUS) & NEEDS_RESET, 0, "NEEDS_RESET is set");
+    }
+
+    // The shutdown at the VMM's stop fails the answer the thread still waits
+    // for. That is no failure of the export, and the driver is told nothing.
+    #[test]
+    fn stop_during_a_handover_past_the_limit_marks_no_device() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::AttachOnly);
+        let (ram, mem) = guest_ram();
+        let driver = driver_with_timeout(stream, &mem, ram.as_raw_fd(), Duration::from_millis(50));
+        driver.start(&[rings(BASE)]);
+        let raised = driver.trigger.count();
+        driver.device.lock().unwrap().shutdown_fds().shutdown();
+        // The device's reset is answered after the thread has ended the
+        // handover. The transport's would clear a mark.
+        driver.device.lock().unwrap().reset();
+        assert_eq!(driver.read(STATUS) & NEEDS_RESET, 0, "NEEDS_RESET is set");
+        assert_eq!(driver.trigger.count(), raised, "the driver was interrupted");
+        drop(driver);
+        daemon.join();
+    }
+
+    // A reset is what keeps the daemon out of memory the guest reuses. The
+    // messages of the handover come first on the socket, so the reset returns
+    // once the daemon has answered both.
+    #[test]
+    fn reset_waits_for_a_handover_still_in_progress() {
+        let delay = Duration::from_millis(300);
+        let (daemon, stream) = slow_daemon(delay);
+        let (ram, mem) = guest_ram();
+        let driver = driver_with_timeout(stream, &mem, ram.as_raw_fd(), Duration::from_millis(50));
+        let started = Instant::now();
+        driver.start(&[rings(BASE)]);
+        driver.reset();
+        assert!(started.elapsed() >= delay, "the reset left the handover");
+        drop(driver);
+        let seen = daemon.join();
+        let position = |request| seen.iter().position(|&r| r == request);
+        let handed_over = position(FrontendReq::SET_VRING_KICK).expect("a handover");
+        let taken_back = position(FrontendReq::GET_VRING_BASE).expect("a reset");
+        assert!(handed_over < taken_back, "{seen:?}");
+    }
+
+    // The daemon was sent the queues and has not answered, so nothing says it
+    // has stopped using them.
+    #[test]
+    fn reset_waits_for_a_silent_daemon_past_the_handover_limit() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::AttachOnly);
+        let (ram, mem) = guest_ram();
+        let driver = driver_with_timeout(stream, &mem, ram.as_raw_fd(), Duration::from_millis(50));
+        driver.start(&[rings(BASE)]);
+        let stop = driver.device.lock().unwrap().shutdown_fds();
+
+        let (tx, rx) = mpsc::channel();
+        let resetting = std::thread::spawn(move || {
+            driver.reset();
+            tx.send(()).expect("the test is waiting");
+            driver
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the reset returned with no answer from the daemon"
+        );
+        stop.shutdown();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the shutdown freed the reset");
+        drop(resetting.join().expect("the resetting thread"));
         daemon.join();
     }
 

@@ -447,8 +447,9 @@ const NET: &[Rule] = &[
 ///
 /// Beyond the reasons the base gives, these threads make:
 ///
-/// - `write` for the line about a message that fails, and the irqfd write that
-///   raises the export's interrupt.
+/// - `write` for the lines about a daemon that fails or is late, the queue
+///   notifications after a late handover, and the irqfd write that raises the
+///   export's interrupt.
 /// - `futex` for the lock and the condition variable a request's sender waits
 ///   on, and the interrupt's lock.
 /// - `poll` for the wait on the wake and on a queue's call descriptor, beside

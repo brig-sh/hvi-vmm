@@ -559,6 +559,64 @@ mod socket {
             .assert_stopped(Stop::Requested(libc::SIGTERM));
     }
 
+    // A stopped daemon reads nothing, so the handover gets no answer, and the
+    // DRIVER_OK that binding the driver writes returns at hvi's limit. The
+    // mount's first request then waits in its queue until the daemon runs.
+    #[test]
+    fn daemon_that_answers_a_handover_late_serves_the_export() {
+        let dir = export_dir("export");
+        std::fs::write(dir.join("file"), "late\n").unwrap();
+        let mut export = FsExport::new(&dir, "export");
+        let vm = Vm::builder().fs(&export).boot();
+        vm.sh("mkdir -p /mnt/export && \
+             basename $(readlink /sys/bus/virtio/drivers/virtiofs/virtio*) > /tmp/dev && \
+             cat /tmp/dev > /sys/bus/virtio/drivers/virtiofs/unbind")
+            .assert_success();
+        let daemon = export
+            .daemon_mut()
+            .expect("a Linux export should have a daemon");
+        daemon.signal(libc::SIGSTOP);
+        let binding = Instant::now();
+        vm.sh("cat /tmp/dev > /sys/bus/virtio/drivers/virtiofs/bind; true")
+            .assert_success();
+        let bound = binding.elapsed();
+        let waited = vm.stderr_shows(
+            "handing over the queues: the daemon has not answered within 5s",
+            Duration::from_secs(10),
+        );
+        vm.sh(
+            "(mount -t virtiofs export /mnt/export && cat /mnt/export/file > /tmp/read) \
+             >/dev/null 2>&1 &",
+        )
+        .assert_success();
+        // The mount sends FUSE_INIT and returns, and the read waits for the
+        // session that request starts. So the guest has notified the queue, and
+        // the stopped daemon has read none of it.
+        let tries = Suite::get().timeout(Duration::from_secs(10)).as_millis() / 100;
+        vm.sh(&format!(
+            "for i in $(seq {tries}); do \
+               cat /proc/[0-9]*/wchan 2>/dev/null | grep -q fuse_get_req && exit 0; \
+               sleep 0.1; \
+             done; cat /proc/[0-9]*/wchan; exit 1"
+        ))
+        .assert_success();
+        daemon.signal(libc::SIGCONT);
+        let read = vm
+            .sh(&format!(
+                "for i in $(seq {tries}); do [ -s /tmp/read ] && break; sleep 0.1; done; \
+                 cat /tmp/read"
+            ))
+            .stdout;
+        let run = vm.power_off();
+        assert!(waited, "hvi did not end the wait: {}", run.context());
+        assert_eq!(read, "late\n", "{}", run.context());
+        let limit = Suite::get().timeout(Duration::from_secs(15));
+        assert!(
+            bound >= Duration::from_secs(5) && bound < limit,
+            "the bind took {bound:?}"
+        );
+    }
+
     // The daemon exits once hvi's connection to it closes.
     #[test]
     fn stop_signal_during_writes_to_an_export_ends_the_run_and_the_daemon() {
