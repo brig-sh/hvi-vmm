@@ -666,6 +666,19 @@ fn probes() -> Vec<Probe> {
             },
         },
         Probe {
+            what: "look at a socket's next byte (fs)",
+            thread: Thread::Fs,
+            expected: Outcome::Allowed,
+            spawned: false,
+            // The connection thread looks at a socket its daemon may have
+            // closed.
+            // SAFETY: a receive on a descriptor that is not open, which the
+            // kernel refuses with EBADF once the filter has passed it.
+            run: || {
+                unsafe { libc::recv(-1, std::ptr::null_mut(), 0, libc::MSG_PEEK) };
+            },
+        },
+        Probe {
             what: "shut a socket down (fs)",
             thread: Thread::Fs,
             expected: Outcome::Allowed,
