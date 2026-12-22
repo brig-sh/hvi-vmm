@@ -15,7 +15,7 @@
 //! The vhost-user frontend of one export.
 
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +28,7 @@ use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use vmm_sys_util::eventfd::EventFd;
 
-use super::connection::{shutdown, Connection, Handover, Request, Requests};
+use super::connection::{Connection, Handover, Request, Requests, Socket};
 use crate::devices::virtio::fs::config_space;
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, Queue};
@@ -62,8 +62,8 @@ fn queue_count(request_queues: usize) -> usize {
 /// device itself.
 #[derive(Clone, Debug)]
 pub struct ShutdownFds {
-    /// The vhost-user socket to the daemon, as a descriptor of its own.
-    socket: Arc<OwnedFd>,
+    /// The vhost-user socket to the daemon.
+    socket: Arc<Socket>,
     /// Whether this shutdown has begun, which the connection's thread reads.
     stopping: Arc<AtomicBool>,
 }
@@ -74,7 +74,7 @@ impl ShutdownFds {
     /// The device stays usable, and its messages fail from then on.
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
-        shutdown(&*self.socket);
+        self.socket.shutdown();
     }
 }
 
@@ -147,8 +147,8 @@ pub struct VhostUserFs {
     connection: Option<Connection>,
     /// The device's end of the connection.
     requests: Requests,
-    /// The vhost-user socket to the daemon, as a descriptor of its own.
-    socket: Arc<OwnedFd>,
+    /// The vhost-user socket to the daemon.
+    socket: Arc<Socket>,
     /// Whether the VMM's stop has begun to shut the socket down.
     stopping: Arc<AtomicBool>,
     /// The memfd behind guest RAM, which the daemon maps.
@@ -209,7 +209,7 @@ impl VhostUserFs {
         ram_fd: RawFd,
     ) -> io::Result<Self> {
         let queues = queue_count(request_queues);
-        let socket = Arc::new(OwnedFd::from(stream.try_clone()?));
+        let socket = Arc::new(Socket::new(&stream)?);
         let frontend = Frontend::from_stream(stream, queues as u64);
         Self::from_frontend(frontend, socket, tag, request_queues, queue_size, ram_fd)
     }
@@ -217,7 +217,7 @@ impl VhostUserFs {
     /// Runs the feature handshake and builds the device around `frontend`.
     fn from_frontend(
         mut frontend: Frontend,
-        socket: Arc<OwnedFd>,
+        socket: Arc<Socket>,
         tag: &str,
         request_queues: usize,
         queue_size: u16,
@@ -288,6 +288,7 @@ impl VhostUserFs {
         let stopping = Arc::new(AtomicBool::new(false));
         let (connection, requests) = Connection::new(
             frontend,
+            Arc::clone(&socket),
             tag,
             protocol_features_offered,
             Arc::clone(&kick),
@@ -554,6 +555,7 @@ mod tests {
         VIRTIO_CONFIG_S_DRIVER_OK as DRIVER_OK, VIRTIO_CONFIG_S_FAILED as FAILED,
         VIRTIO_CONFIG_S_NEEDS_RESET as NEEDS_RESET, VIRTIO_F_VERSION_1,
     };
+    use virtio_bindings::virtio_mmio::VIRTIO_MMIO_CONFIG_GENERATION;
 
     use vmm_sys_util::eventfd::EventFd;
 
@@ -614,6 +616,11 @@ mod tests {
         /// Whether it closes the socket after that wait, with the handover
         /// unanswered.
         exit_in_handover: bool,
+        /// Whether it closes the socket once it has answered a handover.
+        exit_after_handover: bool,
+        /// Whether it sends one byte that no request asked for once it has
+        /// answered a handover.
+        stray_byte_after_handover: bool,
     }
 
     impl Default for DaemonConfig {
@@ -623,7 +630,9 @@ mod tests {
                 protocol_features: VhostUserProtocolFeatures::MQ,
                 replies: ReplyPolicy::All,
                 handover_delay: Duration::ZERO,
+                exit_after_handover: false,
                 exit_in_handover: false,
+                stray_byte_after_handover: false,
             }
         }
     }
@@ -687,6 +696,8 @@ mod tests {
             replies,
             handover_delay,
             exit_in_handover,
+            exit_after_handover,
+            stray_byte_after_handover,
         } = config;
         let mut wrong_reply_sent = false;
         let mut handing_over = false;
@@ -736,6 +747,14 @@ mod tests {
                 message.extend_from_slice(&payload);
                 if socket.write_all(&message).is_err() {
                     break;
+                }
+                if handing_over && request == FrontendReq::GET_FEATURES {
+                    if exit_after_handover {
+                        break;
+                    }
+                    if stray_byte_after_handover && socket.write_all(&[0]).is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -1516,6 +1535,91 @@ mod tests {
             .expect("the shutdown freed the reset");
         drop(resetting.join().expect("the resetting thread"));
         daemon.join();
+    }
+
+    #[test]
+    fn daemon_that_closes_its_socket_ends_the_connection() {
+        let (daemon, stream) = DaemonConfig {
+            exit_after_handover: true,
+            ..DaemonConfig::default()
+        }
+        .spawn();
+        let (ram, mem) = guest_ram();
+        let driver = driver(stream, &mem, ram.as_raw_fd());
+        driver.start(&[rings(BASE)]);
+        assert_ne!(driver.read(STATUS) & DRIVER_OK, 0, "the handover failed");
+        daemon.join();
+        // A closed socket stays readable, and each time the thread acts on it
+        // the device's configuration generation goes up.
+        let generation = || driver.read(u64::from(VIRTIO_MMIO_CONFIG_GENERATION));
+        let end = Instant::now() + Duration::from_secs(10);
+        while generation() == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(driver.read(STATUS) & NEEDS_RESET, 0, "NEEDS_RESET is set");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(generation(), 1, "the thread acted on the close again");
+    }
+
+    // The shutdown at the VMM's stop makes the socket readable, as a daemon's
+    // close does.
+    #[test]
+    fn stop_with_an_idle_daemon_marks_no_device() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::All);
+        let (ram, mem) = guest_ram();
+        let driver = driver(stream, &mem, ram.as_raw_fd());
+        driver.start(&[rings(BASE)]);
+        let raised = driver.trigger.count();
+        driver.device.lock().unwrap().shutdown_fds().shutdown();
+        // Long enough for the thread to see the socket before it has a request.
+        // A reset it took first would end the connection by another path.
+        std::thread::sleep(Duration::from_millis(100));
+        // The device's reset is answered after the thread has seen the socket.
+        // The transport's would clear a mark.
+        driver.device.lock().unwrap().reset();
+        assert_eq!(driver.read(STATUS) & NEEDS_RESET, 0, "NEEDS_RESET is set");
+        assert_eq!(driver.trigger.count(), raised, "the driver was interrupted");
+        drop(driver);
+        daemon.join();
+    }
+
+    // The frontend cannot tell bytes no request asked for from the next
+    // request's answer. The daemon is still running, so hvi's shutdown of the
+    // socket is what stops it.
+    #[test]
+    fn daemon_that_sends_with_no_request_ends_the_connection() {
+        let (daemon, stream) = DaemonConfig {
+            stray_byte_after_handover: true,
+            ..DaemonConfig::default()
+        }
+        .spawn();
+        let (ram, mem) = guest_ram();
+        let driver = driver(stream, &mem, ram.as_raw_fd());
+        driver.start(&[rings(BASE)]);
+        assert_ne!(driver.read(STATUS) & DRIVER_OK, 0, "the handover failed");
+        let marked = || driver.read(STATUS) & NEEDS_RESET != 0;
+        let end = Instant::now() + Duration::from_secs(10);
+        while !(daemon.thread.is_finished() && marked()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(daemon.thread.is_finished(), "the daemon is still running");
+        assert!(marked(), "NEEDS_RESET is not set");
+        driver.reset();
+        drop(driver);
+        daemon.join();
+    }
+
+    #[test]
+    fn daemon_that_waits_for_requests_keeps_the_connection() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::All);
+        let (ram, mem) = guest_ram();
+        let driver = driver(stream, &mem, ram.as_raw_fd());
+        driver.start(&[rings(BASE)]);
+        // Long enough for the thread to act on a socket it took for closed.
+        std::thread::sleep(Duration::from_millis(200));
+        driver.reset();
+        drop(driver);
+        assert!(daemon.join().contains(&FrontendReq::GET_VRING_BASE));
     }
 
     // The transport refuses a ring outside guest RAM at QUEUE_READY, so the

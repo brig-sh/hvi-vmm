@@ -16,7 +16,8 @@
 //! messages.
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -33,16 +34,61 @@ use crate::poll::{Interest, Poll};
 use crate::teardown::StopToken;
 use crate::LOG_PREFIX;
 
-/// Shuts `socket` down in both directions.
+/// The vhost-user socket to an export's daemon, as a descriptor of its own.
 ///
-/// Shutting the socket down makes the daemon exit, and returns a vhost-user
-/// read that is blocked on it. The descriptor stays open, so its holder sees
-/// its messages fail, and no file opened later can take the descriptor's
-/// number.
-pub(super) fn shutdown(socket: &impl AsRawFd) {
-    // SAFETY: the call reads and writes no memory.
-    unsafe {
-        libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR);
+/// The frontend holds another descriptor of the same socket, so a shutdown here
+/// ends the frontend's messages.
+#[derive(Debug)]
+pub(super) struct Socket {
+    /// The descriptor.
+    fd: OwnedFd,
+}
+
+impl Socket {
+    /// Returns the socket `stream` is.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the descriptor cannot be duplicated.
+    pub(super) fn new(stream: &UnixStream) -> io::Result<Self> {
+        Ok(Self {
+            fd: stream.try_clone()?.into(),
+        })
+    }
+
+    /// Shuts the socket down in both directions.
+    ///
+    /// The shutdown makes the daemon exit, and returns a vhost-user read that
+    /// is blocked on the socket. The descriptor stays open.
+    pub(super) fn shutdown(&self) {
+        // SAFETY: the call reads and writes no memory.
+        unsafe {
+            libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR);
+        }
+    }
+
+    /// Returns the number of bytes a read would return, up to one, without
+    /// reading them.
+    ///
+    /// It is 0 once the daemon has closed its end.
+    fn peek(&self) -> io::Result<usize> {
+        let mut byte = 0u8;
+        // SAFETY: `byte` is one writable byte, and the call writes at most one.
+        let read = unsafe {
+            libc::recv(
+                self.fd.as_raw_fd(),
+                std::ptr::from_mut(&mut byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        usize::try_from(read).map_err(|_| io::Error::last_os_error())
+    }
+}
+
+impl AsFd for Socket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 }
 
@@ -51,11 +97,15 @@ pub(super) fn shutdown(socket: &impl AsRawFd) {
 struct Peer {
     /// The frontend end of the vhost-user protocol.
     frontend: Frontend,
-    /// Whether a message failed on the socket.
+    /// The socket the frontend sends on.
+    socket: Arc<Socket>,
+    /// Whether the connection can carry no further message.
     ///
-    /// Such a failure can leave a message half sent or a reply unread, so the
-    /// daemon would read the next message out of step. Nothing is sent once
-    /// this is set, and a device reset does not clear it.
+    /// It is set when a message fails on the socket, and when the socket is
+    /// readable with no request sent. A failure can leave a message half sent
+    /// or a reply unread, so the daemon would read the next message out of
+    /// step. Nothing is sent once this is set, and a device reset does not
+    /// clear it.
     broken: bool,
 }
 
@@ -73,7 +123,7 @@ impl Peer {
     ) -> io::Result<T> {
         if self.broken {
             return Err(io::Error::other(format!(
-                "{request} not sent: an earlier message failed on the connection"
+                "{request} not sent: the connection has ended"
             )));
         }
         send(&mut self.frontend).map_err(|e| {
@@ -82,7 +132,7 @@ impl Peer {
                 // A reset cannot take the rings back over a broken connection,
                 // and the daemon would keep serving them. With the socket shut
                 // down, the daemon exits.
-                shutdown(&self.frontend);
+                self.socket.shutdown();
             }
             io::Error::other(format!("{request}: {e}"))
         })
@@ -332,6 +382,7 @@ impl Connection {
     /// Errors if the thread's wake cannot be created.
     pub(super) fn new(
         frontend: Frontend,
+        socket: Arc<Socket>,
         tag: &str,
         protocol_features_offered: bool,
         kick: Arc<[EventFd]>,
@@ -348,6 +399,7 @@ impl Connection {
             tag: tag.to_string(),
             peer: Peer {
                 frontend,
+                socket,
                 broken: false,
             },
             handed_over: vec![false; kick.len()],
@@ -365,20 +417,29 @@ impl Connection {
     /// Answers the device's requests until `stop` is requested or the device is
     /// dropped.
     ///
-    /// A request that is waiting when the thread ends is answered with an
-    /// error.
+    /// Between requests it ends the connection if the daemon closes it. A
+    /// request that is waiting when the thread ends is answered with an error.
     pub(super) fn serve(mut self, stop: &StopToken) {
         loop {
+            let socket = Arc::clone(&self.peer.socket);
             let mut poll = Poll::with_stop(stop);
             poll.add(self.wake.as_fd(), Interest::READABLE);
+            // The daemon sends nothing but its answers. So between requests the
+            // socket is readable once the daemon has closed it.
+            let unsolicited =
+                (!self.peer.broken).then(|| poll.add(socket.as_fd(), Interest::READABLE));
             match poll.wait() {
                 Ok(ready) if ready.is_stop_requested() => return,
-                Ok(_) => {}
+                Ok(ready) => {
+                    if unsolicited.is_some_and(|unsolicited| ready.is_readable(unsolicited)) {
+                        self.end_unsolicited();
+                    }
+                }
                 Err(e) => {
                     // A reset that the thread does not run takes no ring back,
                     // and the daemon would keep serving them. With the socket
                     // shut down, the daemon exits.
-                    shutdown(&self.peer.frontend);
+                    self.peer.socket.shutdown();
                     stderrln!(
                         "{LOG_PREFIX} virtio-fs {}: waiting for a request: {e}; the export has \
                          ended",
@@ -450,6 +511,35 @@ impl Connection {
         {
             // A write fails only when the count would overflow.
             let _ = kick.write(1);
+        }
+    }
+
+    /// Ends the connection whose socket is readable with no request sent.
+    ///
+    /// The daemon has closed its end, or sent bytes no request asked for, which
+    /// would be read as the next request's answer. No message is sent from here
+    /// on, as after one that fails.
+    fn end_unsolicited(&mut self) {
+        let cause = match self.peer.socket.peek() {
+            // The shutdown at the VMM's stop reads as a close too.
+            _ if self.stopping.load(Ordering::SeqCst) => None,
+            Ok(0) => Some("the daemon closed the connection"),
+            Ok(_) => Some("the daemon sent a message with no request"),
+            // A readable socket with nothing to peek at holds bytes a read does
+            // not return, such as out-of-band data, and stays readable.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Some("the daemon sent a message with no request")
+            }
+            Err(_) => Some("the connection failed"),
+        };
+        self.peer.broken = true;
+        if let Some(cause) = cause {
+            self.peer.socket.shutdown();
+            stderrln!(
+                "{LOG_PREFIX} virtio-fs {}: {cause}; the export has ended",
+                self.tag
+            );
+            self.signal_needs_reset();
         }
     }
 

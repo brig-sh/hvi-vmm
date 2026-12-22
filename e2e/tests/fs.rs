@@ -554,9 +554,14 @@ mod socket {
         ))
         .assert_success();
         vm.sh("true").assert_success();
+        let noticed = vm.stderr_shows(
+            "virtio-fs export: the daemon closed the connection",
+            Duration::from_secs(10),
+        );
         vm.signal(libc::SIGTERM);
-        vm.wait(Duration::from_secs(10))
-            .assert_stopped(Stop::Requested(libc::SIGTERM));
+        let run = vm.wait(Duration::from_secs(10));
+        run.assert_stopped(Stop::Requested(libc::SIGTERM));
+        assert!(noticed, "hvi did not report the daemon: {}", run.context());
     }
 
     // A stopped daemon reads nothing, so the handover gets no answer, and the

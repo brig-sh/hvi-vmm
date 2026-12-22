@@ -452,8 +452,8 @@ const NET: &[Rule] = &[
 ///   export's interrupt.
 /// - `futex` for the lock and the condition variable a request's sender waits
 ///   on, and the interrupt's lock.
-/// - `poll` for the wait on the wake and on a queue's call descriptor, beside
-///   the stop token.
+/// - `poll` for the wait on the wake, the daemon's socket and a queue's call
+///   descriptor beside the stop token.
 const FS: &[Rule] = &[
     // The connection thread clearing its wake; a queue's call eventfd.
     Rule::syscall(libc::SYS_read),
@@ -462,6 +462,8 @@ const FS: &[Rule] = &[
     Rule::syscall(libc::SYS_sendmsg),
     // What the daemon answers during a handover and a reset.
     Rule::syscall(libc::SYS_recvmsg),
+    // The look at a socket the daemon may have closed, which reads none of it.
+    Rule::syscall(libc::SYS_recvfrom),
     // The daemon's connection, once it has failed.
     Rule::syscall(libc::SYS_shutdown),
     // Raising the export's interrupt with the in-kernel irqchip, on its IOAPIC
