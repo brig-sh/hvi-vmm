@@ -22,6 +22,7 @@
 //! device's interrupt takes an irqfd, KVM delivers that signal to the guest.
 //! Elsewhere a thread per queue reads it and raises the interrupt.
 
+mod connection;
 mod device;
 mod export;
 
