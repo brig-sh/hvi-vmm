@@ -93,12 +93,13 @@ pub(super) const KVM_IRQ_LINE: libc::Ioctl =
 
 impl Thread {
     /// Every kind of thread that has an allowlist.
-    pub(super) const ALL: [Thread; 5] = [
+    pub(super) const ALL: [Thread; 6] = [
         Thread::Vmm,
         Thread::Vcpu,
         Thread::Block,
         Thread::Net,
         Thread::Vsock,
+        Thread::Fs,
     ];
 
     /// Returns the rules of the allowlist a thread of this kind installs, the
@@ -110,6 +111,7 @@ impl Thread {
             Thread::Block => BLOCK,
             Thread::Net => NET,
             Thread::Vsock => VSOCK,
+            Thread::Fs => FS,
         };
         BASE.iter().chain(own)
     }
@@ -281,14 +283,6 @@ const VCPU: &[Rule] = &[
     Rule::syscall(libc::SYS_read),
     // Safety net: a device dropping a descriptor.
     Rule::syscall(libc::SYS_close),
-    // vhost-user: the virtio-fs daemon connection a failed handover or reset
-    // breaks.
-    Rule::syscall(libc::SYS_shutdown),
-    // vhost-user: the guest's DRIVER_OK write hands the virtio-fs rings to the
-    // daemon from this thread, and its reset takes them back.
-    Rule::syscall(libc::SYS_sendmsg),
-    // vhost-user: what the daemon answers during the handover and the reset.
-    Rule::syscall(libc::SYS_recvmsg),
 ];
 
 /// The calls of the vsock device's worker thread, beside [`BASE`].
@@ -447,6 +441,51 @@ const NET: &[Rule] = &[
     Rule::syscall(libc::SYS_close),
 ];
 
+/// The calls of the threads of a Linux virtio-fs export, beside [`BASE`]: the
+/// thread that sends the export's daemon its messages, and the threads that
+/// raise its interrupt where the interrupt takes no irqfd.
+///
+/// Beyond the reasons the base gives, these threads make:
+///
+/// - `write` for the line about a message that fails, and the irqfd write that
+///   raises the export's interrupt.
+/// - `futex` for the lock and the condition variable a request's sender waits
+///   on, and the interrupt's lock.
+/// - `poll` for the wait on the wake and on a queue's call descriptor, beside
+///   the stop token.
+const FS: &[Rule] = &[
+    // The connection thread clearing its wake; a queue's call eventfd.
+    Rule::syscall(libc::SYS_read),
+    // The messages that hand the export's rings to its daemon and take them
+    // back.
+    Rule::syscall(libc::SYS_sendmsg),
+    // What the daemon answers during a handover and a reset.
+    Rule::syscall(libc::SYS_recvmsg),
+    // The daemon's connection, once it has failed.
+    Rule::syscall(libc::SYS_shutdown),
+    // Raising the export's interrupt with the in-kernel irqchip, on its IOAPIC
+    // pin.
+    #[cfg(target_arch = "x86_64")]
+    Rule::ioctl(KVM_IRQ_LINE),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // glibc's tcsetattr reads the settings around its write.
+    Rule::ioctl(libc::TCGETS),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcsetattr.
+    Rule::ioctl(libc::TCSETS),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcgetattr and tcsetattr of a glibc that uses the termios2 requests.
+    Rule::ioctl(libc::TCGETS2),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcsetattr of a glibc that uses the termios2 requests.
+    Rule::ioctl(libc::TCSETS2),
+    // The terminal restore of the fatal-signal handler and of the panic hook:
+    // tcflush.
+    Rule::ioctl(libc::TCFLSH),
+    // The connection thread dropping the daemon's socket as it exits.
+    Rule::syscall(libc::SYS_close),
+];
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -506,7 +545,12 @@ mod tests {
     #[test]
     fn all_holds_every_kind_of_thread() {
         let kinds = match Thread::Vmm {
-            Thread::Vmm | Thread::Vcpu | Thread::Block | Thread::Net | Thread::Vsock => 5,
+            Thread::Vmm
+            | Thread::Vcpu
+            | Thread::Block
+            | Thread::Net
+            | Thread::Vsock
+            | Thread::Fs => 6,
         };
         assert_eq!(Thread::ALL.len(), kinds);
         for (index, thread) in Thread::ALL.iter().enumerate() {
@@ -527,6 +571,16 @@ mod tests {
             "vcpu allows syscalls vmm does not: {extra:?}"
         );
         assert!(vcpu.len() < vmm.len(), "vcpu should be the tighter filter");
+    }
+
+    // A virtio-fs export's connection thread sends its daemon's messages, so a
+    // vCPU thread sends and receives none and shuts no socket down.
+    #[test]
+    fn vcpu_filter_has_no_socket_message_or_shutdown() {
+        let vcpu = numbers(Thread::Vcpu);
+        for (name, number) in named![SYS_sendmsg, SYS_recvmsg, SYS_shutdown] {
+            assert!(!vcpu.contains(&number), "vcpu allows {name}");
+        }
     }
 
     // A disk's requests run on its worker, so a vCPU thread reads and writes no
@@ -594,6 +648,32 @@ mod tests {
             SYS_shutdown,
         ] {
             assert!(!net.contains(&number), "net allows {name}");
+        }
+    }
+
+    // An export's threads exchange messages with its daemon and raise its
+    // interrupt. They touch no file and take no connection.
+    #[test]
+    fn fs_adds_nothing_to_vmm_and_has_no_file_connection_or_thread_calls() {
+        let vmm = numbers(Thread::Vmm);
+        let fs = numbers(Thread::Fs);
+        let extra: Vec<_> = fs.difference(&vmm).collect();
+        assert!(
+            extra.is_empty(),
+            "fs allows syscalls vmm does not: {extra:?}"
+        );
+        for (name, number) in named![
+            SYS_pread64,
+            SYS_pwrite64,
+            SYS_fsync,
+            SYS_fdatasync,
+            SYS_accept4,
+            SYS_eventfd2,
+            SYS_clone,
+            SYS_clone3,
+            SYS_fcntl,
+        ] {
+            assert!(!fs.contains(&number), "fs allows {name}");
         }
     }
 

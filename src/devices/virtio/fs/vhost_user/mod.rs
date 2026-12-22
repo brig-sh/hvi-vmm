@@ -18,9 +18,13 @@
 //! it and walks the virtqueues in its own process. What stays here is the
 //! device the virtio-mmio transport serves: the features the daemon offers, the
 //! configuration space, and the handshake that hands the rings to the daemon.
+//!
 //! The daemon signals a used buffer on a queue's call eventfd. Where the
 //! device's interrupt takes an irqfd, KVM delivers that signal to the guest.
 //! Elsewhere a thread per queue reads it and raises the interrupt.
+//!
+//! A thread per export sends that handshake's messages and the ones that take
+//! the rings back, and the vCPU that wrote the status register waits for it.
 
 mod connection;
 mod device;

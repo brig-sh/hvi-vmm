@@ -480,8 +480,9 @@ can reach it as one interrupt.
   its queue. On Linux (`fs/vhost_user/`) the device is the vhost-user frontend
   of a daemon the caller runs, such as `virtiofsd`, with as many request queues
   as `num_queues=` asks for. The daemon is handed the rings and the memfd behind
-  guest RAM and serves the requests in its own process. See
-  [storage-and-sharing.md](storage-and-sharing.md).
+  guest RAM and serves the requests in its own process. A thread per export
+  sends the daemon's messages, and the vCPU that set DRIVER_OK or reset the
+  device waits for it. See [storage-and-sharing.md](storage-and-sharing.md).
 
 A write of 0 to a device's STATUS register resets it: every queue returns to its
 unprogrammed state, the interrupt status is cleared, and state the driver
@@ -809,7 +810,7 @@ how it works.
 | arm64 guest support | `arch/aarch64/`: `loader.rs`, `layout.rs`, `fdt.rs`, `esr.rs`, `psci.rs` |
 | x86-64 guest support | `arch/x86_64/`: `loader.rs`, `layout.rs`, `mptable.rs`, `acpi.rs` |
 | Guest memory | `memory/`: `guest.rs`, `shared.rs`, `region.rs`, `io.rs` |
-| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/builtin/device.rs`, `fs/builtin/server/`, `fs/builtin/budget.rs`, `fs/builtin/export.rs`, `fs/builtin/queues.rs`, `fs/builtin/worker.rs`, `fs/config_space.rs`, `fs/vhost_user/device.rs`, `fs/vhost_user/export.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
+| Devices | `devices/bus.rs`; `devices/virtio/`: `queue.rs`, `mmio.rs`, `block/device.rs`, `block/worker.rs`, `block/request.rs`, `block/store.rs`, `net/device.rs`, `net/stub.rs`, `net/flow.rs`, `net/packet.rs`, `net/gateway.rs`, `net/backend.rs`, `net/worker.rs`, `tap.rs`, `vsock/device.rs`, `vsock/worker.rs`, `vsock/muxer.rs`, `vsock/packet.rs`, `wake.rs`, `worker.rs`, `fs/builtin/device.rs`, `fs/builtin/server/`, `fs/builtin/budget.rs`, `fs/builtin/export.rs`, `fs/builtin/queues.rs`, `fs/builtin/worker.rs`, `fs/config_space.rs`, `fs/vhost_user/connection.rs`, `fs/vhost_user/device.rs`, `fs/vhost_user/export.rs`; `devices/legacy/`: `pl011.rs`, `uart16550.rs`, `rtc_cmos.rs`, `rtc_pl031.rs`, `acpi_pm.rs`, `i8042.rs`; `devices/irq.rs` |
 | Host terminal | `terminal/`: `filter.rs`, `raw.rs`, `input.rs` |
 | Confinement | `sandbox/seatbelt.rs` (macOS), `sandbox/seccomp/` (Linux): `mod.rs`, `allowlists.rs`, `selftest.rs` |
 | Extension and observation | `plugin/mod.rs`, `plugin/api.rs`, `hypervisor/guest.rs`, `plugin/builtin.rs`, `events.rs`, `examples/watch_guest.rs` |

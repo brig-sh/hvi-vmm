@@ -56,6 +56,20 @@ fn probes() -> Vec<Probe> {
             run: open_each_way,
         },
         Probe {
+            what: "send a message on a socket (vcpu)",
+            thread: Thread::Vcpu,
+            expected: Outcome::Trapped,
+            spawned: false,
+            // An export's thread sends its daemon's messages, so a vCPU thread
+            // sends none.
+            // SAFETY: a zeroed message header names no buffer, and the call is
+            // on a descriptor that is not open.
+            run: || unsafe {
+                let message: libc::msghdr = std::mem::zeroed();
+                libc::sendmsg(-1, &message, 0);
+            },
+        },
+        Probe {
             what: "open a file (vmm)",
             thread: Thread::Vmm,
             expected: OPEN_OUTCOME,
@@ -584,6 +598,93 @@ fn probes() -> Vec<Probe> {
             run: restore_terminal,
         },
         Probe {
+            what: "open a file (fs)",
+            thread: Thread::Fs,
+            expected: OPEN_OUTCOME,
+            spawned: false,
+            run: open_each_way,
+        },
+        Probe {
+            what: "create a socket (fs)",
+            thread: Thread::Fs,
+            expected: Outcome::Trapped,
+            spawned: false,
+            // An export's socket is connected before the filters go in, and its
+            // threads open no other. SAFETY: socket(2) with constant arguments.
+            run: || {
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            },
+        },
+        Probe {
+            what: "spawn a thread (fs)",
+            thread: Thread::Fs,
+            expected: Outcome::Trapped,
+            spawned: false,
+            // An export's threads are queued before the filters go in and start
+            // none.
+            run: || {
+                let _ = std::thread::spawn(|| 0u8).join();
+            },
+        },
+        Probe {
+            what: "make an ioctl outside its requests (fs)",
+            thread: Thread::Fs,
+            expected: Outcome::Trapped,
+            spawned: false,
+            // SAFETY: an ioctl on a descriptor that is not open, which the
+            // kernel refuses with EBADF once the filter has passed it.
+            run: || {
+                unsafe { libc::ioctl(-1, libc::FIONREAD, std::ptr::null_mut::<libc::c_int>()) };
+            },
+        },
+        Probe {
+            what: "write at an offset (fs)",
+            thread: Thread::Fs,
+            expected: Outcome::Trapped,
+            spawned: false,
+            // An export's threads write no file.
+            run: || {
+                let _ = std::os::unix::fs::FileExt::write_at(&*inherited(1), &[], 0);
+            },
+        },
+        Probe {
+            what: "send and receive a message on a socket (fs)",
+            thread: Thread::Fs,
+            expected: Outcome::Allowed,
+            spawned: false,
+            // The connection thread exchanges vhost-user messages with the
+            // export's daemon.
+            run: || {
+                // SAFETY: a zeroed message header names no buffer, and the
+                // calls are on a descriptor that is not open, which the kernel
+                // refuses with EBADF once the filter has passed them.
+                unsafe {
+                    let mut message: libc::msghdr = std::mem::zeroed();
+                    libc::sendmsg(-1, &message, 0);
+                    libc::recvmsg(-1, &mut message, 0);
+                }
+            },
+        },
+        Probe {
+            what: "shut a socket down (fs)",
+            thread: Thread::Fs,
+            expected: Outcome::Allowed,
+            spawned: false,
+            // The connection thread ends a connection that has failed.
+            // SAFETY: a shutdown of a descriptor that is not open, which the
+            // kernel refuses with EBADF once the filter has passed it.
+            run: || {
+                unsafe { libc::shutdown(-1, libc::SHUT_RDWR) };
+            },
+        },
+        Probe {
+            what: "restore the terminal (fs)",
+            thread: Thread::Fs,
+            expected: Outcome::Allowed,
+            spawned: false,
+            run: restore_terminal,
+        },
+        Probe {
             what: "write to an inherited descriptor (vcpu)",
             thread: Thread::Vcpu,
             expected: Outcome::Allowed,
@@ -992,12 +1093,13 @@ pub fn selftest() -> io::Result<usize> {
         )));
     }
     println!(
-        "hvi seccomp selftest: vmm allows {vmm} syscalls, vcpu allows {vcpu}, block allows {block}, net allows {net}, vsock allows {vsock}",
+        "hvi seccomp selftest: vmm allows {vmm} syscalls, vcpu allows {vcpu}, block allows {block}, net allows {net}, vsock allows {vsock}, fs allows {fs}",
         vmm = allowed_count(Thread::Vmm),
         vcpu = allowed_count(Thread::Vcpu),
         block = allowed_count(Thread::Block),
         net = allowed_count(Thread::Net),
         vsock = allowed_count(Thread::Vsock),
+        fs = allowed_count(Thread::Fs),
     );
     println!("hvi seccomp selftest: each probe runs in a child that installs the real filter\n");
 

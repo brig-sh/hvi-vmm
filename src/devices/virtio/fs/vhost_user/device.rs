@@ -15,7 +15,7 @@
 //! The vhost-user frontend of one export.
 
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use vmm_sys_util::eventfd::EventFd;
 
-use super::connection::{shutdown, Connection, Handover};
+use super::connection::{shutdown, Connection, Handover, Request, Requests};
 use crate::devices::virtio::fs::config_space;
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, Queue};
@@ -55,8 +55,8 @@ fn queue_count(request_queues: usize) -> usize {
 /// device itself.
 #[derive(Clone, Debug)]
 pub struct ShutdownFds {
-    /// The vhost-user socket to the daemon.
-    connection: RawFd,
+    /// The vhost-user socket to the daemon, as a descriptor of its own.
+    socket: Arc<OwnedFd>,
 }
 
 impl ShutdownFds {
@@ -64,9 +64,7 @@ impl ShutdownFds {
     ///
     /// The device stays usable, and its messages fail from then on.
     pub fn shutdown(&self) {
-        // An `Export` keeps its device beside this handle, so the descriptor
-        // is still the device's.
-        shutdown(&self.connection);
+        shutdown(&*self.socket);
     }
 }
 
@@ -121,14 +119,19 @@ pub fn connect_timeout(socket: &Path, timeout: Duration) -> io::Result<UnixStrea
 /// One virtio-fs device behind the virtio-mmio transport, holding the
 /// vhost-user connection to the daemon that serves its queues.
 ///
-/// A message waits on the daemon until it answers. A daemon that stops
-/// answering holds the thread that sent the message until
+/// The connection's thread sends the messages of a handover and of a reset, and
+/// the device waits for it. A message waits on the daemon until it answers, so
+/// a daemon that stops answering holds the thread and the device until
 /// [`ShutdownFds::shutdown`] ends the connection.
 pub struct VhostUserFs {
     /// The mount tag, for log lines and errors.
     tag: String,
-    /// The connection to the daemon.
-    connection: Connection,
+    /// The connection to the daemon, until its thread takes it.
+    connection: Option<Connection>,
+    /// The device's end of the connection.
+    requests: Requests,
+    /// The vhost-user socket to the daemon, as a descriptor of its own.
+    socket: Arc<OwnedFd>,
     /// The memfd behind guest RAM, which the daemon maps.
     ram_fd: RawFd,
     /// The eventfd per queue that a queue notification writes for the daemon.
@@ -150,8 +153,8 @@ impl VhostUserFs {
     /// The connect waits up to [`CONNECT_TIMEOUT`] for the daemon, as
     /// [`connect_timeout`] describes. The handshake up to `SET_FEATURES`
     /// happens here, before the VMM installs its seccomp filters. Connecting a
-    /// Unix socket is not on the allowlist, and the messages that follow are
-    /// sendmsg and recvmsg, which are.
+    /// Unix socket is on no allowlist. The messages that follow are sendmsg and
+    /// recvmsg, which the list of the connection's thread has.
     ///
     /// # Errors
     ///
@@ -185,13 +188,15 @@ impl VhostUserFs {
         ram_fd: RawFd,
     ) -> io::Result<Self> {
         let queues = queue_count(request_queues);
+        let socket = Arc::new(OwnedFd::from(stream.try_clone()?));
         let frontend = Frontend::from_stream(stream, queues as u64);
-        Self::from_frontend(frontend, tag, request_queues, queue_size, ram_fd)
+        Self::from_frontend(frontend, socket, tag, request_queues, queue_size, ram_fd)
     }
 
     /// Runs the feature handshake and builds the device around `frontend`.
     fn from_frontend(
         mut frontend: Frontend,
+        socket: Arc<OwnedFd>,
         tag: &str,
         request_queues: usize,
         queue_size: u16,
@@ -258,16 +263,18 @@ impl VhostUserFs {
 
         let kick: Arc<[EventFd]> = kick.into();
         let call: Arc<[EventFd]> = call.into();
-        let connection = Connection::new(
+        let (connection, requests) = Connection::new(
             frontend,
             tag,
             protocol_features_offered,
             Arc::clone(&kick),
             Arc::clone(&call),
-        );
+        )?;
         Ok(Self {
             tag: tag.to_string(),
-            connection,
+            connection: Some(connection),
+            requests,
+            socket,
             ram_fd,
             kick,
             call,
@@ -316,13 +323,18 @@ impl VhostUserFs {
     /// lock.
     ///
     /// A handover that waits on an unresponsive daemon holds that lock, and
-    /// only the shutdown frees it. The descriptor is the device's own, so it
-    /// stays valid for as long as the device does.
+    /// only the shutdown frees it.
     #[must_use]
     pub fn shutdown_fds(&self) -> ShutdownFds {
         ShutdownFds {
-            connection: self.connection.socket(),
+            socket: Arc::clone(&self.socket),
         }
+    }
+
+    /// Takes the connection to the daemon, for the thread that serves it, or
+    /// returns `None` when it is taken.
+    pub(super) fn take_connection(&mut self) -> Option<Connection> {
+        self.connection.take()
     }
 
     /// Returns what a handover sends the daemon, which is the features the
@@ -405,7 +417,7 @@ impl virtio::Device for VhostUserFs {
         _interrupt: Arc<Interrupt>,
     ) -> io::Result<()> {
         let handover = self.handover(ram, driver_features, &queues);
-        if let Err(e) = self.connection.hand_over(handover) {
+        if let Err(e) = self.requests.call(Request::Handover(handover)) {
             // The daemon may already serve the queues sent before the failure.
             virtio::Device::reset(self);
             return Err(io::Error::other(format!("virtio-fs {}: {e}", self.tag)));
@@ -427,7 +439,9 @@ impl virtio::Device for VhostUserFs {
     // driver has released, it would write used entries into pages the guest has
     // given to something else.
     fn reset(&mut self) {
-        self.connection.reset();
+        // A reset goes ahead whatever the daemon answers, and with no thread to
+        // ask.
+        let _ = self.requests.call(Request::Reset);
     }
 }
 
@@ -683,7 +697,16 @@ mod tests {
     /// up to 1024 entries, whose daemon maps guest RAM through `ram_fd`.
     fn driver(stream: UnixStream, mem: &Arc<GuestRam>, ram_fd: i32) -> Driver<VhostUserFs> {
         let dev = VhostUserFs::from_stream(stream, "t", 1, 1024, ram_fd).expect("handshake");
-        Driver::new(dev, mem)
+        Driver::new(spawn_connection(dev), mem)
+    }
+
+    /// Returns `dev` with a thread that serves its connection until `dev` is
+    /// dropped.
+    fn spawn_connection(mut dev: VhostUserFs) -> VhostUserFs {
+        let connection = dev.take_connection().expect("a new device");
+        let source = StopSource::new().expect("a stop source");
+        std::thread::spawn(move || connection.serve(&source.token()));
+        dev
     }
 
     // A reply to another request leaves the frontend unable to say which
@@ -900,6 +923,60 @@ mod tests {
         drop((export, host));
         daemon.join();
         (queued, names)
+    }
+
+    #[test]
+    fn export_queues_its_connection_thread() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::All);
+        let (ram, _mem) = guest_ram();
+        let dev =
+            VhostUserFs::from_stream(stream, "t", 1, 1024, ram.as_raw_fd()).expect("handshake");
+        let export = Export {
+            stop: dev.shutdown_fds(),
+            dev: Arc::new(Mutex::new(dev)),
+        };
+        let mut host = HostWork::default();
+        export
+            .queue_threads(
+                &Arc::new(Interrupt::new(Arc::new(IrqfdTrigger::default()))),
+                &mut host,
+            )
+            .expect("the registrations should succeed");
+        assert_eq!(host.thread_names(), ["virtio-fs connection"]);
+        drop((export, host));
+        daemon.join();
+    }
+
+    // A vCPU would wait with no end for a thread that is gone. The DRIVER_OK is
+    // waiting when the connection goes, and the reset comes after.
+    #[test]
+    fn handover_and_reset_fail_once_the_connection_thread_has_stopped() {
+        let (daemon, stream) = Daemon::spawn(ReplyPolicy::All);
+        let (ram, mem) = guest_ram();
+        let mut dev =
+            VhostUserFs::from_stream(stream, "t", 1, 1024, ram.as_raw_fd()).expect("handshake");
+        let connection = dev.take_connection().expect("a new device");
+        let driver = Driver::new(dev, &mem);
+
+        let (tx, rx) = mpsc::channel();
+        let starting = std::thread::spawn(move || {
+            driver.start(&[rings(BASE)]);
+            tx.send(()).expect("the test is waiting");
+            driver
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "DRIVER_OK returned with no thread to answer it"
+        );
+        // A thread that ends drops its connection.
+        drop(connection);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the end of the connection freed DRIVER_OK");
+        let driver = starting.join().expect("the starting thread");
+        assert_ne!(driver.read(STATUS) & NEEDS_RESET, 0, "NEEDS_RESET is set");
+        driver.reset();
+        drop(driver);
+        assert!(!daemon.join().contains(&FrontendReq::SET_FEATURES));
     }
 
     #[test]

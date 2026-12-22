@@ -12,17 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The vhost-user connection of one export.
+//! The vhost-user connection of one export, and the thread that sends its
+//! messages.
 
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
-use std::sync::Arc;
+use std::os::fd::{AsFd, AsRawFd};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 
 use vhost::vhost_user::message::VhostUserVirtioFeatures;
 use vhost::vhost_user::{Frontend, VhostUserFrontend};
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
 use vmm_sys_util::eventfd::EventFd;
 
+use crate::devices::virtio::wake::WorkerWake;
+use crate::poll::{Interest, Poll};
+use crate::teardown::StopToken;
 use crate::LOG_PREFIX;
 
 /// Shuts `socket` down in both directions.
@@ -107,12 +112,113 @@ pub(super) struct Handover {
     pub(super) rings: Vec<Option<io::Result<VringConfigData>>>,
 }
 
+/// What the device asks of its connection.
+pub(super) enum Request {
+    /// The handover of the rings to the daemon.
+    Handover(Handover),
+    /// The return of every ring from the daemon, for a device reset.
+    Reset,
+}
+
+/// The answer to one request, which its sender waits for.
+#[derive(Default)]
+struct Reply {
+    /// The answer, once there is one.
+    answer: Mutex<Option<io::Result<()>>>,
+    /// The condition `answer` is waited on.
+    answered: Condvar,
+}
+
+impl Reply {
+    /// Stores `answer` and wakes the sender.
+    fn set(&self, answer: io::Result<()>) {
+        *self.answer.lock().unwrap() = Some(answer);
+        self.answered.notify_all();
+    }
+
+    /// Waits for the answer and returns it.
+    fn wait(&self) -> io::Result<()> {
+        let mut answer = self.answer.lock().unwrap();
+        loop {
+            if let Some(answer) = answer.take() {
+                return answer;
+            }
+            answer = self.answered.wait(answer).unwrap();
+        }
+    }
+}
+
+/// A request on its way to the connection's thread, with where its answer goes.
+struct QueuedRequest {
+    /// The request, until the thread takes it.
+    request: Option<Request>,
+    /// Where the answer goes.
+    reply: Arc<Reply>,
+    /// Whether the thread has answered.
+    answered: bool,
+}
+
+// A request that is dropped unanswered, queued or taken, belongs to a thread
+// that has ended or panicked, and its sender would wait with no end.
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.reply.set(Err(disconnected()));
+        }
+    }
+}
+
+/// Returns the error of a request that the connection's thread does not
+/// answer.
+fn disconnected() -> io::Error {
+    io::Error::other("the connection's thread has stopped")
+}
+
+/// The device's end of its connection, which sends the thread its requests.
+pub(super) struct Requests {
+    /// The queue the thread takes requests from.
+    queue: Sender<QueuedRequest>,
+    /// The wake of the thread.
+    ///
+    /// It is declared after `queue`, so the queue is closed before the last
+    /// wake. The thread then finds the queue closed and ends.
+    wake: WakeOnDrop,
+}
+
+/// A thread's wake that is signaled once more when it is dropped.
+struct WakeOnDrop(Arc<WorkerWake>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
+}
+
+impl Requests {
+    /// Sends `request` to the connection's thread and waits for its answer.
+    ///
+    /// # Errors
+    ///
+    /// Errors with the request's failure, or if the thread has ended.
+    pub(super) fn call(&self, request: Request) -> io::Result<()> {
+        let reply = Arc::new(Reply::default());
+        let queued = QueuedRequest {
+            request: Some(request),
+            reply: Arc::clone(&reply),
+            answered: false,
+        };
+        self.queue.send(queued).map_err(|_| disconnected())?;
+        self.wake.0.signal();
+        reply.wait()
+    }
+}
+
 /// The vhost-user connection to the daemon of one export, and the rings the
 /// daemon holds.
 ///
 /// A message waits on the daemon until it answers. A daemon that stops
-/// answering holds the thread that sent the message until the socket is shut
-/// down.
+/// answering holds the thread in [`serve`](Self::serve) until the socket is
+/// shut down.
 pub(super) struct Connection {
     /// The mount tag, for log lines.
     tag: String,
@@ -129,19 +235,33 @@ pub(super) struct Connection {
     kick: Arc<[EventFd]>,
     /// The eventfd per queue the daemon writes once it has used a buffer.
     call: Arc<[EventFd]>,
+    /// The queue of the device's requests.
+    requests: Receiver<QueuedRequest>,
+    /// The wake a request signals.
+    wake: Arc<WorkerWake>,
 }
 
 impl Connection {
     /// Returns the connection over `frontend`, whose handshake is done, for the
-    /// device with the mount tag `tag`.
+    /// device with the mount tag `tag`, and the device's end of it.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the thread's wake cannot be created.
     pub(super) fn new(
         frontend: Frontend,
         tag: &str,
         protocol_features_offered: bool,
         kick: Arc<[EventFd]>,
         call: Arc<[EventFd]>,
-    ) -> Self {
-        Self {
+    ) -> io::Result<(Self, Requests)> {
+        let (queue, requests) = mpsc::channel();
+        let wake = Arc::new(WorkerWake::new()?);
+        let sender = Requests {
+            queue,
+            wake: WakeOnDrop(Arc::clone(&wake)),
+        };
+        let connection = Self {
             tag: tag.to_string(),
             peer: Peer {
                 frontend,
@@ -151,18 +271,65 @@ impl Connection {
             protocol_features_offered,
             kick,
             call,
+            requests,
+            wake,
+        };
+        Ok((connection, sender))
+    }
+
+    /// Answers the device's requests until `stop` is requested or the device is
+    /// dropped.
+    ///
+    /// A request that is waiting when the thread ends is answered with an
+    /// error.
+    pub(super) fn serve(mut self, stop: &StopToken) {
+        loop {
+            let mut poll = Poll::with_stop(stop);
+            poll.add(self.wake.as_fd(), Interest::READABLE);
+            match poll.wait() {
+                Ok(ready) if ready.is_stop_requested() => return,
+                Ok(_) => {}
+                Err(e) => {
+                    // A reset that the thread does not run takes no ring back,
+                    // and the daemon would keep serving them. With the socket
+                    // shut down, the daemon exits.
+                    shutdown(&self.peer.frontend);
+                    stderrln!(
+                        "{LOG_PREFIX} virtio-fs {}: waiting for a request: {e}; the export has \
+                         ended",
+                        self.tag
+                    );
+                    return;
+                }
+            }
+            self.wake.clear();
+            loop {
+                match self.requests.try_recv() {
+                    Ok(mut queued) => {
+                        let request = queued
+                            .request
+                            .take()
+                            .expect("a queued request should hold its request");
+                        queued.reply.set(self.answer(request));
+                        queued.answered = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
         }
     }
 
-    /// Returns the descriptor of the vhost-user socket.
-    pub(super) fn socket(&self) -> RawFd {
-        self.peer.frontend.as_raw_fd()
-    }
-
-    /// Takes every ring back from the daemon, for a device reset.
-    pub(super) fn reset(&mut self) {
-        self.stop_rings();
-        self.handed_over.fill(false);
+    /// Runs `request` and returns its answer.
+    fn answer(&mut self, request: Request) -> io::Result<()> {
+        match request {
+            Request::Handover(handover) => self.hand_over(handover),
+            Request::Reset => {
+                self.stop_rings();
+                self.handed_over.fill(false);
+                Ok(())
+            }
+        }
     }
 
     /// Takes every ring back from the daemon.
@@ -206,7 +373,7 @@ impl Connection {
     /// as a queue that does not answer.
     ///
     /// It returns `Ok` once the daemon has read every message it was sent.
-    pub(super) fn hand_over(&mut self, handover: Handover) -> io::Result<()> {
+    fn hand_over(&mut self, handover: Handover) -> io::Result<()> {
         let Handover {
             driver_features,
             regions,
@@ -271,5 +438,24 @@ impl Connection {
         // order, so the reply to GET_FEATURES says it has read them all.
         self.peer.send("GET_FEATURES", |f| f.get_features())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The thread takes a request off the queue before it runs it. One that is
+    // dropped between the two has no other answer.
+    #[test]
+    fn request_dropped_after_the_thread_took_it_is_answered() {
+        let reply = Arc::new(Reply::default());
+        drop(QueuedRequest {
+            request: None,
+            reply: Arc::clone(&reply),
+            answered: false,
+        });
+        let answer = reply.answer.lock().unwrap().take();
+        assert!(matches!(answer, Some(Err(_))), "the sender got no error");
     }
 }
