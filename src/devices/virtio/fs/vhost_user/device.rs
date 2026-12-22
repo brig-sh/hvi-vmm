@@ -27,6 +27,7 @@ use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use vmm_sys_util::eventfd::EventFd;
 
+use super::connection::{shutdown, Connection, Handover};
 use crate::devices::virtio::fs::config_space;
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, Queue};
@@ -61,17 +62,11 @@ pub struct ShutdownFds {
 impl ShutdownFds {
     /// Shuts down the connection to the daemon.
     ///
-    /// Shutting the socket down makes the daemon exit, and returns a vhost-user
-    /// read that is blocked on it. The descriptor stays open, so a caller that
-    /// still holds the device sees its messages fail, and no file opened later
-    /// can take the descriptor's number.
+    /// The device stays usable, and its messages fail from then on.
     pub fn shutdown(&self) {
-        // SAFETY: the call reads and writes no memory. An `Export` keeps its
-        // device beside this handle, and `Peer::send` makes one from a live
-        // connection, so the descriptor is still the device's.
-        unsafe {
-            libc::shutdown(self.connection, libc::SHUT_RDWR);
-        }
+        // An `Export` keeps its device beside this handle, so the descriptor
+        // is still the device's.
+        shutdown(&self.connection);
     }
 }
 
@@ -123,64 +118,6 @@ pub fn connect_timeout(socket: &Path, timeout: Duration) -> io::Result<UnixStrea
     }
 }
 
-/// The vhost-user connection to the daemon, and whether it can carry another
-/// message.
-struct Peer {
-    /// The frontend end of the vhost-user protocol.
-    frontend: Frontend,
-    /// Whether a message failed on the socket.
-    ///
-    /// Such a failure can leave a message half sent or a reply unread, so the
-    /// daemon would read the next message out of step. Nothing is sent once
-    /// this is set, and a device reset does not clear it.
-    broken: bool,
-}
-
-impl Peer {
-    /// Sends one message through `send` and returns its reply, or returns an
-    /// error without sending when the connection is broken.
-    ///
-    /// A failure that breaks the connection also shuts the socket down.
-    ///
-    /// `request` names the message in the error.
-    fn send<T>(
-        &mut self,
-        request: &str,
-        send: impl FnOnce(&mut Frontend) -> vhost::Result<T>,
-    ) -> io::Result<T> {
-        if self.broken {
-            return Err(io::Error::other(format!(
-                "{request} not sent: an earlier message failed on the connection"
-            )));
-        }
-        send(&mut self.frontend).map_err(|e| {
-            if is_fatal(&e) {
-                self.broken = true;
-                // A reset cannot take the rings back over a broken connection,
-                // and the daemon would keep serving them. With the socket shut
-                // down, the daemon exits.
-                ShutdownFds {
-                    connection: self.frontend.as_raw_fd(),
-                }
-                .shutdown();
-            }
-            io::Error::other(format!("{request}: {e}"))
-        })
-    }
-}
-
-/// Returns whether `e` came from the socket, which is every failure except an
-/// argument the frontend refused before sending anything.
-fn is_fatal(e: &vhost::Error) -> bool {
-    use vhost::vhost_user::Error as Protocol;
-    !matches!(
-        e,
-        vhost::Error::VhostUserProtocol(
-            Protocol::InvalidParam | Protocol::InactiveFeature(_) | Protocol::InactiveOperation(_)
-        )
-    )
-}
-
 /// One virtio-fs device behind the virtio-mmio transport, holding the
 /// vhost-user connection to the daemon that serves its queues.
 ///
@@ -191,26 +128,19 @@ pub struct VhostUserFs {
     /// The mount tag, for log lines and errors.
     tag: String,
     /// The connection to the daemon.
-    peer: Peer,
+    connection: Connection,
     /// The memfd behind guest RAM, which the daemon maps.
     ram_fd: RawFd,
-    /// Whether the daemon was sent each queue, the hiprio queue first.
-    ///
-    /// A queue counts as sent from its first message on, including one whose
-    /// handover failed partway.
-    handed_over: Vec<bool>,
     /// The eventfd per queue that a queue notification writes for the daemon.
-    kick: Vec<EventFd>,
+    kick: Arc<[EventFd]>,
     /// The eventfd per queue the daemon writes once it has used a buffer.
-    call: Vec<EventFd>,
+    call: Arc<[EventFd]>,
     /// The configuration space, which [`config_space::encode`] builds.
     config: Vec<u8>,
     /// What the daemon offers, already intersected with [`GUEST_FEATURES`].
     device_features: u64,
     /// The largest size of each queue, the hiprio queue first.
     queue_max_sizes: Vec<u16>,
-    /// Whether the peer offered `VHOST_USER_F_PROTOCOL_FEATURES`.
-    protocol_features_offered: bool,
 }
 
 impl VhostUserFs {
@@ -256,11 +186,11 @@ impl VhostUserFs {
     ) -> io::Result<Self> {
         let queues = queue_count(request_queues);
         let frontend = Frontend::from_stream(stream, queues as u64);
-        Self::over(frontend, tag, request_queues, queue_size, ram_fd)
+        Self::from_frontend(frontend, tag, request_queues, queue_size, ram_fd)
     }
 
     /// Runs the feature handshake and builds the device around `frontend`.
-    fn over(
+    fn from_frontend(
         mut frontend: Frontend,
         tag: &str,
         request_queues: usize,
@@ -326,20 +256,24 @@ impl VhostUserFs {
             call.push(EventFd::new(0)?);
         }
 
+        let kick: Arc<[EventFd]> = kick.into();
+        let call: Arc<[EventFd]> = call.into();
+        let connection = Connection::new(
+            frontend,
+            tag,
+            protocol_features_offered,
+            Arc::clone(&kick),
+            Arc::clone(&call),
+        );
         Ok(Self {
             tag: tag.to_string(),
-            peer: Peer {
-                frontend,
-                broken: false,
-            },
+            connection,
             ram_fd,
-            handed_over: vec![false; queues],
             kick,
             call,
             config: config_space::encode(tag, request_queues as u32),
             device_features: offered & GUEST_FEATURES,
             queue_max_sizes: vec![queue_size; queues],
-            protocol_features_offered,
         })
     }
 
@@ -387,126 +321,40 @@ impl VhostUserFs {
     #[must_use]
     pub fn shutdown_fds(&self) -> ShutdownFds {
         ShutdownFds {
-            connection: self.peer.frontend.as_raw_fd(),
+            connection: self.connection.socket(),
         }
     }
 
-    /// Takes every ring back from the daemon.
-    ///
-    /// `SET_VRING_ENABLE(false)` stops it serving, and `GET_VRING_BASE` is what
-    /// the protocol defines as the point the backend stops using a ring. Both
-    /// are best-effort, and a reset goes ahead whatever the daemon answers, so
-    /// the guest can initialize the device again. A broken connection is sent
-    /// neither; see [`Peer::broken`].
-    fn stop_rings(&mut self) {
-        for index in 0..self.handed_over.len() {
-            if self.peer.broken {
-                return;
-            }
-            if !self.handed_over[index] {
-                continue;
-            }
-            if self.protocol_features_offered {
-                let off = self
-                    .peer
-                    .send("SET_VRING_ENABLE off", |f| f.set_vring_enable(index, false));
-                if let Err(e) = off {
-                    stderrln!("{LOG_PREFIX} virtio-fs {}: {e}", self.tag);
-                }
-            }
-            if let Err(e) = self
-                .peer
-                .send("GET_VRING_BASE", |f| f.get_vring_base(index))
-            {
-                stderrln!("{LOG_PREFIX} virtio-fs {}: {e}", self.tag);
-            }
+    /// Returns what a handover sends the daemon, which is the features the
+    /// driver accepted, guest RAM and the ready `queues`.
+    fn handover(&self, mem: &GuestRam, driver_features: u64, queues: &[Option<Queue>]) -> Handover {
+        let rings = queues
+            .iter()
+            .enumerate()
+            .map(|(index, queue)| {
+                let queue = queue.as_ref()?;
+                let [desc, avail, used] = queue
+                    .ring_extents()
+                    .map(|(address, len)| host_addr(mem, address, len));
+                let config = || {
+                    Ok(VringConfigData {
+                        queue_max_size: self.queue_max_sizes[index],
+                        queue_size: queue.size(),
+                        flags: 0,
+                        desc_table_addr: desc?,
+                        used_ring_addr: used?,
+                        avail_ring_addr: avail?,
+                        log_addr: None,
+                    })
+                };
+                Some(config())
+            })
+            .collect();
+        Handover {
+            driver_features,
+            regions: self.memory_table(mem),
+            rings,
         }
-    }
-
-    /// Hands the features the driver accepted, `driver_features`, guest RAM and
-    /// the ready `queues` to the daemon.
-    ///
-    /// Each ready queue has a size and aligned rings in guest RAM, which
-    /// [`QueueConfig::set_ready`](crate::devices::virtio::QueueConfig::set_ready)
-    /// checks. A queue that is not ready is left disabled, which the guest sees
-    /// as a queue that does not answer.
-    ///
-    /// It returns `Ok` once the daemon has read every message it was sent.
-    fn hand_over(
-        &mut self,
-        mem: &GuestRam,
-        driver_features: u64,
-        queues: &[Option<Queue>],
-    ) -> io::Result<()> {
-        let mut features = driver_features;
-        if self.protocol_features_offered {
-            features |= VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
-        }
-        self.peer
-            .send("SET_FEATURES", |f| f.set_features(features))?;
-
-        let regions = self.memory_table(mem)?;
-        self.peer
-            .send("SET_MEM_TABLE", |f| f.set_mem_table(&regions))?;
-
-        for (index, queue) in queues.iter().enumerate() {
-            let Some(queue) = queue else {
-                stderrln!(
-                    "{LOG_PREFIX} virtio-fs {}: queue {index} is not ready; leaving it disabled",
-                    self.tag
-                );
-                continue;
-            };
-            // The daemon is sent each ring's address in this process, which its
-            // memory table maps.
-            let [desc, avail, used] = queue
-                .ring_extents()
-                .map(|(address, len)| host_addr(mem, address, len));
-            let config = VringConfigData {
-                queue_max_size: self.queue_max_sizes[index],
-                queue_size: queue.size(),
-                flags: 0,
-                desc_table_addr: desc?,
-                used_ring_addr: used?,
-                avail_ring_addr: avail?,
-                log_addr: None,
-            };
-            self.handed_over[index] = true;
-            self.peer
-                .send("SET_VRING_NUM", |f| f.set_vring_num(index, queue.size()))?;
-            self.peer
-                .send("SET_VRING_ADDR", |f| f.set_vring_addr(index, &config))?;
-            self.peer
-                .send("SET_VRING_BASE", |f| f.set_vring_base(index, 0))?;
-            self.peer.send("SET_VRING_CALL", |f| {
-                f.set_vring_call(index, &self.call[index])
-            })?;
-            self.peer.send("SET_VRING_KICK", |f| {
-                f.set_vring_kick(index, &self.kick[index])
-            })?;
-        }
-
-        // Once VHOST_USER_F_PROTOCOL_FEATURES is negotiated, a ring starts
-        // disabled and SET_VRING_ENABLE turns it on. Without it, the daemon
-        // starts serving on SET_VRING_KICK.
-        if self.protocol_features_offered {
-            for index in 0..self.handed_over.len() {
-                if !self.handed_over[index] {
-                    continue;
-                }
-                self.peer
-                    .send("SET_VRING_ENABLE", |f| f.set_vring_enable(index, true))?;
-            }
-        }
-        // None of the messages above has a reply, so without a wait the driver
-        // can notify a ring before the daemon has read them. A daemon drops a
-        // notification it reads on a ring it has not enabled. Without protocol
-        // features a ring is enabled before SET_VRING_KICK starts it, and a
-        // daemon that watches notifications before it marks the ring ready can
-        // lose one that is already pending. The daemon answers its requests in
-        // order, so the reply to GET_FEATURES says it has read them all.
-        self.peer.send("GET_FEATURES", |f| f.get_features())?;
-        Ok(())
     }
 
     /// Returns the memory table that describes guest RAM to the daemon, region
@@ -556,7 +404,8 @@ impl virtio::Device for VhostUserFs {
         queues: Vec<Option<Queue>>,
         _interrupt: Arc<Interrupt>,
     ) -> io::Result<()> {
-        if let Err(e) = self.hand_over(ram, driver_features, &queues) {
+        let handover = self.handover(ram, driver_features, &queues);
+        if let Err(e) = self.connection.hand_over(handover) {
             // The daemon may already serve the queues sent before the failure.
             virtio::Device::reset(self);
             return Err(io::Error::other(format!("virtio-fs {}: {e}", self.tag)));
@@ -578,8 +427,7 @@ impl virtio::Device for VhostUserFs {
     // driver has released, it would write used entries into pages the guest has
     // given to something else.
     fn reset(&mut self) {
-        self.stop_rings();
-        self.handed_over.fill(false);
+        self.connection.reset();
     }
 }
 
