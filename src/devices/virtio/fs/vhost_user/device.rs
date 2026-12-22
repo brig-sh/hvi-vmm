@@ -36,13 +36,19 @@ use crate::memory::GuestRam;
 use crate::teardown::StopToken;
 use crate::LOG_PREFIX;
 
+/// The `VIRTIO_F_VERSION_1` feature bit, which a daemon has to offer.
+const F_VERSION_1: u64 = 1 << VIRTIO_F_VERSION_1;
+/// The `VIRTIO_RING_F_INDIRECT_DESC` feature bit, which lets the guest put a
+/// request's descriptors in a table of its own.
+const F_INDIRECT_DESC: u64 = 1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_INDIRECT_DESC;
+/// The `VIRTIO_RING_F_EVENT_IDX` feature bit, which lets each side name the
+/// ring index at which it wants the next notification.
+const F_EVENT_IDX: u64 = 1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 /// The feature bits the guest may negotiate, before intersecting with what the
 /// daemon offers.
 ///
-/// Bit 28 is `VIRTIO_RING_F_INDIRECT_DESC` and bit 29
-/// `VIRTIO_RING_F_EVENT_IDX`, which the daemon serves, since it walks the
-/// rings.
-const GUEST_FEATURES: u64 = (1 << 28) | (1 << 29);
+/// The daemon walks the rings, so it is the daemon that serves both.
+const GUEST_FEATURES: u64 = F_INDIRECT_DESC | F_EVENT_IDX;
 
 /// Returns the virtqueue count for a device with `request_queues` request
 /// queues, counting the hiprio queue the spec puts first.
@@ -226,7 +232,7 @@ impl VhostUserFs {
             .map_err(|e| io::Error::other(format!("vhost-user: GET_FEATURES: {e}")))?;
         // The transport offers `VIRTIO_F_VERSION_1` to every driver, so a
         // daemon without it cannot serve the guest.
-        if offered & (1 << VIRTIO_F_VERSION_1) == 0 {
+        if offered & F_VERSION_1 == 0 {
             return Err(io::Error::other(format!(
                 "virtio-fs {tag:?}: the daemon does not offer VIRTIO_F_VERSION_1"
             )));
