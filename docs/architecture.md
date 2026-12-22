@@ -481,8 +481,9 @@ can reach it as one interrupt.
   of a daemon the caller runs, such as `virtiofsd`, with as many request queues
   as `num_queues=` asks for. The daemon is handed the rings and the memfd behind
   guest RAM and serves the requests in its own process. A thread per export
-  sends the daemon's messages, and the vCPU that set DRIVER_OK or reset the
-  device waits for it. See [storage-and-sharing.md](storage-and-sharing.md).
+  sends the daemon's messages. The vCPU that set DRIVER_OK waits up to 5 seconds
+  for it, and the one that reset the device waits with no limit. See
+  [storage-and-sharing.md](storage-and-sharing.md).
 
 A write of 0 to a device's STATUS register resets it: every queue returns to its
 unprogrammed state, the interrupt status is cleared, and state the driver

@@ -123,9 +123,10 @@ pub(crate) trait Device: Send {
 
     /// Stops serving the queues of a device the driver has given up on.
     ///
-    /// The transport calls it when the driver sets FAILED, after which it calls
-    /// [`notify`](Self::notify) no more until a reset. The default does
-    /// nothing, which suits a device that serves a queue only from `notify`.
+    /// The transport calls it when the driver sets FAILED, once until the next
+    /// reset, and calls [`notify`](Self::notify) no more until that reset. The
+    /// default does nothing, which suits a device that serves a queue only from
+    /// `notify`.
     fn driver_failed(&mut self) {}
 }
 

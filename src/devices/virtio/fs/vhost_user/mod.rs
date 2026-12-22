@@ -24,7 +24,10 @@
 //! Elsewhere a thread per queue reads it and raises the interrupt.
 //!
 //! A thread per export sends that handshake's messages and the ones that take
-//! the rings back, and the vCPU that wrote the status register waits for it.
+//! the rings back. The vCPU that wrote DRIVER_OK waits a few seconds for it and
+//! then lets the guest run on, with the handover still in progress. One that
+//! reset the device waits with no limit, since the guest reuses the rings after
+//! a reset. One that wrote FAILED does not wait.
 
 mod connection;
 mod device;

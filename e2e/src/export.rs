@@ -122,6 +122,11 @@ impl Virtiofsd {
         self.daemon.socket(SOCKET)
     }
 
+    /// Sends `signal` to the daemon.
+    pub fn signal(&self, signal: libc::c_int) {
+        self.daemon.signal(signal);
+    }
+
     /// Kills the daemon and waits for it to exit.
     pub fn kill(&mut self) {
         self.daemon.kill();

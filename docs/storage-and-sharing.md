@@ -233,7 +233,7 @@ The guest can mount an export as its root, which is what a container boot
 does: `root=fs0 rw rootfstype=virtiofs` on the kernel command line, with no
 block device in the machine at all.
 
-Two things about this backend are worth knowing:
+A few things about this backend are worth knowing:
 
 - **Read-only is the daemon's.** vhost-user has no message that asks a daemon
   what it refuses, so hvi cannot check the mode. virtiofsd takes `--readonly`
@@ -242,6 +242,22 @@ Two things about this backend are worth knowing:
 - **No file-level events.** A request the daemon serves never crosses the VMM,
   so the ledger records nothing for it. `--events` still carries the block and
   network boundaries.
+- **A daemon that is slow to take the queues delays the guest by up to 5
+  seconds.** hvi hands the queues to the daemon when the guest's driver sets
+  DRIVER_OK, and the vCPU waits up to 5 seconds for the daemon's answer. Past
+  that the guest runs on, and hvi prints `[hvi] virtio-fs <tag>: handing over
+  the queues: the daemon has not answered within 5s; the guest's requests wait
+  for it`. The export works from the moment the daemon answers. If the handover
+  fails after that, the device reports that it needs a reset.
+- **A reset waits for the daemon with no limit.** A guest reuses the queues'
+  memory once a reset returns, and only the daemon's answer says it has stopped
+  using them. So a daemon that never answers holds the vCPU that reset the
+  device until whatever runs hvi stops it. A guest resets a device when its
+  driver is unbound. A Linux guest also does when it powers off or reboots, from
+  6.15 and from some older stable releases.
+- **A driver that marks the device failed gets its queues back from the
+  daemon.** hvi asks the daemon for them when the driver sets FAILED and does
+  not wait for the answer. The reset that follows waits for it.
 
 ### Ownership: `uid=` and `gid=` (macOS)
 
