@@ -425,10 +425,10 @@ jobs:
             | tee ioapic.log || true
           grep -q "test result: ok. 3 passed" ioapic.log \
             || { echo "::error::the split irqchip tests did not pass"; exit 1; }
-      # The vhost-user handover runs on the vCPU thread that services the
-      # guest's DRIVER_OK write, so it is the seccomp filter for that thread
-      # that has to allow it. A missing entry there does not fail a unit test:
-      # it kills the VMM mid-boot with SIGSYS. Only a live mount catches it.
+      # The vhost-user handover runs on the export's own thread, so it is the
+      # seccomp filter for that thread that has to allow it. A missing entry
+      # there does not fail a unit test: it kills the VMM mid-boot with SIGSYS.
+      # Only a live mount catches it.
       - name: serve a virtio-fs export through virtiofsd
         if: steps.kvm.outputs.ok == 'yes'
         env:

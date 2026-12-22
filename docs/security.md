@@ -98,6 +98,7 @@ installed by each thread for itself:
 | `block` | each disk's worker thread, which parses the disk's descriptors and runs its requests |
 | `net` | the NIC's worker thread, which parses the guest's frames and moves them to and from the tap, the gateway or the built-in stack |
 | `vsock` | the vsock device's worker thread, which parses the guest's packets, accepts the connections on the agent socket and relays each |
+| `fs` | the threads of a Linux virtio-fs export: the one that exchanges messages with the export's daemon, and those that raise its interrupt where it takes no irqfd |
 | `vmm` | the thread that calls `boot`, the other host-side I/O threads, the threads a plugin starts with `VmHandle::spawn`, the stop-signal thread and the ledger writer |
 
 The stop-signal thread starts in the first run after a call to
@@ -120,19 +121,21 @@ offset, no seek and no file sync. `block` is a subset of `vmm` too, apart from
 straight between the backing file and guest RAM. `net` allows nothing `vmm` does
 not, and no write to a file at an offset, no connection and no thread. `vsock`
 adds only the calls of its poll to what `vmm` allows, and allows no thread, no
-new socket and no descriptor passing. No list allows `clone` or `clone3`: every
-thread of a run exists before the first filter goes in. Tests check these rules.
-Every filter uses a default action of `trap`, so an off-list syscall raises
-`SIGSYS` and kills the process.
+new socket and no descriptor passing. `fs` allows nothing `vmm` does not, and no
+call on a file at an offset, no connection and no thread. No list allows `clone`
+or `clone3`: every thread of a run exists before the first filter goes in. Tests
+check these rules. Every filter uses a default action of `trap`, so an off-list
+syscall raises `SIGSYS` and kills the process.
 
-`block`, `net` and `vsock` allow `ioctl` only for the requests a worker makes:
-`FIONBIO` on `vsock`, which puts an accepted connection in non-blocking mode,
-`KVM_IRQ_LINE` on x86-64, which raises the device's interrupt with the in-kernel
-irqchip, and `TCGETS`, `TCSETS`, `TCGETS2`, `TCSETS2` and `TCFLSH`, which the
-fatal-signal handler and the panic hook make from whichever thread they run on
-to restore the terminal. Which of `TCGETS`, `TCSETS`, `TCGETS2` and `TCSETS2` a
-restore makes depends on the libc. The rule matches the request number, not the
-descriptor. A syscall with a rule per request counts once in the table.
+`block`, `net`, `vsock` and `fs` allow `ioctl` only for the requests their
+threads make: `FIONBIO` on `vsock`, which puts an accepted connection in
+non-blocking mode, `KVM_IRQ_LINE` on x86-64, which raises the device's interrupt
+with the in-kernel irqchip, and `TCGETS`, `TCSETS`, `TCGETS2`, `TCSETS2` and
+`TCFLSH`, which the fatal-signal handler and the panic hook make from whichever
+thread they run on to restore the terminal. Which of `TCGETS`, `TCSETS`,
+`TCGETS2` and `TCSETS2` a restore makes depends on the libc. The rule matches
+the request number, not the descriptor. A syscall with a rule per request counts
+once in the table.
 
 No list carries an open syscall (`openat`, `openat2`, and on x86-64 `open`). A
 glibc build also installs, on every filtered thread and before the allowlist, a
@@ -145,8 +148,8 @@ whose malloc opens no file, installs the allowlist alone.
 
 In the `vmm` and `vcpu` lists the `ioctl` rule refuses `TIOCSTI` and `TIOCLINUX`
 on any descriptor, and a refused request traps like an off-list syscall.
-`block`, `net` and `vsock` allow neither. Each request can push bytes into a
-terminal's input, and the process shares the operator's terminal. The kernel's
+`block`, `net`, `vsock` and `fs` allow neither. Each request can push bytes into
+a terminal's input, and the process shares the operator's terminal. The kernel's
 own checks vary by host. Its `TIOCSTI` check depends on
 `dev.tty.legacy_tiocsti`, and neither check applies to a caller with
 `CAP_SYS_ADMIN`.
@@ -154,8 +157,8 @@ own checks vary by host. Its `TIOCSTI` check depends on
 Each filter serves both architectures. `poll` and `epoll_wait` are the syscalls
 that differ, because aarch64 has neither. x86-64 has `poll` and `ppoll`, and
 aarch64 has `ppoll` alone. `vsock` has `epoll_wait` on x86-64 only, beside
-`epoll_pwait`. The `KVM_IRQ_LINE` rules of `block`, `net` and `vsock` are on
-x86-64 only.
+`epoll_pwait`. The `KVM_IRQ_LINE` rules of `block`, `net`, `vsock` and `fs` are
+on x86-64 only.
 
 Failure behaviour differs by install site, and all three fail closed:
 
@@ -216,10 +219,10 @@ sandbox is secure.
   a thread starts in `on_attach`, before the Linux filters are armed, and stays
   unfiltered. A thread started with `VmHandle::spawn` installs the `vmm` filter
   as it begins, as the memory-dump plugin's `--dump-after` timer does.
-- **It constrains syscall arguments only for `ioctl`.** The `block`, `net` and
-  `vsock` filters limit `ioctl` to the requests their threads make. The `vmm`
-  and `vcpu` filters refuse `TIOCSTI` and `TIOCLINUX` and allow every other
-  `ioctl` request. `sendmsg` is unconstrained under `vmm` and `vcpu`. Every
+- **It constrains syscall arguments only for `ioctl`.** The `block`, `net`,
+  `vsock` and `fs` filters limit `ioctl` to the requests their threads make. The
+  `vmm` and `vcpu` filters refuse `TIOCSTI` and `TIOCLINUX` and allow every
+  other `ioctl` request. `sendmsg` is unconstrained under `vmm` and `fs`. Every
   `ioctl` request that is allowed, in any filter, reaches every descriptor the
   process already holds.
 - **It does not remove the risk of an escape.** It reduces what an escape

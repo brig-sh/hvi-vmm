@@ -356,11 +356,12 @@ impl<C: irq::Chip> DeviceManager<C> {
         for (index, (export, slot)) in exports.iter().zip(slots).enumerate() {
             let interrupt = self.attach_virtio(DeviceKind::Fs, slot, &export.dev)?;
             export
-                .queue_interrupts(&interrupt, &mut self.devices.host)
+                .queue_threads(&interrupt, &mut self.devices.host)
                 .map_err(|e| format!("virtio-fs export {index}: {e}"))?;
         }
-        // A vCPU in an export's activation or reset waits on its daemon, where
-        // no kick reaches it. Ending the connections at the stop frees it.
+        // A vCPU in an export's activation or reset waits for the export's
+        // thread, which waits on the daemon, and no kick reaches either. Ending
+        // the connections at the stop frees both.
         self.devices
             .host
             .on_vcpu_stop(move || vhost_user::shutdown(&exports));

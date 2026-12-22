@@ -16,9 +16,9 @@ Rule::syscall(libc::SYS_pwrite64),
 ```
 
 A rule can also match the request of an `ioctl`. No other rule matches an
-argument. Each `ioctl` rule of `block`, `net` and `vsock` allows one request,
-which comes from libc's constant, or is built as the header builds it where libc
-has none:
+argument. Each `ioctl` rule of `block`, `net`, `vsock` and `fs` allows one
+request, which comes from libc's constant, or is built as the header builds it
+where libc has none:
 
 ```rust
 // The terminal restore of the fatal-signal handler and of the panic hook:
@@ -51,15 +51,15 @@ The base and each list serve both architectures. An entry only one of them has
 is behind a `cfg`. `poll` and `epoll_wait` are the syscalls that differ, because
 aarch64 has neither. x86-64 has `poll` and `ppoll`, and aarch64 has `ppoll`
 alone. `vsock` has `epoll_wait` on x86-64 only, beside `epoll_pwait`. The
-`KVM_IRQ_LINE` rules of `block`, `net` and `vsock` are the other entries behind
-a `cfg`, on x86-64 only.
+`KVM_IRQ_LINE` rules of `block`, `net`, `vsock` and `fs` are the other entries
+behind a `cfg`, on x86-64 only.
 
 A filter per kind of thread:
 
 - `vcpu` is the tight one, for the vCPU threads. A vCPU thread serves its MMIO
-  and port exits, so the virtio-mmio transport, the vhost-user handover and the
-  legacy devices run there. A disk's requests run on the disk's worker, so
-  `vcpu` allows no read or write at an offset, no seek and no file sync.
+  and port exits, so the virtio-mmio transport and the legacy devices run there.
+  A disk's requests run on the disk's worker, so `vcpu` allows no read or write
+  at an offset, no seek and no file sync.
 - `block` covers each disk's worker thread, which parses the disk's descriptors
   and runs its requests against the backing file. It alone allows `preadv` and
   `pwritev`, which move a request's data between the backing file and guest RAM.
@@ -71,6 +71,10 @@ A filter per kind of thread:
   packets, accepts the connections on the agent socket and relays each. Beside
   what `vmm` allows it has only the calls of its poll, `epoll_ctl` and the wait.
   It allows no thread, no new socket, no eventfd and no descriptor passing.
+- `fs` covers the threads of a Linux virtio-fs export: the one that sends the
+  export's daemon its messages and reads the answers, and those that raise the
+  export's interrupt where it takes no irqfd. It allows nothing `vmm` does not,
+  and no call on a file at an offset, no connection and no thread.
 - `vmm` covers the thread that calls `boot`, the other host-side I/O threads,
   the threads a plugin starts with `VmHandle::spawn`, the stop-signal thread and
   the ledger's writer. Every thread of a run is started before the filters go
@@ -80,9 +84,9 @@ A filter per kind of thread:
   stays within it apart from those two.
 
 Each list serves both x86-64 irqchip modes. The `KVM_IRQ_LINE` rules of `block`,
-`net` and `vsock` serve the in-kernel irqchip only: with the split irqchip, a
-worker raises its device's interrupt with a `write` to an irqfd, as it does on
-arm64.
+`net`, `vsock` and `fs` serve the in-kernel irqchip only: with the split
+irqchip, a worker raises its device's interrupt with a `write` to an irqfd, as
+it does on arm64.
 
 ## Why these are not Firecracker's lists
 
@@ -139,14 +143,15 @@ data, so the bar is a demonstrated need, not a suspicion:
 3. `cargo test` -- the unit tests check that every list compiles for the target
    arch, that `vcpu` stays a strict subset of `vmm`, and that `block` does too
    apart from `preadv` and `pwritev`, which only a disk's worker makes, that
-   `net` allows nothing `vmm` does not, and that `vsock` adds only the calls of
-   its poll. They also check that no list ever gains `open*`, `socket`,
-   `connect`, `execve`, `seccomp` or `prctl`, each of which would undo the
-   reason the filters go in after setup, and that no list allows `clone` or
-   `clone3`. They check that `vcpu` gains no positioned read or write, seek or
-   file sync, and which `ioctl` requests `block`, `net` and `vsock` allow. The
-   opens a glibc build adds are compiled in by the code, behind the filter that
-   refuses them. One more runs the `vmm` and `vcpu` `ioctl` rules of the test's
-   own architecture over the refused requests and a few allowed ones.
+   `net` allows nothing `vmm` does not, that `vsock` adds only the calls of its
+   poll, and that `fs` allows nothing `vmm` does not. They also check that no
+   list ever gains `open*`, `socket`, `connect`, `execve`, `seccomp` or `prctl`,
+   each of which would undo the reason the filters go in after setup, and that
+   no list allows `clone` or `clone3`. They check that `vcpu` gains no
+   positioned read or write, seek or file sync, and which `ioctl` requests
+   `block`, `net`, `vsock` and `fs` allow. The opens a glibc build adds are
+   compiled in by the code, behind the filter that refuses them. One more runs
+   the `vmm` and `vcpu` `ioctl` rules of the test's own architecture over the
+   refused requests and a few allowed ones.
 4. `hvi seccomp-selftest` -- installs the real filters in child processes and
    checks what survives.

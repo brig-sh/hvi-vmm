@@ -48,6 +48,9 @@ pub enum Thread {
     /// The vsock device's worker thread, which accepts the connections on the
     /// agent socket and relays each to the guest's agent.
     Vsock,
+    /// A thread of a Linux virtio-fs export: the one that exchanges messages
+    /// with the export's daemon, or one that raises its interrupt.
+    Fs,
 }
 
 /// Confines the calling host-side I/O thread with `filter`.

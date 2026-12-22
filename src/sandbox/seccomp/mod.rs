@@ -56,25 +56,31 @@
 //!
 //! # Where the filters go in
 //!
-//! A filter per kind of thread, because the threads are not alike. `vcpu` is
-//! the tight one for the vCPU threads. A vCPU thread serves its MMIO and port
-//! exits, so the virtio-mmio transport, the vhost-user handover and the legacy
-//! devices run there. A disk's requests run on the disk's worker, so `vcpu`
-//! allows no read or write at an offset, no seek and no file sync. `block`
-//! covers each disk's worker thread, which parses the disk's descriptors and
-//! runs its requests against the backing file. It alone allows `preadv` and
-//! `pwritev`, which move a request's data between the backing file and guest
-//! RAM. `net` covers the NIC's worker thread, which parses the guest's frames
-//! and moves them to and from the tap, the gateway's socket or the built-in
-//! stack. `vsock` covers the vsock device's worker thread, which parses the
-//! guest's packets, accepts the connections on the agent socket and relays
-//! each. `vmm` covers the thread that calls `boot`, the boot thread below, the
-//! other host-side I/O threads (the console reader, and the debug watchdog when
-//! it is enabled), the threads a plugin starts with `VmHandle::spawn`, the
-//! thread that receives the stop signals and the ledger writer. The ledger
-//! writer starts with the ledger, before the filters are armed, and installs
-//! `vmm` before its first write after the filters are armed. Each queued I/O
-//! thread names its filter when it is queued.
+//! A filter per kind of thread, because the threads are not alike:
+//!
+//! - `vcpu` is the tight one, for the vCPU threads. A vCPU thread serves its
+//!   MMIO and port exits, so the virtio-mmio transport and the legacy devices
+//!   run there. A disk's requests run on the disk's worker, so `vcpu` allows no
+//!   read or write at an offset, no seek and no file sync.
+//! - `block` covers each disk's worker thread, which parses the disk's
+//!   descriptors and runs its requests against the backing file. It alone
+//!   allows `preadv` and `pwritev`, which move a request's data between the
+//!   backing file and guest RAM.
+//! - `net` covers the NIC's worker thread, which parses the guest's frames and
+//!   moves them to and from the tap, the gateway's socket or the built-in
+//!   stack.
+//! - `vsock` covers the vsock device's worker thread, which parses the guest's
+//!   packets, accepts the connections on the agent socket and relays each.
+//! - `fs` covers the threads of a Linux virtio-fs export, which exchange
+//!   messages with the export's daemon and raise its interrupt.
+//! - `vmm` covers the thread that calls `boot`, the boot thread below, the
+//!   other host-side I/O threads (the console reader, and the debug watchdog
+//!   when it is enabled), the threads a plugin starts with `VmHandle::spawn`,
+//!   the thread that receives the stop signals and the ledger writer.
+//!
+//! The ledger writer starts with the ledger, before the filters are armed, and
+//! installs `vmm` before its first write after the filters are armed. Each
+//! queued I/O thread names its filter when it is queued.
 //!
 //! Ordering is the interesting part, and it is chosen so that **no filter has
 //! to allow `seccomp` itself**:
@@ -129,11 +135,11 @@
 //! # Argument conditions
 //!
 //! A rule may match an argument as well as the syscall. Only the `ioctl` rules
-//! do, on the request number. `block`, `net` and `vsock` allow `ioctl` only for
-//! the requests their threads make, so a worker cannot reach the rest of KVM's
-//! ioctls, or another descriptor's. The `ioctl` rule of `vmm` and `vcpu`
-//! refuses `TIOCSTI` and `TIOCLINUX` on any descriptor and allows every other
-//! request. A refused request traps like an off-list syscall.
+//! do, on the request number. `block`, `net`, `vsock` and `fs` allow `ioctl`
+//! only for the requests their threads make, so a worker cannot reach the rest
+//! of KVM's ioctls, or another descriptor's. The `ioctl` rule of `vmm` and
+//! `vcpu` refuses `TIOCSTI` and `TIOCLINUX` on any descriptor and allows every
+//! other request. A refused request traps like an off-list syscall.
 //!
 //! The process shares the operator's terminal. Each request can push bytes
 //! into a terminal's input, and the operator's shell reads them as typed input
@@ -173,6 +179,7 @@ impl Thread {
             Thread::Block => "block",
             Thread::Net => "net",
             Thread::Vsock => "vsock",
+            Thread::Fs => "fs",
         }
     }
 }
@@ -468,12 +475,13 @@ impl Filters {
             );
         } else {
             stderrln!(
-                "{LOG_PREFIX} seccomp: on (vmm {vmm} syscalls, vcpu {vcpu}, block {block}, net {net}, vsock {vsock}, trap on mismatch{opens})",
+                "{LOG_PREFIX} seccomp: on (vmm {vmm} syscalls, vcpu {vcpu}, block {block}, net {net}, vsock {vsock}, fs {fs}, trap on mismatch{opens})",
                 vmm = allowed_count(Thread::Vmm),
                 vcpu = allowed_count(Thread::Vcpu),
                 block = allowed_count(Thread::Block),
                 net = allowed_count(Thread::Net),
                 vsock = allowed_count(Thread::Vsock),
+                fs = allowed_count(Thread::Fs),
             );
         }
         Ok(())
@@ -637,6 +645,7 @@ mod tests {
             (Thread::Block, None),
             (Thread::Net, None),
             (Thread::Vsock, Some(libc::FIONBIO)),
+            (Thread::Fs, None),
         ];
         for (thread, own) in workers {
             let filters = installed(thread);

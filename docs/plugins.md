@@ -38,10 +38,10 @@ what it needs. All three backends call all three hooks.
 On Linux a call the hook's filter does not allow kills the VMM (see
 [security.md](security.md#linux-seccomp-bpf)). The `vcpu` filter refuses a read
 or write at an offset, a seek and a file sync, so a write to a file from
-`on_safepoint` goes at the file's position, as `IoTrace`'s does. The `block`
-filter does not allow every call the `vcpu` filter does: no `sendmsg`, `recvmsg`
-or `shutdown`, and `ioctl` only for the requests a worker makes. The `net`
-filter allows none of those either, and no call on a file at an offset.
+`on_safepoint` goes at the file's position, as `IoTrace`'s does. The `block` and
+`net` filters allow `ioctl` only for the requests a worker makes, and the `net`
+filter no call on a file at an offset. The `vcpu`, `block` and `net` filters
+allow no `sendmsg`, `recvmsg` or `shutdown`.
 
 ## The rules that fail quietly
 

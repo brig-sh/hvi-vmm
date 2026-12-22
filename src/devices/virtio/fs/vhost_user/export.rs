@@ -71,6 +71,29 @@ pub fn attach(sockets: &[FsConfig], ram_fd: RawFd) -> io::Result<Vec<Export>> {
 }
 
 impl Export {
+    /// Queues the export's threads in `host`: the one that serves its
+    /// connection to the daemon, and those `queue_interrupts` adds for
+    /// `interrupt`.
+    ///
+    /// The threads end when the I/O threads stop.
+    ///
+    /// # Errors
+    ///
+    /// Errors as `queue_interrupts` does.
+    pub(crate) fn queue_threads(
+        &self,
+        interrupt: &Arc<Interrupt>,
+        host: &mut HostWork,
+    ) -> io::Result<()> {
+        self.queue_interrupts(interrupt, host)?;
+        if let Some(connection) = self.dev.lock().unwrap().take_connection() {
+            host.spawn("virtio-fs connection", Thread::Fs, move |stop| {
+                connection.serve(&stop);
+            });
+        }
+        Ok(())
+    }
+
     /// Makes the daemon's signal on each queue's call descriptor raise
     /// `interrupt`.
     ///
@@ -86,7 +109,7 @@ impl Export {
     /// [`ErrorKind::Unsupported`](io::ErrorKind::Unsupported) is not a failure,
     /// since no queue has an irqfd then. A later queue's is one, so an export
     /// never has an irqfd on one queue and a thread on another.
-    pub(crate) fn queue_interrupts(
+    pub(super) fn queue_interrupts(
         &self,
         interrupt: &Arc<Interrupt>,
         host: &mut HostWork,
@@ -104,7 +127,7 @@ impl Export {
             Err((0, e)) if e.kind() == io::ErrorKind::Unsupported => {
                 for call in calls {
                     let interrupt = Arc::clone(interrupt);
-                    host.spawn("virtio-fs interrupts", Thread::Vmm, move |stop| {
+                    host.spawn("virtio-fs interrupts", Thread::Fs, move |stop| {
                         serve_interrupts(&interrupt, &call, &stop);
                     });
                 }
@@ -121,8 +144,9 @@ impl Export {
 /// Ends the daemon connection of every export.
 ///
 /// Ending a connection is what lets its daemon exit, and what frees a
-/// vhost-user read that is still waiting on it. It does not take the device
-/// lock; see [`VhostUserFs::shutdown_fds`].
+/// vhost-user read that is still waiting on it, and with it the vCPU that waits
+/// for the connection's thread. It does not take the device lock; see
+/// [`VhostUserFs::shutdown_fds`].
 pub fn shutdown(exports: &[Export]) {
     for export in exports {
         export.stop.shutdown();
