@@ -1,0 +1,73 @@
+name: Fetch boot assets
+description: >-
+  Pull the boot-assets bundle for a platform the way hull and brig do at run
+  time: verify its keyless cosign signature against the boot-assets release
+  workflow, then pull the bundle with oras at the version and digest pinned
+  for the platform, after the cosign check. The kernel lands in guest/, as
+  bzImage on x86-64 and as Image on arm64. The kernel output names the path.
+  A composite action cannot bound its own steps, so each caller sets
+  timeout-minutes.
+
+inputs:
+  platform:
+    description: The bundle platform, linux-amd64, linux-arm64 or darwin-arm64.
+    required: true
+
+outputs:
+  kernel:
+    description: The path of the kernel image, guest/bzImage or guest/Image.
+    value: ${{ steps.pull.outputs.kernel }}
+
+runs:
+  using: composite
+  steps:
+    - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+    - id: pull
+      shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        # oras consults the credential helper for any registry named in
+        # ~/.docker/config.json. On a macOS runner that helper reads a locked
+        # keychain and fails a pull that needed no credentials, so point oras
+        # at an empty config. The bundle is public.
+        DOCKER_CONFIG: ${{ runner.temp }}/empty-docker-config
+      run: |
+        mkdir -p "$DOCKER_CONFIG"
+        repo=ghcr.io/brig-sh/boot-assets
+        # Each platform's bundle is pinned by version and digest, so a
+        # boot-assets release reaches these lanes as a Renovate pull request.
+        # .github/renovate.json holds a custom manager for the lines below.
+        case "$PLATFORM" in
+          linux-amd64) ref=ghcr.io/brig-sh/boot-assets:0.2.7-linux-amd64@sha256:a220c1481f288301fa0ec607bd1c441d81d46e7212438542bba54a312d377bee ;;
+          linux-arm64) ref=ghcr.io/brig-sh/boot-assets:0.2.7-linux-arm64@sha256:1676cc74b6c7ded2f56dec9cfef6683f31d70d8b8a856722d55478777814be14 ;;
+          darwin-arm64) ref=ghcr.io/brig-sh/boot-assets:0.2.7-darwin-arm64@sha256:3ab0c84f44e334bdb29a09d346eaa8ad5ffac591fdd3b0294faf363cc3de86ff ;;
+          *) echo "::error::no boot-assets pin for $PLATFORM"; exit 1 ;;
+        esac
+        # The policy hull applies before it boots: the bundle is signed by the
+        # boot-assets release workflow on its main branch, and by nothing else.
+        # hull bounds the check at 30 s too.
+        signer='^https://github\.com/brig-sh/boot-assets/\.github/workflows/build-assets\.yml@refs/heads/main$'
+        verify() {
+          cosign verify "$1" --timeout 30s \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "$2" -o json 2>cosign.log
+        }
+        digest=$(verify "$repo@${ref#*@}" "$signer" \
+          | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["critical"]["image"]["docker-manifest-digest"])') \
+          || { cat cosign.log; echo "::error::$ref did not verify"; exit 1; }
+        echo "verified $ref at $digest"
+        # The same check with another workflow of the repository as the signer
+        # must fail. A check that accepts any signer passes here and fails the
+        # step.
+        if verify "$repo@$digest" "${signer/build-assets/build-kernel}" >/dev/null; then
+          echo "::error::$ref also verified with build-kernel.yml as the signer"; exit 1
+        fi
+        oras pull "$repo@$digest" -o guest
+        python3 -c 'import json;b=json.load(open("guest/bundle.json"));print("boot-assets", b["version"], "kernel", b["kernel"]["version"])'
+        case "$PLATFORM" in
+          linux-amd64) kernel=guest/bzImage ;;
+          *) kernel=guest/Image ;;
+        esac
+        ls -l "$kernel"
+        echo "kernel=$kernel" >> "$GITHUB_OUTPUT"
