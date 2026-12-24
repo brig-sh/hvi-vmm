@@ -27,6 +27,7 @@ use virtio_bindings::virtio_net::virtio_net_config;
 use vmm_sys_util::eventfd::EventFd;
 
 use super::backend::Backend;
+use super::dhcp::Lease;
 use super::stub::{self, stub_stack_line, GUEST_MAC};
 use super::worker::{Active, Shared, Worker};
 use crate::config::BootConfig;
@@ -245,9 +246,10 @@ impl VirtioNet {
 
     /// Overrides the MAC presented to the guest.
     ///
-    /// It decides what the guest reads from config space. On the built-in stack
-    /// it also decides the L2 destination of each IPv4 reply, for a worker
-    /// taken after the call.
+    /// It decides what the guest reads from config space. For a worker taken
+    /// after the call, it also decides the L2 destination of each IPv4 reply on
+    /// the built-in stack, and on a gateway or a tap the client whose DHCP
+    /// lease the worker follows.
     pub fn set_mac(&mut self, mac: [u8; 6]) {
         self.mac = mac;
     }
@@ -273,6 +275,7 @@ impl VirtioNet {
         self.ram = Some(Arc::clone(ram));
         Some(Worker::new(
             backend,
+            self.mac,
             ram,
             ledger,
             &self.shared,
@@ -332,6 +335,7 @@ impl virtio::Device for VirtioNet {
             activation: self.activations,
             quiet: [false; 2],
             frame_held: false,
+            lease: Lease::default(),
         }));
         if !self.link_up.load(Ordering::Acquire) {
             interrupt.signal_config_change();

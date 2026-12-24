@@ -43,6 +43,7 @@
 
 mod backend;
 mod device;
+mod dhcp;
 mod flow;
 mod gateway;
 mod packet;

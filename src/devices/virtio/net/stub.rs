@@ -16,6 +16,7 @@
 
 use std::net::Ipv4Addr;
 
+use super::dhcp::{self, DHCP_ACK, DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST};
 use super::flow::net_flow;
 use super::packet::{
     checksum16, eth_frame, ipv4_packet, udp_datagram, ETH_ARP, ETH_IPV4, IP_ICMP, IP_TCP, IP_UDP,
@@ -42,6 +43,9 @@ pub(super) const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
 pub(super) const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 pub(super) const GW_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+
+/// The address the stack leases to the guest, for the ledger's lease flag.
+const LEASED: Option<Ipv4Addr> = Some(GUEST_IP);
 
 /// The stderr line for a guest's DNS query.
 ///
@@ -177,10 +181,11 @@ impl Stack {
                         dport,
                         payload.len() as u64,
                         None,
+                        LEASED,
                     ));
                     self.handle_dhcp(&payload[8..])
                 } else if dport == 53 && dst == DNS_IP {
-                    self.handle_dns(sport, &payload[8..], events)
+                    self.handle_dns(src, sport, &payload[8..], events)
                 } else {
                     if self.trace {
                         stderr!("\r\n[virtio-net] udp {src}:{sport} -> {dst}:{dport}\r\n");
@@ -193,6 +198,7 @@ impl Stack {
                         dport,
                         payload.len() as u64,
                         None,
+                        LEASED,
                     ));
                     None
                 }
@@ -216,6 +222,7 @@ impl Stack {
                     dport,
                     payload.len() as u64,
                     None,
+                    LEASED,
                 ));
                 None // no egress yet
             }
@@ -243,7 +250,16 @@ impl Stack {
         if self.trace {
             stderr!("\r\n[virtio-net] icmp echo {src} -> {dst}\r\n");
         }
-        events.push(net_flow(IP_ICMP, src, 0, dst, 0, icmp.len() as u64, None));
+        events.push(net_flow(
+            IP_ICMP,
+            src,
+            0,
+            dst,
+            0,
+            icmp.len() as u64,
+            None,
+            LEASED,
+        ));
         Some(self.ipv4_to_guest(dst, src, IP_ICMP, &msg))
     }
 
@@ -251,38 +267,23 @@ impl Stack {
     /// address (10.0.2.15) so an `ip=dhcp` boot (as a container runtime
     /// configures) lands on an address consistent with our ARP/DNS/gateway.
     fn handle_dhcp(&self, bootp: &[u8]) -> Option<Vec<u8>> {
-        if bootp.len() < 240 || bootp[0] != 1 || bootp[236..240] != [0x63, 0x82, 0x53, 0x63] {
-            return None; // not a BOOTP request with the DHCP magic cookie
+        if bootp.first() != Some(&1) {
+            return None; // not a BOOTP request
         }
-        // Find option 53 (message type): 1=DISCOVER, 3=REQUEST.
-        let mut msg_type = 0u8;
-        let mut i = 240;
-        while i < bootp.len() {
-            match bootp[i] {
-                255 => break, // end
-                0 => i += 1,  // pad
-                code => {
-                    let len = *bootp.get(i + 1)? as usize;
-                    let data = i + 2;
-                    if data + len > bootp.len() {
-                        break;
-                    }
-                    if code == 53 && len >= 1 {
-                        msg_type = bootp[data];
-                    }
-                    i = data + len;
-                }
-            }
-        }
+        let msg_type = dhcp::message_type(bootp)?;
         let reply_type = match msg_type {
-            1 => 2, // DISCOVER -> OFFER
-            3 => 5, // REQUEST  -> ACK
+            DHCP_DISCOVER => DHCP_OFFER,
+            DHCP_REQUEST => DHCP_ACK,
             _ => return None,
         };
         if self.trace {
             stderr!(
                 "\r\n[virtio-net] dhcp {} -> {GUEST_IP}\r\n",
-                if msg_type == 1 { "discover" } else { "request" }
+                if msg_type == DHCP_DISCOVER {
+                    "discover"
+                } else {
+                    "request"
+                }
             );
         }
 
@@ -320,6 +321,7 @@ impl Stack {
     /// so a resolver fails the lookup at once.
     fn handle_dns(
         &self,
+        src: Ipv4Addr,
         client_port: u16,
         dns: &[u8],
         events: &mut Vec<CapturedEvent>,
@@ -333,12 +335,13 @@ impl Stack {
         }
         events.push(net_flow(
             IP_UDP,
-            GUEST_IP,
+            src,
             client_port,
             DNS_IP,
             53,
             (dns.len() + 8) as u64,
             Some(name),
+            LEASED,
         ));
 
         let mut resp = Vec::new();
@@ -377,7 +380,7 @@ pub(super) mod testing {
         bootp[2] = 6; // hlen
         bootp[28..34].copy_from_slice(&chaddr);
         bootp[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
-        bootp.extend_from_slice(&[53, 1, 1, 255]);
+        bootp.extend_from_slice(&[53, 1, super::DHCP_DISCOVER, 255]);
         bootp
     }
 }
@@ -452,7 +455,7 @@ mod tests {
         let stack = Stack::new(GUEST_MAC, false);
         let mut events = Vec::new();
         let frame = stack
-            .handle_dns(1234, &query, &mut events)
+            .handle_dns(GUEST_IP, 1234, &query, &mut events)
             .expect("a reply");
         // Ethernet (14), IPv4 (20) and UDP (8) headers precede the message.
         let dns = &frame[42..];
@@ -468,6 +471,71 @@ mod tests {
         ));
     }
 
+    /// Returns the source and the lease flag of each record the stack takes
+    /// for a UDP datagram that `src` sends to `dst`:`dport`.
+    fn stub_flags(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        dport: u16,
+        payload: &[u8],
+    ) -> Vec<(Ipv4Addr, Option<bool>)> {
+        let stack = Stack::new(GUEST_MAC, false);
+        let udp = udp_datagram(1234, dport, payload);
+        let ip = ipv4_packet(src, dst, IP_UDP, &udp);
+        let mut events = Vec::new();
+        let _ = stack.handle_frame(&eth_frame(OUR_MAC, GUEST_MAC, ETH_IPV4, &ip), &mut events);
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                CapturedEvent::NetFlow {
+                    src, src_leased, ..
+                } => Some((src, src_leased)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // The stack leases 10.0.2.15 itself, so each record says whether the guest
+    // sent from it. The DNS record keeps the source on the wire too.
+    #[test]
+    fn the_stub_ledger_flags_a_source_it_did_not_lease() {
+        let other = Ipv4Addr::new(10, 0, 2, 99);
+        let far = Ipv4Addr::new(1, 2, 3, 4);
+        assert_eq!(
+            stub_flags(GUEST_IP, far, 9999, b"x"),
+            [(GUEST_IP, Some(true))]
+        );
+        assert_eq!(stub_flags(other, far, 9999, b"x"), [(other, Some(false))]);
+
+        let mut query = vec![0xbe, 0xef, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+        assert_eq!(
+            stub_flags(GUEST_IP, DNS_IP, 53, &query),
+            [(GUEST_IP, Some(true))]
+        );
+        assert_eq!(
+            stub_flags(other, DNS_IP, 53, &query),
+            [(other, Some(false))]
+        );
+    }
+
+    // A DHCP client sends from 0.0.0.0 before it has a lease, which is neither
+    // the lease nor a forged source.
+    #[test]
+    fn dhcp_client_traffic_from_the_unspecified_address_has_no_lease_flag() {
+        let unspecified = Ipv4Addr::UNSPECIFIED;
+        assert_eq!(
+            stub_flags(
+                unspecified,
+                Ipv4Addr::BROADCAST,
+                67,
+                &bootp_discover(GUEST_MAC)
+            ),
+            [(unspecified, None)],
+            "the stack flags its own DHCP DISCOVER"
+        );
+    }
+
     // The offset `parse_dns_name` reports slices the question back into the
     // reply, so one past the end of the message would panic the thread that
     // serves the guest.
@@ -478,6 +546,9 @@ mod tests {
         assert_eq!(parse_dns_name(&truncated, 12), None);
 
         let stack = Stack::new(GUEST_MAC, false);
-        assert_eq!(stack.handle_dns(1234, &truncated, &mut Vec::new()), None);
+        assert_eq!(
+            stack.handle_dns(GUEST_IP, 1234, &truncated, &mut Vec::new()),
+            None
+        );
     }
 }
