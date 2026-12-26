@@ -60,7 +60,7 @@ pub(super) struct Active {
 
 impl Active {
     /// Turns the notifications of queue `index`, whose rings are in `ram`, off.
-    fn silence(&mut self, index: u16, ram: &GuestRam) {
+    fn disable_notification(&mut self, index: u16, ram: &GuestRam) {
         if let Some(queue) = self.queues[usize::from(index)].as_mut() {
             queue.disable_notification(ram);
         }
@@ -70,17 +70,17 @@ impl Active {
     /// after turning its notifications on when it has none.
     ///
     /// The notifications of a queue that has one are off.
-    fn rearm(&mut self, index: u16, ram: &GuestRam) -> bool {
+    fn enable_notification(&mut self, index: u16, ram: &GuestRam) -> bool {
         self.queues[usize::from(index)]
             .as_mut()
             .is_some_and(|queue| queue.enable_notification(ram))
     }
 
-    /// Returns whether the notifications of queue `index` are off.
-    fn is_quiet(&self, index: u16) -> bool {
+    /// Returns whether the notifications of queue `index` are on.
+    fn is_notification_enabled(&self, index: u16) -> bool {
         self.queues[usize::from(index)]
             .as_ref()
-            .is_some_and(|queue| !queue.is_notification_enabled())
+            .is_none_or(Queue::is_notification_enabled)
     }
 
     /// Returns whether the transmit queue in `ram` has a chain the worker has
@@ -404,7 +404,7 @@ impl Worker {
             // A frame held since before a reset meets a queue whose
             // notifications are on.
             if let Some(active) = self.shared.lock().active.as_mut() {
-                active.silence(TX_QUEUE, &self.ram);
+                active.disable_notification(TX_QUEUE, &self.ram);
             }
         }
         // A reset or the vCPUs' stop waits for the transmit pass alone. A held
@@ -578,20 +578,20 @@ impl Worker {
             if left == Some(0) {
                 // A burst that leaves the queue empty ends as a pass that ran
                 // out of chains does, with the notifications on.
-                break active.rearm(TX_QUEUE, &self.ram);
+                break active.enable_notification(TX_QUEUE, &self.ram);
             }
             // An empty queue whose notifications are on needs nothing.
-            let quiet = active.is_quiet(TX_QUEUE);
-            if left.is_none() && !quiet && !active.has_frames(&self.ram) {
+            let enabled = active.is_notification_enabled(TX_QUEUE);
+            if left.is_none() && enabled && !active.has_frames(&self.ram) {
                 break false;
             }
-            active.silence(TX_QUEUE, &self.ram);
+            active.disable_notification(TX_QUEUE, &self.ram);
             let left = left.get_or_insert(size);
             let chain = active.queues[usize::from(TX_QUEUE)]
                 .as_mut()
                 .and_then(|queue| queue.pop(&self.ram));
             let Some(chain) = chain else {
-                if active.rearm(TX_QUEUE, &self.ram) {
+                if active.enable_notification(TX_QUEUE, &self.ram) {
                     continue;
                 }
                 break false;
@@ -727,7 +727,7 @@ impl Worker {
         let Some(active) = state.active.as_mut() else {
             return false;
         };
-        active.rearm(RX_QUEUE, &self.ram)
+        active.enable_notification(RX_QUEUE, &self.ram)
     }
 }
 
@@ -984,7 +984,7 @@ mod tests {
 
         /// Returns whether the device asked the driver not to notify the queue
         /// whose rings are `rings` past the activation's base.
-        fn is_quiet(&self, rings: u64) -> bool {
+        fn has_no_notify(&self, rings: u64) -> bool {
             self.ram.read_u16(self.base + rings + 0x2000).unwrap() & 1 != 0
         }
 
@@ -1128,7 +1128,7 @@ mod tests {
 
         assert_eq!(pull_frames(&mut theirs).len(), usize::from(SIZE));
         assert_eq!(fixture.transmit_used(), SIZE);
-        assert!(!fixture.is_quiet(0x3000), "the next frame notifies");
+        assert!(!fixture.has_no_notify(0x3000), "the next frame notifies");
     }
 
     // The turn that cannot write returns with one frame held.
@@ -1142,7 +1142,7 @@ mod tests {
             "the held frame's chain went back"
         );
         assert!(
-            fixture.is_quiet(0x3000),
+            fixture.has_no_notify(0x3000),
             "notifications stay off while it holds"
         );
 
@@ -1234,7 +1234,7 @@ mod tests {
         fixture.worker.serve();
 
         assert_eq!(pull_frames(&mut theirs), [vec![7; 60]]);
-        assert!(!fixture.is_quiet(0x3000), "the next frame notifies");
+        assert!(!fixture.has_no_notify(0x3000), "the next frame notifies");
     }
 
     // The new activation's transmit queue starts with its notifications on, and
@@ -1248,12 +1248,12 @@ mod tests {
         // No worker runs, so the reset's wait for the held frame runs out.
         fixture.net.reset();
         fixture.activate(BASE + ACTIVATION_STRIDE);
-        assert!(!fixture.is_quiet(0x3000));
+        assert!(!fixture.has_no_notify(0x3000));
         fixture.worker.serve();
 
         assert!(fixture.worker.held.is_some());
         assert!(
-            fixture.is_quiet(0x3000),
+            fixture.has_no_notify(0x3000),
             "no notification while a frame is held"
         );
     }
@@ -1285,7 +1285,7 @@ mod tests {
         assert!(!fixture.worker.serve());
 
         assert_eq!(fixture.take_received(), [b"one".to_vec()]);
-        assert!(!fixture.is_quiet(0), "the next buffer notifies");
+        assert!(!fixture.has_no_notify(0), "the next buffer notifies");
         assert_eq!(fixture.worker.interest(), None, "nothing to read for");
 
         fixture.post(2048);
@@ -1307,7 +1307,7 @@ mod tests {
         assert!(!fixture.worker.serve());
 
         assert_eq!(fixture.worker.interest(), Some(Interest::READABLE));
-        assert!(fixture.is_quiet(0));
+        assert!(fixture.has_no_notify(0));
     }
 
     #[test]
@@ -1434,7 +1434,7 @@ mod tests {
             0,
             "the new interrupt was not raised"
         );
-        assert!(!fixture.is_quiet(0x3000), "the new queue notifies");
+        assert!(!fixture.has_no_notify(0x3000), "the new queue notifies");
 
         fixture.worker.serve();
         assert_eq!(fixture.transmit_used(), 0);
@@ -1660,7 +1660,7 @@ mod tests {
             [Vec::<u8>::new(), Vec::new()],
             "both went back empty"
         );
-        assert!(!fixture.is_quiet(0), "the next buffer notifies");
+        assert!(!fixture.has_no_notify(0), "the next buffer notifies");
 
         fixture.post(2048);
         fixture.worker.serve();
@@ -1859,7 +1859,7 @@ mod tests {
         let (mut fixture, mut theirs) = on_gateway();
         fill(&mut fixture, 60_000);
         assert!(
-            fixture.is_quiet(0x3000),
+            fixture.has_no_notify(0x3000),
             "no notification while a frame is held"
         );
 
@@ -1875,7 +1875,7 @@ mod tests {
 
         assert!(fixture.worker.held.is_none());
         assert!(!more, "the turn that wrote the frame left no work");
-        assert!(!fixture.is_quiet(0x3000), "the next frame notifies");
+        assert!(!fixture.has_no_notify(0x3000), "the next frame notifies");
     }
 
     // The driver left the flag that asks for no notification in a ring it hands
@@ -1892,8 +1892,8 @@ mod tests {
             }
         });
 
-        assert!(!fixture.is_quiet(0), "a receive buffer notifies");
-        assert!(!fixture.is_quiet(0x3000), "a frame notifies");
+        assert!(!fixture.has_no_notify(0), "a receive buffer notifies");
+        assert!(!fixture.has_no_notify(0x3000), "a frame notifies");
     }
 
     // The gateway stops reading, so a frame is held and the transmit queue's
@@ -1916,7 +1916,7 @@ mod tests {
         fixture.send(&egress(b"after the loss"));
         assert!(!fixture.worker.serve());
         assert_eq!(fixture.transmit_used(), taken + 1);
-        assert!(!fixture.is_quiet(0x3000), "the next frame notifies");
+        assert!(!fixture.has_no_notify(0x3000), "the next frame notifies");
     }
 
     // The worker drops the held frame and takes the guest's next frames.
