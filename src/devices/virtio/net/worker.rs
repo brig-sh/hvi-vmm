@@ -53,8 +53,6 @@ pub(super) struct Active {
     pub(super) interrupt: Arc<Interrupt>,
     /// Which activation of the device this is, counted from one.
     pub(super) activation: u64,
-    /// Whether each queue's notifications are off, in queue order.
-    pub(super) quiet: [bool; 2],
     /// Whether the worker holds a frame of this activation that the backend
     /// has not taken whole.
     pub(super) frame_held: bool,
@@ -63,30 +61,26 @@ pub(super) struct Active {
 impl Active {
     /// Turns the notifications of queue `index`, whose rings are in `ram`, off.
     fn silence(&mut self, index: u16, ram: &GuestRam) {
-        let index = usize::from(index);
-        if let Some(queue) = self.queues[index].as_mut() {
-            if !self.quiet[index] {
-                queue.disable_notification(ram);
-                self.quiet[index] = true;
-            }
+        if let Some(queue) = self.queues[usize::from(index)].as_mut() {
+            queue.disable_notification(ram);
         }
     }
 
-    /// Turns the notifications of queue `index`, whose rings are in `ram`, on,
-    /// and returns whether the queue has a chain all the same.
+    /// Returns whether queue `index`, whose rings are in `ram`, has a chain,
+    /// after turning its notifications on when it has none.
     ///
-    /// The notifications of a queue that has one are off again.
+    /// The notifications of a queue that has one are off.
     fn rearm(&mut self, index: u16, ram: &GuestRam) -> bool {
-        let index = usize::from(index);
-        let Some(queue) = self.queues[index].as_mut() else {
-            return false;
-        };
-        let waiting = queue.enable_notification(ram);
-        if waiting {
-            queue.disable_notification(ram);
-        }
-        self.quiet[index] = waiting;
-        waiting
+        self.queues[usize::from(index)]
+            .as_mut()
+            .is_some_and(|queue| queue.enable_notification(ram))
+    }
+
+    /// Returns whether the notifications of queue `index` are off.
+    fn is_quiet(&self, index: u16) -> bool {
+        self.queues[usize::from(index)]
+            .as_ref()
+            .is_some_and(|queue| !queue.is_notification_enabled())
     }
 
     /// Returns whether the transmit queue in `ram` has a chain the worker has
@@ -584,10 +578,10 @@ impl Worker {
             if left == Some(0) {
                 // A burst that leaves the queue empty ends as a pass that ran
                 // out of chains does, with the notifications on.
-                break active.has_frames(&self.ram) || active.rearm(TX_QUEUE, &self.ram);
+                break active.rearm(TX_QUEUE, &self.ram);
             }
             // An empty queue whose notifications are on needs nothing.
-            let quiet = active.quiet[usize::from(TX_QUEUE)];
+            let quiet = active.is_quiet(TX_QUEUE);
             if left.is_none() && !quiet && !active.has_frames(&self.ram) {
                 break false;
             }
@@ -733,15 +727,7 @@ impl Worker {
         let Some(active) = state.active.as_mut() else {
             return false;
         };
-        let Some(queue) = active.queues[usize::from(RX_QUEUE)].as_mut() else {
-            return false;
-        };
-        if queue.is_empty(&self.ram) {
-            // An empty queue whose notifications are on needs nothing.
-            return active.quiet[usize::from(RX_QUEUE)] && active.rearm(RX_QUEUE, &self.ram);
-        }
-        active.silence(RX_QUEUE, &self.ram);
-        true
+        active.rearm(RX_QUEUE, &self.ram)
     }
 }
 
@@ -843,13 +829,17 @@ mod tests {
         }
     }
 
-    /// Activates `net` with empty queues whose rings are at `base` in `ram`.
-    ///
-    /// Returns the trigger of the activation's interrupt.
-    fn activate(net: &mut VirtioNet, ram: &Arc<GuestRam>, base: u64) -> Arc<CountingTrigger> {
+    /// Empties the rings at `base` in `ram`.
+    fn clear_rings(ram: &GuestRam, base: u64) {
         for ring in [0x1000, 0x2000, 0x4000, 0x5000] {
             ram.write_u32(base + ring, 0).unwrap();
         }
+    }
+
+    /// Activates `net` with the queues whose rings are at `base` in `ram`.
+    ///
+    /// Returns the trigger of the activation's interrupt.
+    fn activate(net: &mut VirtioNet, ram: &Arc<GuestRam>, base: u64) -> Arc<CountingTrigger> {
         let rings = |at| Rings {
             size: u32::from(SIZE),
             desc_table: at,
@@ -904,9 +894,17 @@ mod tests {
 
         /// Activates the device with empty queues whose rings are at `base`.
         fn activate(&mut self, base: u64) {
-            self.trigger = activate(&mut self.net, &self.ram, base);
+            self.activate_with(base, |_| {});
+        }
+
+        /// Activates the device with queues whose rings are at `base`, after
+        /// `fill` made chains available on them.
+        fn activate_with(&mut self, base: u64, fill: impl FnOnce(&mut Self)) {
+            clear_rings(&self.ram, base);
             self.base = base;
             (self.posted, self.sent, self.taken) = (0, 0, 0);
+            fill(self);
+            self.trigger = activate(&mut self.net, &self.ram, base);
         }
 
         /// Writes descriptor `index` of the table at `table`.
@@ -1223,6 +1221,22 @@ mod tests {
         assert_eq!(frames[usize::from(taken)], vec![0xee; 64]);
     }
 
+    // A driver may make chains available before it sets DRIVER_OK. The
+    // activation wakes the worker, which takes them.
+    #[test]
+    fn chains_available_at_activation_need_no_notification() {
+        let (mut fixture, mut theirs) = on_gateway();
+        fixture.net.reset();
+        fixture.activate_with(BASE + ACTIVATION_STRIDE, |fixture| {
+            fixture.send(&[7; 60]);
+        });
+
+        fixture.worker.serve();
+
+        assert_eq!(pull_frames(&mut theirs), [vec![7; 60]]);
+        assert!(!fixture.is_quiet(0x3000), "the next frame notifies");
+    }
+
     // The new activation's transmit queue starts with its notifications on, and
     // the frame held since before the reset turns them off.
     #[test]
@@ -1402,6 +1416,7 @@ mod tests {
                 1,
                 "used before the sink"
             );
+            clear_rings(ram, BASE + ACTIVATION_STRIDE);
             let new = activate(net, ram, BASE + ACTIVATION_STRIDE);
             release.send(()).unwrap();
             assert!(turn.join().unwrap(), "the new activation is left a turn");
@@ -1870,32 +1885,13 @@ mod tests {
         let mut fixture = Fixture::new(VirtioNet::new().unwrap());
         let base = BASE + ACTIVATION_STRIDE;
         fixture.net.reset();
-        for used in [0x2000, 0x5000] {
-            fixture.ram.write_u16(base + used, 1).unwrap();
-        }
-        let rings = |at| Rings {
-            size: u32::from(SIZE),
-            desc_table: at,
-            avail_ring: at + 0x1000,
-            used_ring: at + 0x2000,
-        };
-        let queues = [base, base + 0x3000]
-            .map(|at| {
-                Some(testing::ready_queue(
-                    QUEUE_MAX_SIZE,
-                    rings(at),
-                    &fixture.ram,
-                ))
-            })
-            .into();
-        let (interrupt, _) = testing::enabled_interrupt();
 
-        fixture
-            .net
-            .activate(&fixture.ram, 0, queues, interrupt)
-            .unwrap();
+        fixture.activate_with(base, |fixture| {
+            for used in [0x2000, 0x5000] {
+                fixture.ram.write_u16(base + used, 1).unwrap();
+            }
+        });
 
-        fixture.base = base;
         assert!(!fixture.is_quiet(0), "a receive buffer notifies");
         assert!(!fixture.is_quiet(0x3000), "a frame notifies");
     }

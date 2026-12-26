@@ -314,23 +314,17 @@ impl virtio::Device for VirtioNet {
     // before a reset, and the link can have gone down with no device activated.
     fn activate(
         &mut self,
-        ram: &GuestRam,
+        _ram: &GuestRam,
         _driver_features: u64,
         queues: Vec<Option<Queue>>,
         interrupt: Arc<Interrupt>,
     ) -> io::Result<()> {
-        let mut queues = <[Option<Queue>; 2]>::try_from(queues).unwrap_or([None, None]);
-        // The worker tracks whether each queue's notifications are off, from
-        // on, whatever flag the driver left in the ring.
-        for queue in queues.iter_mut().flatten() {
-            queue.enable_notification(ram);
-        }
+        let queues = <[Option<Queue>; 2]>::try_from(queues).unwrap_or([None, None]);
         self.activations += 1;
         self.shared.activate(Some(Active {
             queues,
             interrupt: Arc::clone(&interrupt),
             activation: self.activations,
-            quiet: [false; 2],
             frame_held: false,
         }));
         if !self.link_up.load(Ordering::Acquire) {
