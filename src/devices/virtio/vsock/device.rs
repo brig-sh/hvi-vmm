@@ -24,7 +24,8 @@ use vmm_sys_util::eventfd::EventFd;
 
 use super::packet::{AGENT_PORT, GUEST_CID};
 use super::worker::{
-    Active, Shared, Worker, BRIDGE_DESCRIPTORS, EVENT_QUEUE, MAX_HOST_CONNECTIONS, QUEUES, RX_QUEUE,
+    Active, RxWait, Shared, Worker, BRIDGE_DESCRIPTORS, EVENT_QUEUE, MAX_HOST_CONNECTIONS, QUEUES,
+    RX_QUEUE,
 };
 use crate::devices::virtio::mmio::Interrupt;
 use crate::devices::virtio::{self, read_config_bytes, Queue, QUEUE_MAX_SIZE};
@@ -154,6 +155,7 @@ impl virtio::Device for VirtioVsock {
             interrupt,
             activation: self.activations,
             malformed_rx: false,
+            rx_wait: RxWait::default(),
         }));
         self.shared.wake(RX_QUEUE).signal();
         Ok(())

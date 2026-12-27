@@ -595,8 +595,10 @@ takes at most a queue's worth of packets and a bounded number of reads and
 accepts, so no connection holds the others up.
 
 The transmit queue's notifications are off once the worker has taken a packet
-from it, and on once the worker finds it empty. The event queue's are off, since
-the device takes nothing from it.
+from it, and on once the worker finds it empty. The receive queue's are set as
+a turn ends: on when a packet for the guest or a host socket's bytes found the
+queue empty, and off otherwise. The event queue's are off, since the device
+takes nothing from it.
 
 The control packets that wait for a receive buffer are bounded. At most one
 credit update waits for each connection, and a closed connection keeps its place
