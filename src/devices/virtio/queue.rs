@@ -296,6 +296,28 @@ impl Queue {
         true
     }
 
+    /// Returns the next chain as [`pop`](Self::pop) does, with the driver asked
+    /// to notify the queue only when it has none.
+    ///
+    /// The driver is asked not to notify once the device has a chain. With
+    /// none, it is asked to notify as
+    /// [`enable_notification`](Self::enable_notification) does, and a chain
+    /// found then is returned.
+    pub(crate) fn pop_or_enable_notification<'r>(
+        &mut self,
+        ram: &'r GuestRam,
+    ) -> Option<DescriptorChain<'r>> {
+        if let Some(chain) = self.pop(ram) {
+            self.disable_notification(ram);
+            return Some(chain);
+        }
+        if self.enable_notification(ram) {
+            self.pop(ram)
+        } else {
+            None
+        }
+    }
+
     /// Returns whether the device's last request to the driver was to notify
     /// the queue.
     ///
@@ -671,6 +693,40 @@ mod tests {
 
         assert!(!queue.enable_notification(&mem));
         assert_eq!(mem.read_u16(USED).unwrap(), 1);
+    }
+
+    #[test]
+    fn pop_asks_for_a_notification_only_when_the_queue_is_empty() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        write_descriptor(&mem, DESC, 0, BASE + 0x3000, 16, 0, 0);
+        make_available(&mem, 8, 0);
+
+        assert!(queue.pop_or_enable_notification(&mem).is_some());
+        assert_eq!(mem.read_u16(USED).unwrap(), 1, "VRING_USED_F_NO_NOTIFY");
+
+        assert!(queue.pop_or_enable_notification(&mem).is_none());
+        assert_eq!(mem.read_u16(USED).unwrap(), 0);
+
+        // The flag the test sets stays set only if the next request writes
+        // nothing.
+        mem.write_u16(USED, 1).unwrap();
+        assert!(queue.pop_or_enable_notification(&mem).is_none());
+        assert_eq!(mem.read_u16(USED).unwrap(), 1);
+    }
+
+    // The chain comes after the look that found none and before the request,
+    // so the driver sends no notification for it.
+    #[test]
+    fn pop_returns_a_chain_made_available_before_the_request() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        write_descriptor(&mem, DESC, 0, BASE + 0x3000, 16, 0, 0);
+        queue.disable_notification(&mem);
+        queue.enable_hook = Some(|mem| make_available(mem, 8, 0));
+
+        assert!(queue.pop_or_enable_notification(&mem).is_some());
+        assert_eq!(mem.read_u16(USED).unwrap(), 1, "VRING_USED_F_NO_NOTIFY");
     }
 
     // The flag the test clears stays clear only if the second request writes

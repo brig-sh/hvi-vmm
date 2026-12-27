@@ -137,12 +137,17 @@ impl virtio::Device for VirtioVsock {
     // The worker is woken, so it starts to accept on the agent socket.
     fn activate(
         &mut self,
-        _ram: &GuestRam,
+        ram: &GuestRam,
         _driver_features: u64,
         queues: Vec<Option<Queue>>,
         interrupt: Arc<Interrupt>,
     ) -> io::Result<()> {
-        let queues = <[Option<Queue>; QUEUES]>::try_from(queues).unwrap_or([None, None, None]);
+        let mut queues = <[Option<Queue>; QUEUES]>::try_from(queues).unwrap_or([None, None, None]);
+        // The device takes no chain off the event queue, so it needs no
+        // notification of one.
+        if let Some(queue) = queues[usize::from(EVENT_QUEUE)].as_mut() {
+            queue.disable_notification(ram);
+        }
         self.activations += 1;
         self.shared.activate(Some(Active {
             queues,
@@ -191,6 +196,7 @@ mod tests {
 
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, Rings};
+    use crate::devices::virtio::Device;
 
     /// Returns guest RAM for [`open`].
     fn ram() -> Arc<GuestRam> {
@@ -246,6 +252,36 @@ mod tests {
         let bound = bind_at(&path);
         let _ = std::fs::remove_file(&path);
         bound.expect("the stale socket should be replaced");
+    }
+
+    // The used ring's flags are its first 16 bits.
+    #[test]
+    fn event_queue_notifications_are_off_from_activation() {
+        const BASE: u64 = 0x4000_0000;
+        let ram = Arc::new(GuestRam::from_ranges(&[(BASE, 0x9000)]));
+        let used = |queue: u64| BASE + queue * 0x3000 + 0x2000;
+        let queues = (0..3)
+            .map(|queue| {
+                let rings = Rings {
+                    size: 8,
+                    desc_table: BASE + queue * 0x3000,
+                    avail_ring: BASE + queue * 0x3000 + 0x1000,
+                    used_ring: used(queue),
+                };
+                Some(testing::ready_queue(QUEUE_MAX_SIZE, rings, &ram))
+            })
+            .collect();
+        let mut device = VirtioVsock {
+            shared: Arc::new(Shared::new(QUEUES).unwrap()),
+            activations: 0,
+            ram: Arc::clone(&ram),
+        };
+
+        device
+            .activate(&ram, 0, queues, testing::enabled_interrupt().0)
+            .unwrap();
+
+        assert_eq!(ram.read_u16(used(2)).unwrap(), 1);
     }
 
     #[test]
