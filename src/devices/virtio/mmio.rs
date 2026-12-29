@@ -849,8 +849,16 @@ pub(crate) mod testing {
     }
 
     /// Returns a queue of up to `max_size` descriptors, programmed at `rings`
-    /// and ready, as a transport hands it over at activation.
+    /// and ready, as a transport hands it over at activation to a device whose
+    /// driver accepted no feature.
     pub(crate) fn ready_queue(max_size: u16, rings: Rings, ram: &GuestRam) -> Queue {
+        Queue::new(ready_config(max_size, rings, ram), ram, 0)
+            .expect("the rings should fit in guest RAM")
+    }
+
+    /// Returns the config of a queue of up to `max_size` descriptors,
+    /// programmed at `rings` and ready.
+    pub(crate) fn ready_config(max_size: u16, rings: Rings, ram: &GuestRam) -> QueueConfig {
         let mut config = QueueConfig::new(max_size);
         config.set_num(rings.size);
         config.set_desc_lo(rings.desc_table as u32);
@@ -860,7 +868,7 @@ pub(crate) mod testing {
         config.set_used_lo(rings.used_ring as u32);
         config.set_used_hi((rings.used_ring >> 32) as u32);
         config.set_ready(1, ram);
-        Queue::new(config, ram, 0).expect("the rings should fit in guest RAM")
+        config
     }
 
     /// Returns an enabled interrupt and its trigger.
@@ -917,6 +925,8 @@ pub(crate) mod testing {
         pub(crate) device: Arc<Mutex<D>>,
         /// The device's trigger.
         pub(crate) trigger: Arc<T>,
+        /// The features the driver does not accept.
+        declined: u64,
     }
 
     impl<D: virtio::Device> Driver<D> {
@@ -936,6 +946,7 @@ pub(crate) mod testing {
                 transport: Transport::new(&device, &interrupt, ram),
                 device,
                 trigger,
+                declined: 0,
             }
         }
 
@@ -951,8 +962,15 @@ pub(crate) mod testing {
             self.transport.write(offset, &value.to_le_bytes());
         }
 
+        /// Leaves `features` out of those the driver accepts when it
+        /// negotiates, besides any declined before.
+        pub(crate) fn decline(&mut self, features: u64) {
+            self.declined |= features;
+        }
+
         /// Sets ACKNOWLEDGE and DRIVER, accepts every feature the device offers
-        /// and sets FEATURES_OK.
+        /// that the driver did not [`decline`](Self::decline), and sets
+        /// FEATURES_OK.
         pub(crate) fn negotiate(&self) {
             self.write(STATUS, STATUS_STEPS[0]);
             self.write(STATUS, STATUS_STEPS[1]);
@@ -960,7 +978,10 @@ pub(crate) mod testing {
                 self.write(DEVICE_FEATURES_SEL, word);
                 let offered = self.read(DEVICE_FEATURES);
                 self.write(DRIVER_FEATURES_SEL, word);
-                self.write(DRIVER_FEATURES, offered);
+                self.write(
+                    DRIVER_FEATURES,
+                    offered & !((self.declined >> (32 * word)) as u32),
+                );
             }
             self.write(STATUS, STATUS_STEPS[2]);
         }

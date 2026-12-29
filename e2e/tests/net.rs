@@ -214,6 +214,23 @@ mod stub {
         assert_eq!(mac, MAC);
     }
 
+    // The guest lists the features its driver accepted as a string of bits, the
+    // first for feature 0. `VIRTIO_RING_F_EVENT_IDX` is feature 29.
+    #[test]
+    fn driver_accepts_event_idx() {
+        let vm = Vm::builder().net_stub().boot();
+        let features = vm
+            .sh("cat /sys/class/net/eth0/device/features")
+            .assert_success()
+            .stdout;
+        vm.power_off();
+        assert_eq!(
+            features.trim().as_bytes().get(29),
+            Some(&b'1'),
+            "{features}"
+        );
+    }
+
     #[test]
     fn deprecated_net_flag_attaches_the_stub_with_a_note() {
         let vm = Vm::builder().arg("--net").boot();

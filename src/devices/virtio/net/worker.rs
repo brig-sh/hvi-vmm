@@ -390,7 +390,7 @@ impl Worker {
         let held = self.held.is_some();
         if held {
             // A frame held since before a reset meets a queue whose
-            // notifications are on.
+            // notifications are on, so the worker asks for none.
             let mut state = self.shared.lock();
             let tx = state
                 .active
@@ -537,9 +537,9 @@ impl Worker {
     /// Each frame is copied out of guest RAM and its chain put on the used ring
     /// under the lock. The sink, the flow record and the backend then get the
     /// copy with no lock held, in that order, so a frame's record is taken
-    /// before the frame is sent. The queue's notifications are off during the
-    /// pass, and stay off while a frame is held or a burst left chains for the
-    /// next turn.
+    /// before the frame is sent. The queue's notifications are off once the
+    /// pass has taken a chain, and stay off while a frame is held or a burst
+    /// left chains for the next turn.
     fn transmit(&mut self, fed: &mut Option<Arc<dyn IoSink>>) -> bool {
         let mut events = Vec::new();
         let mut pass = None;
@@ -696,9 +696,9 @@ impl Worker {
 
     /// Returns whether the receive queue has a buffer.
     ///
-    /// The queue's notifications are off while it has one. When it has none
-    /// they are turned on and the ring is read again, so the driver's next
-    /// buffer wakes the worker.
+    /// While the queue has a buffer the worker asks for no notification of it.
+    /// When it has none the notifications are turned on and the ring is read
+    /// again, so the driver's next buffer wakes the worker.
     fn await_buffer(&mut self) -> bool {
         let mut state = self.shared.lock();
         state
@@ -720,6 +720,7 @@ mod tests {
     use std::time::Duration;
 
     use virtio_bindings::virtio_mmio::VIRTIO_MMIO_INT_CONFIG;
+    use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 
     use super::super::device::{VirtioNet, S_LINK_UP};
     use super::super::gateway::testing::framed;
@@ -763,6 +764,8 @@ mod tests {
         sent: u16,
         /// The receive queue's used entries `take_received` has returned.
         taken: u16,
+        /// The features the driver of the next activation accepts.
+        features: u64,
     }
 
     /// A ledger that writes to a file, which is removed when the value is
@@ -814,21 +817,35 @@ mod tests {
         }
     }
 
-    /// Activates `net` with the queues whose rings are at `base` in `ram`.
-    ///
-    /// Returns the trigger of the activation's interrupt.
-    fn activate(net: &mut VirtioNet, ram: &Arc<GuestRam>, base: u64) -> Arc<CountingTrigger> {
-        let rings = |at| Rings {
-            size: u32::from(SIZE),
+    /// Returns the rings of a queue of `size` entries whose descriptor table is
+    /// at `at`, with the avail ring and the used ring a page apart after it.
+    fn rings(at: u64, size: u16) -> Rings {
+        Rings {
+            size: u32::from(size),
             desc_table: at,
             avail_ring: at + 0x1000,
             used_ring: at + 0x2000,
-        };
+        }
+    }
+
+    /// Activates `net` with the queues whose rings are at `base` in `ram`, for
+    /// a driver that accepted `features`.
+    ///
+    /// Returns the trigger of the activation's interrupt.
+    fn activate(
+        net: &mut VirtioNet,
+        ram: &Arc<GuestRam>,
+        base: u64,
+        features: u64,
+    ) -> Arc<CountingTrigger> {
         let queues = [base, base + 0x3000]
-            .map(|at| Some(testing::ready_queue(QUEUE_MAX_SIZE, rings(at), ram)))
+            .map(|at| {
+                let config = testing::ready_config(QUEUE_MAX_SIZE, rings(at, SIZE), ram);
+                Some(Queue::new(config, ram, features).expect("the rings should fit in guest RAM"))
+            })
             .into();
         let (interrupt, trigger) = testing::enabled_interrupt();
-        net.activate(ram, 0, queues, interrupt).unwrap();
+        net.activate(ram, features, queues, interrupt).unwrap();
         trigger
     }
 
@@ -867,7 +884,16 @@ mod tests {
                 posted: 0,
                 sent: 0,
                 taken: 0,
+                features: 0,
             }
+        }
+
+        /// Resets the device and activates it again for a driver that accepts
+        /// `VIRTIO_RING_F_EVENT_IDX`.
+        fn reactivate_with_event_idx(&mut self) {
+            self.net.reset();
+            self.features |= 1 << VIRTIO_RING_F_EVENT_IDX;
+            self.activate(BASE + ACTIVATION_STRIDE);
         }
 
         /// Activates the device with empty queues whose rings are at `base`.
@@ -882,7 +908,7 @@ mod tests {
             self.base = base;
             (self.posted, self.sent, self.taken) = (0, 0, 0);
             fill(self);
-            self.trigger = activate(&mut self.net, &self.ram, base);
+            self.trigger = activate(&mut self.net, &self.ram, base, self.features);
         }
 
         /// Writes descriptor `index` of the table at `table`.
@@ -958,6 +984,21 @@ mod tests {
         fn frame_held(&self) -> bool {
             let state = self.worker.shared.lock();
             state.active.as_ref().unwrap().frame_held
+        }
+
+        /// Returns the entry the device published in `avail_event` for the
+        /// queue whose rings are `rings` past the activation's base.
+        fn avail_event(&self, rings: u64) -> u16 {
+            let at = self.base + rings + 0x2000 + 4 + 8 * u64::from(SIZE);
+            self.ram.read_u16(at).unwrap()
+        }
+
+        /// Publishes `entry` in `used_event`, as the used entry the driver
+        /// wants a notification at, for the queue whose rings are `rings` past
+        /// the activation's base.
+        fn set_used_event(&self, rings: u64, entry: u16) {
+            let at = self.base + rings + 0x1000 + 4 + 2 * u64::from(SIZE);
+            self.ram.write_u16(at, entry).unwrap();
         }
 
         /// Returns whether the device asked the driver not to notify the queue
@@ -1276,6 +1317,95 @@ mod tests {
         );
     }
 
+    // The driver names the third chain as the one it wants a notification at.
+    // No frame comes for the guest, so only the transmit queue can raise the
+    // interrupt the two queues share.
+    #[test]
+    fn transmit_notification_waits_for_the_entry_the_driver_named() {
+        let (mut fixture, mut theirs) = on_gateway();
+        fixture.reactivate_with_event_idx();
+        fixture.set_used_event(0x3000, 2);
+
+        fixture.send(&[1; 60]);
+        fixture.send(&[2; 60]);
+        fixture.worker.serve();
+        assert_eq!(fixture.transmit_used(), 2);
+        assert_eq!(fixture.trigger.count(), 0, "two chains before the entry");
+
+        fixture.send(&[3; 60]);
+        fixture.worker.serve();
+        assert_eq!(fixture.trigger.count(), 1);
+        assert_eq!(pull_frames(&mut theirs).len(), 3);
+
+        fixture.send(&[4; 60]);
+        fixture.worker.serve();
+        assert_eq!(fixture.trigger.count(), 1, "a chain after the entry");
+    }
+
+    #[test]
+    fn receive_notification_waits_for_the_entry_the_driver_named() {
+        let (mut fixture, mut theirs) = on_gateway();
+        fixture.reactivate_with_event_idx();
+        fixture.set_used_event(0, 1);
+        for _ in 0..3 {
+            fixture.post(2048);
+        }
+
+        theirs.write_all(&framed(&[b"one"])).unwrap();
+        fixture.worker.serve();
+        assert_eq!(fixture.used(0), 1);
+        assert_eq!(fixture.trigger.count(), 0, "one buffer before the entry");
+
+        theirs.write_all(&framed(&[b"two"])).unwrap();
+        fixture.worker.serve();
+        assert_eq!(fixture.trigger.count(), 1);
+    }
+
+    // The driver notifies when it passes the entry published. The pass
+    // publishes the entry after the last chain it took, once it finds the queue
+    // empty, and writes no flag.
+    #[test]
+    fn transmit_pass_with_event_idx_publishes_the_entry_after_its_last() {
+        let (mut fixture, mut theirs) = on_gateway();
+        fixture.reactivate_with_event_idx();
+        assert_eq!(fixture.avail_event(0x3000), 0);
+        for _ in 0..3 {
+            fixture.send(&[7; 60]);
+        }
+
+        fixture.worker.serve();
+
+        assert_eq!(pull_frames(&mut theirs).len(), 3);
+        assert_eq!(fixture.avail_event(0x3000), 3);
+        assert!(!fixture.has_no_notify(0x3000));
+    }
+
+    // A held frame stops the pass with chains in the queue, which the driver
+    // sends no notification for: the entry published stays behind them. The
+    // worker takes them once the gateway has room.
+    #[test]
+    fn frames_behind_a_held_one_are_taken_without_a_notification() {
+        let (mut fixture, mut theirs) = on_gateway();
+        fixture.reactivate_with_event_idx();
+        let taken = fill(&mut fixture, 60_000);
+        assert!(fixture.worker.held.is_some());
+        let published = fixture.avail_event(0x3000);
+        assert!(published < taken, "the entry of an earlier pass");
+        fixture.send(&[9; 60]);
+        fixture.worker.serve();
+        assert_eq!(fixture.avail_event(0x3000), published);
+
+        let mut stream = Vec::new();
+        while fixture.worker.held.is_some() || fixture.transmit_used() <= taken {
+            pull(&mut theirs, &mut stream);
+            fixture.worker.serve();
+        }
+        pull(&mut theirs, &mut stream);
+        let frames = split_frames(&stream);
+        assert_eq!(frames.last().unwrap(), &vec![9; 60]);
+        assert_eq!(fixture.avail_event(0x3000), fixture.transmit_used());
+    }
+
     // The receive queue's notifications are off while the worker waits.
     #[test]
     fn worker_with_a_buffer_and_no_frame_waits_for_the_backend() {
@@ -1365,6 +1495,42 @@ mod tests {
     }
 
     // The guest resets the device and activates it again while the worker is in
+    // the sink with a frame it delivered, no lock held. The buffer the frame
+    // went into is the first activation's, so the second activation's interrupt
+    // is not raised for it.
+    #[test]
+    fn reset_and_new_activation_during_a_delivery_raise_no_interrupt() {
+        let (mut fixture, mut theirs) = on_gateway();
+        let (entered, has_entered) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::channel();
+        fixture.net.set_io_sink(Arc::new(GatedSink {
+            entered,
+            release: std::sync::Mutex::new(released),
+            calls: AtomicUsize::new(0),
+        }));
+        fixture.post(2048);
+        theirs.write_all(&framed(&[b"for the guest"])).unwrap();
+        let old = Arc::clone(&fixture.trigger);
+
+        let Fixture {
+            worker, net, ram, ..
+        } = &mut fixture;
+        let new = std::thread::scope(|scope| {
+            let turn = scope.spawn(|| worker.serve());
+            has_entered.recv().unwrap();
+            net.reset();
+            clear_rings(ram, BASE + ACTIVATION_STRIDE);
+            let new = activate(net, ram, BASE + ACTIVATION_STRIDE, 0);
+            release.send(()).unwrap();
+            turn.join().unwrap();
+            new
+        });
+
+        assert_eq!(old.count(), 0, "the reset device raised no interrupt");
+        assert_eq!(new.count(), 0, "a buffer of the first activation");
+    }
+
+    // The guest resets the device and activates it again while the worker is in
     // the sink with no lock held. The frame the worker took in the first
     // activation is still sent, but nothing of it reaches the second
     // activation's rings or interrupt. The second activation is then served as
@@ -1395,7 +1561,7 @@ mod tests {
                 "used before the sink"
             );
             clear_rings(ram, BASE + ACTIVATION_STRIDE);
-            let new = activate(net, ram, BASE + ACTIVATION_STRIDE);
+            let new = activate(net, ram, BASE + ACTIVATION_STRIDE, 0);
             release.send(()).unwrap();
             assert!(turn.join().unwrap(), "the new activation is left a turn");
             new
@@ -1504,14 +1670,49 @@ mod tests {
         assert_eq!(fixture.take_received(), [b"unread".to_vec()]);
     }
 
-    // A vCPU acknowledges the interrupt through the transport while the worker
-    // delivers frames. The vCPU handles each trigger in the order Linux's
-    // driver does: it reads the status, acknowledges what it read, then drains
-    // the used ring and reposts each buffer it drained. A completed buffer that
-    // no trigger followed would stop both: the vCPU waits for a trigger and the
-    // worker for a free buffer.
+    // Linux's driver accepts `VIRTIO_RING_F_EVENT_IDX` from a device that
+    // offers it. Each queue then publishes its first entry in `avail_event`,
+    // after the used ring, where the driver left a value.
+    #[test]
+    fn driver_that_accepts_every_feature_gets_event_idx() {
+        let ram = Arc::new(GuestRam::from_ranges(&[(BASE, 0x10_0000)]));
+        let net = VirtioNet::new().unwrap();
+        let driver = Driver::new(net, &ram);
+        let avail_events = [BASE, BASE + 0x3000].map(|at| at + 0x2000 + 4 + 8 * u64::from(SIZE));
+        for at in avail_events {
+            ram.write_u16(at, 7).unwrap();
+        }
+
+        driver.start(&[rings(BASE, SIZE), rings(BASE + 0x3000, SIZE)]);
+
+        for at in avail_events {
+            assert_eq!(ram.read_u16(at).unwrap(), 0);
+        }
+    }
+
     #[test]
     fn guest_keeps_receiving_while_acknowledgments_race_deliveries() {
+        let declined = 0;
+        race_acknowledgments_with_deliveries(declined);
+    }
+
+    #[test]
+    fn guest_without_event_idx_keeps_receiving_while_acknowledgments_race_deliveries() {
+        let declined = 1 << VIRTIO_RING_F_EVENT_IDX;
+        race_acknowledgments_with_deliveries(declined);
+    }
+
+    /// Has a vCPU acknowledge the interrupt through the transport while the
+    /// worker delivers frames, for a driver that declines the features in
+    /// `declined`.
+    ///
+    /// The vCPU handles each trigger in the order Linux's driver does: it reads
+    /// the status, acknowledges what it read, then drains the used ring and
+    /// reposts each buffer it drained. With `VIRTIO_RING_F_EVENT_IDX` it then
+    /// names the used entry it wants the next notification at. A completed
+    /// buffer that no trigger followed would stop both: the vCPU waits for a
+    /// trigger and the worker for a free buffer.
+    fn race_acknowledgments_with_deliveries(declined: u64) {
         use std::sync::atomic::{AtomicBool, AtomicU32};
         use std::time::Duration;
 
@@ -1523,14 +1724,9 @@ mod tests {
         let mut net = VirtioNet::with_gateway(ours).unwrap();
         let ledger = Arc::new(Ledger::new(None, "net-test").unwrap());
         let mut worker = net.take_worker(&ram, &ledger).unwrap();
-        let driver = Driver::new(net, &ram);
-        let rings = |at| Rings {
-            size: N as u32,
-            desc_table: at,
-            avail_ring: at + 0x1000,
-            used_ring: at + 0x2000,
-        };
-        driver.start(&[rings(BASE), rings(BASE + 0x9_0000)]);
+        let mut driver = Driver::new(net, &ram);
+        driver.decline(declined);
+        driver.start(&[rings(BASE, N as u16), rings(BASE + 0x9_0000, N as u16)]);
         for i in 0..N {
             let d = desc + i * 16;
             ram.write_u64(d, BASE + 0x4000 + i * 0x800).unwrap();
@@ -1564,13 +1760,26 @@ mod tests {
                     handled = triggers;
                     let status = driver.read(INTERRUPT_STATUS);
                     driver.write(INTERRUPT_ACK, status);
-                    let used_now = ram.read_u16(used + 2).unwrap();
-                    let completed = used_now.wrapping_sub(used_seen);
-                    used_seen = used_now;
-                    let idx = ram.read_u16(avail + 2).unwrap();
-                    ram.write_u16(avail + 2, idx.wrapping_add(completed))
-                        .unwrap();
-                    drained.fetch_add(u32::from(completed), Ordering::SeqCst);
+                    loop {
+                        let used_now = ram.read_u16(used + 2).unwrap();
+                        let completed = used_now.wrapping_sub(used_seen);
+                        used_seen = used_now;
+                        let idx = ram.read_u16(avail + 2).unwrap();
+                        ram.write_u16(avail + 2, idx.wrapping_add(completed))
+                            .unwrap();
+                        drained.fetch_add(u32::from(completed), Ordering::SeqCst);
+                        if declined & (1 << VIRTIO_RING_F_EVENT_IDX) != 0 {
+                            break;
+                        }
+                        // The driver names the next used entry as the one it
+                        // wants a notification at, and looks at the ring once
+                        // more.
+                        ram.write_u16(avail + 4 + N * 2, used_now).unwrap();
+                        std::sync::atomic::fence(Ordering::SeqCst);
+                        if ram.read_u16(used + 2).unwrap() == used_now {
+                            break;
+                        }
+                    }
                 }
             });
             let start = Instant::now();
@@ -1757,13 +1966,7 @@ mod tests {
         let ledger = Arc::new(Ledger::new(None, "net-test").unwrap());
         let mut worker = net.take_worker(&ram, &ledger).unwrap();
         let driver = Driver::new(net, &ram);
-        let rings = |at| Rings {
-            size: u32::from(SIZE),
-            desc_table: at,
-            avail_ring: at + 0x1000,
-            used_ring: at + 0x2000,
-        };
-        let queues = [rings(BASE), rings(BASE + 0x3000)];
+        let queues = [rings(BASE, SIZE), rings(BASE + 0x3000, SIZE)];
         driver.start(&queues);
         // The worker reads the gateway once the guest has a receive buffer.
         ram.write_u64(BASE, BASE + 0x8000).unwrap();
