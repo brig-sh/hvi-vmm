@@ -59,6 +59,18 @@ pub(super) struct Active {
 }
 
 impl Active {
+    /// Raises the interrupt when the driver wants a used-buffer notification
+    /// for the chains a pass returned on queue `index`, whose rings are in
+    /// `ram`.
+    fn notify_driver(&mut self, index: u16, ram: &GuestRam) {
+        let wanted = self.queues[usize::from(index)]
+            .as_mut()
+            .is_some_and(|queue| queue.needs_used_buffer_notification(ram));
+        if wanted {
+            self.interrupt.signal_used_buffer();
+        }
+    }
+
     /// Returns whether the transmit queue in `ram` has a chain the worker has
     /// not taken.
     fn has_frames(&self, ram: &GuestRam) -> bool {
@@ -595,7 +607,7 @@ impl Worker {
                 .is_some_and(|held| held.activation == active.activation);
             // The interrupt is for the activation whose chains went back.
             if used && Some(active.activation) == pass {
-                active.interrupt.signal_used_buffer();
+                active.notify_driver(TX_QUEUE, &self.ram);
             }
         }
         more
@@ -673,8 +685,9 @@ impl Worker {
         if let Some(activation) = used {
             let mut state = self.shared.lock();
             if let Some(active) = state.active.as_mut() {
+                // The interrupt is for the activation whose buffers went back.
                 if active.activation == activation {
-                    active.interrupt.signal_used_buffer();
+                    active.notify_driver(RX_QUEUE, &self.ram);
                 }
             }
         }

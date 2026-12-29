@@ -639,7 +639,7 @@ impl<D: virtio::Device> Transport<D> {
         self.interrupt.enable();
         let queues = configs
             .into_iter()
-            .map(|config| Queue::new(config, &self.ram))
+            .map(|config| Queue::new(config, &self.ram, state.driver_features))
             .collect();
         let activated = self.device.lock().unwrap().activate(
             &self.ram,
@@ -860,7 +860,7 @@ pub(crate) mod testing {
         config.set_used_lo(rings.used_ring as u32);
         config.set_used_hi((rings.used_ring >> 32) as u32);
         config.set_ready(1, ram);
-        Queue::new(config, ram).expect("the rings should fit in guest RAM")
+        Queue::new(config, ram, 0).expect("the rings should fit in guest RAM")
     }
 
     /// Returns an enabled interrupt and its trigger.
@@ -1125,6 +1125,8 @@ mod tests {
         resets: usize,
         /// The times the transport said the driver had failed.
         failures: usize,
+        /// Whether the stub offers `VIRTIO_RING_F_EVENT_IDX` too.
+        event_idx: bool,
     }
 
     impl Stub {
@@ -1139,6 +1141,7 @@ mod tests {
                 config_writes: Vec::new(),
                 resets: 0,
                 failures: 0,
+                event_idx: false,
             }
         }
     }
@@ -1149,7 +1152,11 @@ mod tests {
         }
 
         fn features(&self) -> u64 {
-            OFFERED
+            if self.event_idx {
+                OFFERED | 1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX
+            } else {
+                OFFERED
+            }
         }
 
         fn queue_max_sizes(&self) -> &[u16] {
@@ -1459,6 +1466,33 @@ mod tests {
         assert!(device.state.is_active());
         let ready: Vec<bool> = device.queues.iter().map(Option::is_some).collect();
         assert_eq!(ready, [true, false]);
+    }
+
+    // A queue asks for its first notification as the driver reads it: in
+    // `avail_event`, after the used ring's 8 entries, once the driver accepted
+    // `VIRTIO_RING_F_EVENT_IDX`, and in the ring's flags otherwise. The driver
+    // left a value in each, and the flags are cleared either way.
+    #[test]
+    fn queues_ask_for_notifications_by_the_features_accepted() {
+        for event_idx in [false, true] {
+            let ram = Arc::new(GuestRam::from_ranges(&[(BASE, 0x4000)]));
+            let avail_event = RINGS.used_ring + 4 + 8 * 8;
+            ram.write_u16(RINGS.used_ring, 1).unwrap();
+            ram.write_u16(avail_event, 7).unwrap();
+            let mut stub = Stub::new();
+            stub.event_idx = event_idx;
+            let driver = Driver::new(stub, &ram);
+
+            driver.start(&[RINGS]);
+
+            let flags = ram.read_u16(RINGS.used_ring).unwrap();
+            let published = ram.read_u16(avail_event).unwrap();
+            if event_idx {
+                assert_eq!((flags, published), (0, 0));
+            } else {
+                assert_eq!((flags, published), (0, 7));
+            }
+        }
     }
 
     // A device's thread reports a failure that comes after DRIVER_OK.
