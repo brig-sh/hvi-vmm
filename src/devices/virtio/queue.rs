@@ -276,7 +276,7 @@ impl Queue {
     /// is asked not to notify, since the device knows of the chain.
     pub(crate) fn enable_notification(&mut self, ram: &GuestRam) -> bool {
         if self.is_empty(ram) {
-            if self.notification_enabled {
+            if self.is_notification_enabled() {
                 return false;
             }
             #[cfg(test)]

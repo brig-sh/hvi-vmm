@@ -59,30 +59,6 @@ pub(super) struct Active {
 }
 
 impl Active {
-    /// Turns the notifications of queue `index`, whose rings are in `ram`, off.
-    fn disable_notification(&mut self, index: u16, ram: &GuestRam) {
-        if let Some(queue) = self.queues[usize::from(index)].as_mut() {
-            queue.disable_notification(ram);
-        }
-    }
-
-    /// Returns whether queue `index`, whose rings are in `ram`, has a chain,
-    /// after turning its notifications on when it has none.
-    ///
-    /// The notifications of a queue that has one are off.
-    fn enable_notification(&mut self, index: u16, ram: &GuestRam) -> bool {
-        self.queues[usize::from(index)]
-            .as_mut()
-            .is_some_and(|queue| queue.enable_notification(ram))
-    }
-
-    /// Returns whether the notifications of queue `index` are on.
-    fn is_notification_enabled(&self, index: u16) -> bool {
-        self.queues[usize::from(index)]
-            .as_ref()
-            .is_none_or(Queue::is_notification_enabled)
-    }
-
     /// Returns whether the transmit queue in `ram` has a chain the worker has
     /// not taken.
     fn has_frames(&self, ram: &GuestRam) -> bool {
@@ -403,8 +379,13 @@ impl Worker {
         if held {
             // A frame held since before a reset meets a queue whose
             // notifications are on.
-            if let Some(active) = self.shared.lock().active.as_mut() {
-                active.disable_notification(TX_QUEUE, &self.ram);
+            let mut state = self.shared.lock();
+            let tx = state
+                .active
+                .as_mut()
+                .and_then(|active| active.queues[usize::from(TX_QUEUE)].as_mut());
+            if let Some(tx) = tx {
+                tx.disable_notification(&self.ram);
             }
         }
         // A reset or the vCPUs' stop waits for the transmit pass alone. A held
@@ -566,42 +547,25 @@ impl Worker {
             if *pass.get_or_insert(activation) != activation {
                 break true;
             }
-            let Some(size) = active.queues[usize::from(TX_QUEUE)]
-                .as_ref()
-                .map(|queue| queue.size())
-            else {
+            let Some(tx) = active.queues[usize::from(TX_QUEUE)].as_mut() else {
                 break false;
             };
             if self.ledger.is_closed() || self.held.is_some() {
                 break false;
             }
-            if left == Some(0) {
+            let left = left.get_or_insert(tx.size());
+            if *left == 0 {
                 // A burst that leaves the queue empty ends as a pass that ran
                 // out of chains does, with the notifications on.
-                break active.enable_notification(TX_QUEUE, &self.ram);
+                break tx.enable_notification(&self.ram);
             }
-            // An empty queue whose notifications are on needs nothing.
-            let enabled = active.is_notification_enabled(TX_QUEUE);
-            if left.is_none() && enabled && !active.has_frames(&self.ram) {
-                break false;
-            }
-            active.disable_notification(TX_QUEUE, &self.ram);
-            let left = left.get_or_insert(size);
-            let chain = active.queues[usize::from(TX_QUEUE)]
-                .as_mut()
-                .and_then(|queue| queue.pop(&self.ram));
-            let Some(chain) = chain else {
-                if active.enable_notification(TX_QUEUE, &self.ram) {
-                    continue;
-                }
+            let Some(chain) = tx.pop_or_enable_notification(&self.ram) else {
                 break false;
             };
             *left -= 1;
             let head = chain.head_index();
             let len = chain.read_into(&self.ram, &mut self.transmit_buffer);
-            if let Some(queue) = active.queues[usize::from(TX_QUEUE)].as_mut() {
-                used |= queue.add_used(&self.ram, head, 0);
-            }
+            used |= tx.add_used(&self.ram, head, 0);
             drop(state);
 
             // A chain that is incomplete, longer than the buffer or no longer
@@ -724,10 +688,11 @@ impl Worker {
     /// buffer wakes the worker.
     fn await_buffer(&mut self) -> bool {
         let mut state = self.shared.lock();
-        let Some(active) = state.active.as_mut() else {
-            return false;
-        };
-        active.enable_notification(RX_QUEUE, &self.ram)
+        state
+            .active
+            .as_mut()
+            .and_then(|active| active.queues[usize::from(RX_QUEUE)].as_mut())
+            .is_some_and(|rx| rx.enable_notification(&self.ram))
     }
 }
 
