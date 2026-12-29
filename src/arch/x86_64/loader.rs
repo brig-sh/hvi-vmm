@@ -306,7 +306,7 @@ pub(crate) fn splice_kernel_args(base: &str, extra: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::arch::x86_64::layout::{HIGH_RAM_BASE, MMIO_GAP_START};
+    use crate::arch::x86_64::layout::{ram_regions, HIGH_RAM_BASE};
     use crate::memory::GuestRam;
     use linux_loader::elf::{
         Elf64_Ehdr, Elf64_Phdr, EI_CLASS, EI_DATA, EI_NIDENT, EI_VERSION, ELFCLASS64, ELFDATA2LSB,
@@ -403,12 +403,11 @@ pub(crate) mod tests {
     /// The mappings are anonymous and lazily backed, so a 4 GiB guest costs
     /// address space, not memory.
     fn guest_ram(mem_bytes: u64) -> GuestRam {
-        let low = mem_bytes.min(MMIO_GAP_START);
-        let mut regions = vec![(RAM_BASE, low as usize)];
-        if mem_bytes > low {
-            regions.push((HIGH_RAM_BASE, (mem_bytes - low) as usize));
-        }
-        GuestRam::from_ranges(&regions)
+        let ranges: Vec<_> = ram_regions(mem_bytes)
+            .iter()
+            .map(|region| (region.gpa, region.size as usize))
+            .collect();
+        GuestRam::from_ranges(&ranges)
     }
 
     /// Reads the written `boot_params` back from the zero page.

@@ -21,6 +21,7 @@
 //! virtio-mmio window is in the sub-4 GiB MMIO hole.
 
 use crate::devices::manager::SlotAllocator;
+use crate::memory::RamRegion;
 
 /// Guest RAM base (x86 RAM starts at physical 0).
 pub const RAM_BASE: u64 = 0x0;
@@ -133,6 +134,28 @@ pub const MMIO_GAP_START: u64 = VIRTIO_MMIO_BASE;
 /// Where guest RAM resumes above the MMIO hole.
 pub const HIGH_RAM_BASE: u64 = 0x1_0000_0000; // 4 GiB
 
+/// Returns the regions of `mem_bytes` of guest RAM, split around the MMIO hole.
+///
+/// The low region starts at [`RAM_BASE`] and stops at [`MMIO_GAP_START`] at the
+/// latest. RAM past that is a second region at [`HIGH_RAM_BASE`]. The file
+/// offsets place the regions one after the other in a single backing object.
+pub(crate) fn ram_regions(mem_bytes: u64) -> Vec<RamRegion> {
+    let low_bytes = mem_bytes.min(MMIO_GAP_START);
+    let mut regions = vec![RamRegion {
+        gpa: RAM_BASE,
+        size: low_bytes,
+        file_offset: 0,
+    }];
+    if mem_bytes > low_bytes {
+        regions.push(RamRegion {
+            gpa: HIGH_RAM_BASE,
+            size: mem_bytes - low_bytes,
+            file_offset: low_bytes,
+        });
+    }
+    regions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +183,48 @@ mod tests {
             .allocate()
             .unwrap_err()
             .contains("after 17 virtio devices"));
+    }
+
+    #[test]
+    fn ram_below_the_mmio_hole_is_one_region() {
+        assert_eq!(
+            ram_regions(64 << 20),
+            [RamRegion {
+                gpa: RAM_BASE,
+                size: 64 << 20,
+                file_offset: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn ram_that_ends_at_the_mmio_hole_is_one_region() {
+        assert_eq!(
+            ram_regions(MMIO_GAP_START),
+            [RamRegion {
+                gpa: RAM_BASE,
+                size: MMIO_GAP_START,
+                file_offset: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn ram_past_the_mmio_hole_continues_at_4_gib() {
+        assert_eq!(
+            ram_regions(MMIO_GAP_START + RamRegion::ALIGN),
+            [
+                RamRegion {
+                    gpa: RAM_BASE,
+                    size: MMIO_GAP_START,
+                    file_offset: 0,
+                },
+                RamRegion {
+                    gpa: HIGH_RAM_BASE,
+                    size: RamRegion::ALIGN,
+                    file_offset: MMIO_GAP_START,
+                },
+            ]
+        );
     }
 }
