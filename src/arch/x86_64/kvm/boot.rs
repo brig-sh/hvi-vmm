@@ -30,7 +30,7 @@ use super::cpuid::guest_cpuid;
 use super::ioapic::{IoApic, KernelIoApic};
 use super::regs::setup_long_mode;
 use super::vcpu::{run_cpu, VcpuContext};
-use crate::arch::x86_64::acpi;
+use crate::arch::x86_64::acpi::{self, TriggerMode};
 use crate::arch::x86_64::gdt::write_boot_gdt;
 use crate::arch::x86_64::layout::{
     virtio_slots, ACPI_ADDR, COM1_GSI, HIGH_RAM_BASE, MMIO_GAP_START, MPTABLE_ADDR, RAM_BASE,
@@ -154,10 +154,14 @@ pub(crate) fn boot(mut cfg: BootConfig) -> Result<Stop, Box<dyn std::error::Erro
     cfg.release_images();
     // The in-kernel IOAPIC's virtio triggers hold a level-triggered line, and
     // both tables tell the guest so.
-    let virtio = acpi::virtio_devices(devices.records(), mode == IrqChip::Kernel);
+    let trigger_mode = match mode {
+        IrqChip::Kernel => TriggerMode::Level,
+        IrqChip::Split => TriggerMode::Edge,
+    };
+    let virtio = acpi::virtio_devices(devices.records(), trigger_mode);
     let level_triggered: Vec<u32> = virtio
         .iter()
-        .filter(|device| device.level_triggered)
+        .filter(|device| device.trigger_mode == TriggerMode::Level)
         .map(|device| device.gsi)
         .collect();
     ram.write(MPTABLE_ADDR, &mptable::build(num_cpus, &level_triggered))?;

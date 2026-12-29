@@ -86,6 +86,15 @@ const VIRTIO_MMIO_HID: &str = "LNRO0005";
 /// driver binds to.
 const COM1_HID: &str = "PNP0501";
 
+/// How an interrupt line signals, as the tables describe it to the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerMode {
+    /// The line sends an edge for each interrupt.
+    Edge,
+    /// The line holds its level while the interrupt is pending.
+    Level,
+}
+
 /// One virtio-mmio device the DSDT describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MmioDevice {
@@ -95,20 +104,23 @@ pub struct MmioDevice {
     pub size: u64,
     /// The IOAPIC line the device raises.
     pub gsi: u32,
-    /// Whether the line is level-triggered rather than edge-triggered.
-    pub level_triggered: bool,
+    /// The trigger mode of the line.
+    pub trigger_mode: TriggerMode,
 }
 
-/// Returns the virtio devices of `records`, in their order, with lines that are
-/// level-triggered when `level_triggered` is set.
-pub(crate) fn virtio_devices(records: &[DeviceRecord], level_triggered: bool) -> Vec<MmioDevice> {
+/// Returns the virtio devices of `records`, in their order, with lines of
+/// `trigger_mode`.
+pub(crate) fn virtio_devices(
+    records: &[DeviceRecord],
+    trigger_mode: TriggerMode,
+) -> Vec<MmioDevice> {
     records
         .iter()
         .map(|record| MmioDevice {
             base: record.range.start,
             size: record.range.end - record.range.start,
             gsi: record.irq,
-            level_triggered,
+            trigger_mode,
         })
         .collect()
 }
@@ -157,7 +169,13 @@ pub fn build(num_cpus: u32, devices: &[MmioDevice]) -> Vec<u8> {
             let size = u32::try_from(device.size).expect("a range under 4 GiB");
             (
                 Memory32Fixed::new(true, base, size),
-                Interrupt::new(true, !device.level_triggered, false, false, device.gsi),
+                Interrupt::new(
+                    true,
+                    device.trigger_mode == TriggerMode::Edge,
+                    false,
+                    false,
+                    device.gsi,
+                ),
             )
         })
         .collect();
@@ -534,13 +552,13 @@ mod tests {
                 base: 0xd000_0000,
                 size: 0x200,
                 gsi: 5,
-                level_triggered: false,
+                trigger_mode: TriggerMode::Edge,
             },
             MmioDevice {
                 base: 0xd000_1000,
                 size: 0x200,
                 gsi: 23,
-                level_triggered: true,
+                trigger_mode: TriggerMode::Level,
             },
         ];
         let blob = build(1, &devices);
@@ -556,7 +574,7 @@ mod tests {
             assert_eq!(count(dsdt, &memory), 1, "range of {device:?}");
             // Extended IRQ: tag 0x89, length 6, consumer high exclusive, with
             // the edge bit set or clear, one line.
-            let edge = u8::from(!device.level_triggered) << 1;
+            let edge = u8::from(device.trigger_mode == TriggerMode::Edge) << 1;
             let mut irq = vec![0x89, 6, 0, 0b01 | edge, 1];
             irq.extend(device.gsi.to_le_bytes());
             assert_eq!(count(dsdt, &irq), 1, "line of {device:?}");
