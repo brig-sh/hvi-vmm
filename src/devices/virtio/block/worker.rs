@@ -357,9 +357,9 @@ impl<F: BackingStore> Worker<F> {
     /// It looks at the ring until `len` after `start` with the driver's
     /// notifications still off, and then turns them on. The ring is read once
     /// more after the notifications are on, so a chain made available just
-    /// before is found too. The lock is taken for each look and released
-    /// between two, so a reset or the vCPUs' stop ends the wait at the next
-    /// look.
+    /// before is found too, and the notifications are then off again. The lock
+    /// is taken for each look and released between two, so a reset or the
+    /// vCPUs' stop ends the wait at the next look.
     fn poll_for(&self, start: Instant, len: Duration) -> Option<Instant> {
         loop {
             let mut state = self.shared.lock();

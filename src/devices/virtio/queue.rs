@@ -169,25 +169,46 @@ impl QueueConfig {
         self.used = set_hi(self.used, v);
         self.queue = None;
     }
-
-    /// Returns the queue a device serves from this programming, or `None` when
-    /// the driver did not make the queue ready.
-    pub(crate) fn into_queue(self) -> Option<Queue> {
-        self.queue.map(|inner| Queue { inner })
-    }
 }
 
 /// A queue the driver made ready, as its device serves it.
 ///
 /// The device keeps its own place in both rings: the next avail entry to take
-/// and the next used entry to fill. Neither is read back from guest RAM, where
+/// and the next used entry to fill. It also keeps whether it last asked the
+/// driver to notify the queue. None of them is read back from guest RAM, where
 /// the guest could rewrite it.
 pub(crate) struct Queue {
     /// The split virtqueue.
     inner: virtio_queue::Queue,
+    /// Whether the device's last request to the driver was to notify the queue.
+    ///
+    /// A queue starts with its notifications on.
+    notification_enabled: bool,
+    /// What a test runs on guest RAM just before the request to notify is
+    /// written, where a driver may make a chain available.
+    #[cfg(test)]
+    enable_hook: Option<fn(&GuestRam)>,
 }
 
 impl Queue {
+    /// Returns the queue a device serves from `config`, whose rings are in
+    /// `ram`, or `None` when the driver did not make the queue ready.
+    ///
+    /// The queue's notifications are on: `VRING_USED_F_NO_NOTIFY` is cleared in
+    /// the used ring, where the driver may have left it set.
+    pub(crate) fn new(config: QueueConfig, ram: &GuestRam) -> Option<Self> {
+        let mut inner = config.queue?;
+        // The used ring was checked against guest RAM when the queue was made
+        // ready, so the write does not fail.
+        let _ = inner.enable_notification(ram.memory());
+        Some(Self {
+            inner,
+            notification_enabled: true,
+            #[cfg(test)]
+            enable_hook: None,
+        })
+    }
+
     /// Returns the number of entries in each ring.
     pub(crate) fn size(&self) -> u16 {
         self.inner.size()
@@ -234,23 +255,53 @@ impl Queue {
     /// [`enable_notification`](Self::enable_notification).
     ///
     /// The request is the used ring's `VRING_USED_F_NO_NOTIFY` flag, since no
-    /// queue enables `VIRTIO_RING_F_EVENT_IDX`. A driver may notify anyway.
+    /// queue enables `VIRTIO_RING_F_EVENT_IDX`. A driver may notify anyway. The
+    /// flag is written only when the last request was to notify.
     pub(crate) fn disable_notification(&mut self, ram: &GuestRam) {
+        if !self.notification_enabled {
+            return;
+        }
         // The used ring was checked against guest RAM when the queue was made
         // ready, so the write does not fail.
         let _ = self.inner.disable_notification(ram.memory());
+        self.notification_enabled = false;
     }
 
     /// Returns whether a chain is available, after asking the driver to notify
-    /// the queue again.
+    /// the queue again when none is.
     ///
-    /// The ring is read after the request, so a chain the driver made available
-    /// while notifications were off is found here.
+    /// The request is written only when the last one was not to notify. The
+    /// ring is read after it, so a chain the driver made available while
+    /// notifications were off is found here. With a chain available, the driver
+    /// is asked not to notify, since the device knows of the chain.
     pub(crate) fn enable_notification(&mut self, ram: &GuestRam) -> bool {
-        // The crate's answer is `true` too when the avail ring claims more than
-        // the queue holds, which `pop` refuses, so the ring is read again.
-        let _ = self.inner.enable_notification(ram.memory());
-        !self.is_empty(ram)
+        if self.is_empty(ram) {
+            if self.notification_enabled {
+                return false;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.enable_hook {
+                hook(ram);
+            }
+            // The crate's answer is `true` too when the avail ring claims more
+            // than the queue holds, which `pop` refuses, so the ring is read
+            // again.
+            let _ = self.inner.enable_notification(ram.memory());
+            self.notification_enabled = true;
+            if self.is_empty(ram) {
+                return false;
+            }
+        }
+        self.disable_notification(ram);
+        true
+    }
+
+    /// Returns whether the device's last request to the driver was to notify
+    /// the queue.
+    ///
+    /// A queue starts with its notifications on.
+    pub(crate) fn is_notification_enabled(&self) -> bool {
+        self.notification_enabled
     }
 
     /// Puts the chain [`pop`](Self::pop) returned last back at the front of the
@@ -446,7 +497,7 @@ mod tests {
     fn ready(mem: &GuestRam, size: u32) -> Queue {
         let mut config = config(size);
         config.set_ready(1, mem);
-        config.into_queue().expect("the queue should be ready")
+        Queue::new(config, mem).expect("the queue should be ready")
     }
 
     /// Writes entry `index` of the descriptor table at `table`.
@@ -511,7 +562,7 @@ mod tests {
         for (ring, mut config) in [("desc", desc), ("avail", avail), ("used", used)] {
             config.set_ready(1, &mem);
             assert!(!config.is_ready(), "a misaligned {ring} ring is not ready");
-            assert!(config.into_queue().is_none());
+            assert!(Queue::new(config, &mem).is_none());
         }
     }
 
@@ -558,6 +609,81 @@ mod tests {
             !queue.enable_notification(&mem),
             "an avail index past the ring has no chain to serve"
         );
+    }
+
+    // A driver may leave the flag in a ring from an earlier use of the memory.
+    #[test]
+    fn queue_starts_with_its_notifications_on() {
+        let mem = ram();
+        mem.write_u16(USED, 1).unwrap();
+        let queue = ready(&mem, 8);
+        assert_eq!(mem.read_u16(USED).unwrap(), 0);
+        assert!(queue.is_notification_enabled());
+    }
+
+    // The device knows of the chain, so the driver has no notification to send
+    // for it.
+    #[test]
+    fn notifications_stay_off_when_a_chain_waits() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        write_descriptor(&mem, DESC, 0, BASE + 0x3000, 16, 0, 0);
+        queue.disable_notification(&mem);
+        make_available(&mem, 8, 0);
+
+        assert!(queue.enable_notification(&mem));
+        assert_eq!(mem.read_u16(USED).unwrap(), 1, "VRING_USED_F_NO_NOTIFY");
+        assert!(!queue.is_notification_enabled());
+
+        queue.pop(&mem).unwrap();
+        assert!(!queue.enable_notification(&mem));
+        assert_eq!(mem.read_u16(USED).unwrap(), 0);
+        assert!(queue.is_notification_enabled());
+
+        make_available(&mem, 8, 0);
+        assert!(queue.enable_notification(&mem));
+        assert_eq!(mem.read_u16(USED).unwrap(), 1, "VRING_USED_F_NO_NOTIFY");
+    }
+
+    // The driver reads the flag as set and sends no notification for the chain
+    // it makes available just before the device clears it.
+    #[test]
+    fn chain_made_available_before_the_request_is_found() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        write_descriptor(&mem, DESC, 0, BASE + 0x3000, 16, 0, 0);
+        queue.disable_notification(&mem);
+        queue.enable_hook = Some(|mem| make_available(mem, 8, 0));
+
+        assert!(queue.enable_notification(&mem));
+        assert_eq!(mem.read_u16(USED).unwrap(), 1, "VRING_USED_F_NO_NOTIFY");
+    }
+
+    // The flag the test sets stays set only if the second request writes
+    // nothing.
+    #[test]
+    fn repeated_enable_writes_the_flag_once() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        queue.disable_notification(&mem);
+        assert!(!queue.enable_notification(&mem));
+        mem.write_u16(USED, 1).unwrap();
+
+        assert!(!queue.enable_notification(&mem));
+        assert_eq!(mem.read_u16(USED).unwrap(), 1);
+    }
+
+    // The flag the test clears stays clear only if the second request writes
+    // nothing.
+    #[test]
+    fn repeated_disable_writes_the_flag_once() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        queue.disable_notification(&mem);
+        mem.write_u16(USED, 0).unwrap();
+
+        queue.disable_notification(&mem);
+        assert_eq!(mem.read_u16(USED).unwrap(), 0);
     }
 
     #[test]
@@ -899,7 +1025,7 @@ mod ordering_tests {
         config.set_used_lo(used as u32);
         config.set_used_hi((used >> 32) as u32);
         config.set_ready(1, &mem);
-        let mut q = config.into_queue().expect("the queue should be ready");
+        let mut q = Queue::new(config, &mem).expect("the queue should be ready");
 
         // Pre-stamp every slot with a generation the guest recognises as stale.
         for s in 0..N {

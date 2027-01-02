@@ -43,7 +43,7 @@ use vmm_sys_util::eventfd::EventFd;
 use crate::config::Stop;
 use crate::devices::bus;
 use crate::devices::irq;
-use crate::devices::virtio::{self, QueueConfig};
+use crate::devices::virtio::{self, Queue, QueueConfig};
 use crate::memory::GuestRam;
 use crate::LOG_PREFIX;
 
@@ -637,7 +637,10 @@ impl<D: virtio::Device> Transport<D> {
             .map(|(index, _)| index)
             .collect();
         self.interrupt.enable();
-        let queues = configs.into_iter().map(QueueConfig::into_queue).collect();
+        let queues = configs
+            .into_iter()
+            .map(|config| Queue::new(config, &self.ram))
+            .collect();
         let activated = self.device.lock().unwrap().activate(
             &self.ram,
             state.driver_features,
@@ -848,18 +851,16 @@ pub(crate) mod testing {
     /// Returns a queue of up to `max_size` descriptors, programmed at `rings`
     /// and ready, as a transport hands it over at activation.
     pub(crate) fn ready_queue(max_size: u16, rings: Rings, ram: &GuestRam) -> Queue {
-        let mut queue = QueueConfig::new(max_size);
-        queue.set_num(rings.size);
-        queue.set_desc_lo(rings.desc_table as u32);
-        queue.set_desc_hi((rings.desc_table >> 32) as u32);
-        queue.set_avail_lo(rings.avail_ring as u32);
-        queue.set_avail_hi((rings.avail_ring >> 32) as u32);
-        queue.set_used_lo(rings.used_ring as u32);
-        queue.set_used_hi((rings.used_ring >> 32) as u32);
-        queue.set_ready(1, ram);
-        queue
-            .into_queue()
-            .expect("the rings should fit in guest RAM")
+        let mut config = QueueConfig::new(max_size);
+        config.set_num(rings.size);
+        config.set_desc_lo(rings.desc_table as u32);
+        config.set_desc_hi((rings.desc_table >> 32) as u32);
+        config.set_avail_lo(rings.avail_ring as u32);
+        config.set_avail_hi((rings.avail_ring >> 32) as u32);
+        config.set_used_lo(rings.used_ring as u32);
+        config.set_used_hi((rings.used_ring >> 32) as u32);
+        config.set_ready(1, ram);
+        Queue::new(config, ram).expect("the rings should fit in guest RAM")
     }
 
     /// Returns an enabled interrupt and its trigger.
