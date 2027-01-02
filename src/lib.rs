@@ -98,6 +98,7 @@ pub mod limits;
 pub mod memory;
 pub mod plugin;
 mod poll;
+pub mod private_file;
 pub mod run;
 pub mod sandbox;
 pub mod signal;
