@@ -45,6 +45,10 @@ const F_MAC: u64 = 1 << virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
 /// `VIRTIO_NET_F_STATUS`: the configuration space carries the link's status.
 const F_STATUS: u64 = 1 << virtio_bindings::virtio_net::VIRTIO_NET_F_STATUS;
 
+/// `VIRTIO_RING_F_EVENT_IDX`: each side names the ring entry it wants a
+/// notification at.
+const F_EVENT_IDX: u64 = 1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+
 /// The length of the configuration space, which ends with `status`.
 const CONFIG_LEN: usize = offset_of!(virtio_net_config, status) + size_of::<u16>();
 
@@ -287,7 +291,7 @@ impl virtio::Device for VirtioNet {
     }
 
     fn features(&self) -> u64 {
-        F_MAC | F_STATUS
+        F_MAC | F_STATUS | F_EVENT_IDX
     }
 
     fn queue_max_sizes(&self) -> &[u16] {

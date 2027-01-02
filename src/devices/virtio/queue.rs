@@ -21,6 +21,7 @@
 
 use std::sync::atomic::Ordering;
 
+use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{QueueOwnedT, QueueT};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
@@ -174,39 +175,70 @@ impl QueueConfig {
 /// A queue the driver made ready, as its device serves it.
 ///
 /// The device keeps its own place in both rings: the next avail entry to take
-/// and the next used entry to fill. It also keeps whether it last asked the
-/// driver to notify the queue. None of them is read back from guest RAM, where
-/// the guest could rewrite it.
+/// and the next used entry to fill. It also keeps what it last asked of the
+/// driver about notifying the queue. None of them is read back from guest RAM,
+/// where the guest could rewrite it.
 pub(crate) struct Queue {
     /// The split virtqueue.
     inner: virtio_queue::Queue,
-    /// Whether the device's last request to the driver was to notify the queue.
-    ///
-    /// A queue starts with its notifications on.
-    notification_enabled: bool,
+    /// What the device last asked of the driver about notifying the queue.
+    notification_request: NotificationRequest,
     /// What a test runs on guest RAM just before the request to notify is
     /// written, where a driver may make a chain available.
     #[cfg(test)]
     enable_hook: Option<fn(&GuestRam)>,
 }
 
+/// What a device last asked of the driver about notifying a queue.
+enum NotificationRequest {
+    /// Not to notify, by `VRING_USED_F_NO_NOTIFY` in the used ring's flags.
+    Off,
+    /// To notify, by that flag left clear.
+    On,
+    /// To notify once the driver passes this avail entry, which the device
+    /// published in `avail_event`.
+    At(u16),
+}
+
 impl Queue {
     /// Returns the queue a device serves from `config`, whose rings are in
     /// `ram`, or `None` when the driver did not make the queue ready.
     ///
-    /// The queue's notifications are on: `VRING_USED_F_NO_NOTIFY` is cleared in
-    /// the used ring, where the driver may have left it set.
-    pub(crate) fn new(config: QueueConfig, ram: &GuestRam) -> Option<Self> {
+    /// `driver_features` are the features the driver accepted. The queue's
+    /// notifications are on: the used ring's flags, where the driver may have
+    /// left `VRING_USED_F_NO_NOTIFY` set, are cleared, and with
+    /// `VIRTIO_RING_F_EVENT_IDX` the queue's first entry is published in
+    /// `avail_event`.
+    pub(crate) fn new(config: QueueConfig, ram: &GuestRam, driver_features: u64) -> Option<Self> {
         let mut inner = config.queue?;
-        // The used ring was checked against guest RAM when the queue was made
-        // ready, so the write does not fail.
-        let _ = inner.enable_notification(ram.memory());
-        Some(Self {
+        if driver_features & (1 << VIRTIO_RING_F_EVENT_IDX) != 0 {
+            // Virtio 1.2 (2.7.10.2) has the device set the flags to 0 with the
+            // feature. The crate writes them only without it.
+            let _ = inner.enable_notification(ram.memory());
+            inner.set_event_idx(true);
+        }
+        let mut queue = Self {
             inner,
-            notification_enabled: true,
+            notification_request: NotificationRequest::Off,
             #[cfg(test)]
             enable_hook: None,
-        })
+        };
+        queue.request_notification(ram);
+        Some(queue)
+    }
+
+    /// Asks the driver in `ram` to notify the queue of its next entry.
+    fn request_notification(&mut self, ram: &GuestRam) {
+        // The rings were checked against guest RAM when the queue was made
+        // ready, so the write does not fail. A request that was not written is
+        // not recorded, and the next one is written again.
+        if self.inner.enable_notification(ram.memory()).is_ok() {
+            self.notification_request = if self.inner.event_idx_enabled() {
+                NotificationRequest::At(self.inner.next_avail())
+            } else {
+                NotificationRequest::On
+            };
+        }
     }
 
     /// Returns the number of entries in each ring.
@@ -254,29 +286,31 @@ impl Queue {
     /// Asks the driver not to notify the queue, until
     /// [`enable_notification`](Self::enable_notification).
     ///
-    /// The request is the used ring's `VRING_USED_F_NO_NOTIFY` flag, since no
-    /// queue enables `VIRTIO_RING_F_EVENT_IDX`. A driver may notify anyway. The
-    /// flag is written only when the last request was to notify.
+    /// The request is the used ring's `VRING_USED_F_NO_NOTIFY` flag, written
+    /// only when the last request was to notify. With `VIRTIO_RING_F_EVENT_IDX`
+    /// there is none to write: the driver stops notifying once the device takes
+    /// the entry it published. A driver may notify anyway.
     pub(crate) fn disable_notification(&mut self, ram: &GuestRam) {
-        if !self.notification_enabled {
+        if !matches!(self.notification_request, NotificationRequest::On) {
             return;
         }
         // The used ring was checked against guest RAM when the queue was made
         // ready, so the write does not fail.
         let _ = self.inner.disable_notification(ram.memory());
-        self.notification_enabled = false;
+        self.notification_request = NotificationRequest::Off;
     }
 
     /// Returns whether a chain is available, after asking the driver to notify
     /// the queue again when none is.
     ///
-    /// The request is written only when the last one was not to notify. The
-    /// ring is read after it, so a chain the driver made available while
-    /// notifications were off is found here. With a chain available, the driver
-    /// is asked not to notify, since the device knows of the chain.
+    /// The request is written only when the notifications are not on. The ring
+    /// is read after it, so a chain the driver made available while
+    /// notifications were off is found here. With a chain available the queue
+    /// is left as [`disable_notification`](Self::disable_notification) leaves
+    /// it, since the device knows of the chain.
     pub(crate) fn enable_notification(&mut self, ram: &GuestRam) -> bool {
         if self.is_empty(ram) {
-            if self.notification_enabled {
+            if self.is_notification_requested() {
                 return false;
             }
             #[cfg(test)]
@@ -286,8 +320,7 @@ impl Queue {
             // The crate's answer is `true` too when the avail ring claims more
             // than the queue holds, which `pop` refuses, so the ring is read
             // again.
-            let _ = self.inner.enable_notification(ram.memory());
-            self.notification_enabled = true;
+            self.request_notification(ram);
             if self.is_empty(ram) {
                 return false;
             }
@@ -299,8 +332,9 @@ impl Queue {
     /// Returns the next chain as [`pop`](Self::pop) does, with the driver asked
     /// to notify the queue only when it has none.
     ///
-    /// The driver is asked not to notify once the device has a chain. With
-    /// none, it is asked to notify as
+    /// Once the device has a chain the queue is left as
+    /// [`disable_notification`](Self::disable_notification) leaves it. With
+    /// none, the driver is asked to notify as
     /// [`enable_notification`](Self::enable_notification) does, and a chain
     /// found then is returned.
     pub(crate) fn pop_or_enable_notification<'r>(
@@ -318,12 +352,30 @@ impl Queue {
         }
     }
 
-    /// Returns whether the device's last request to the driver was to notify
-    /// the queue.
+    /// Returns whether the device's last request has the driver notify the
+    /// queue of its next entry.
     ///
-    /// A queue starts with its notifications on.
-    pub(crate) fn is_notification_enabled(&self) -> bool {
-        self.notification_enabled
+    /// A published entry counts only while it is the queue's next one, since
+    /// the driver notifies only when it passes that entry.
+    fn is_notification_requested(&self) -> bool {
+        match self.notification_request {
+            NotificationRequest::Off => false,
+            NotificationRequest::On => true,
+            NotificationRequest::At(entry) => entry == self.inner.next_avail(),
+        }
+    }
+
+    /// Returns whether the driver wants a used-buffer notification for the
+    /// chains put on the used ring in `ram` since the last call.
+    ///
+    /// With `VIRTIO_RING_F_EVENT_IDX` it does when one of them is the entry it
+    /// published in `used_event`. Without the feature it always does: the
+    /// device does not read `VRING_AVAIL_F_NO_INTERRUPT`. Each call starts the
+    /// count again, so the caller sends the notification after a `true`.
+    pub(crate) fn needs_used_buffer_notification(&mut self, ram: &GuestRam) -> bool {
+        // The avail ring was checked against guest RAM when the queue was made
+        // ready, so the read does not fail.
+        self.inner.needs_notification(ram.memory()).unwrap_or(true)
     }
 
     /// Puts the chain [`pop`](Self::pop) returned last back at the front of the
@@ -519,7 +571,32 @@ mod tests {
     fn ready(mem: &GuestRam, size: u32) -> Queue {
         let mut config = config(size);
         config.set_ready(1, mem);
-        Queue::new(config, mem).expect("the queue should be ready")
+        Queue::new(config, mem, 0).expect("the queue should be ready")
+    }
+
+    /// Returns a ready queue of `size` entries whose driver accepted
+    /// `VIRTIO_RING_F_EVENT_IDX`.
+    fn ready_event_idx(mem: &GuestRam, size: u32) -> Queue {
+        let mut config = config(size);
+        config.set_ready(1, mem);
+        Queue::new(config, mem, 1 << VIRTIO_RING_F_EVENT_IDX).expect("the queue should be ready")
+    }
+
+    /// The address of `avail_event`, after the used ring of 8 entries.
+    const AVAIL_EVENT: u64 = USED + 4 + 8 * 8;
+    /// The address of `used_event`, after the avail ring of 8 entries.
+    const USED_EVENT: u64 = AVAIL + 4 + 2 * 8;
+
+    /// Makes a chain of one descriptor available on the queue of 8 entries,
+    /// takes it and puts it on the used ring.
+    fn complete_chain(queue: &mut Queue, mem: &GuestRam) {
+        write_descriptor(mem, DESC, 0, BASE + 0x3000, 16, 0, 0);
+        make_available(mem, 8, 0);
+        let head = queue
+            .pop(mem)
+            .expect("the chain made available")
+            .head_index();
+        assert!(queue.add_used(mem, head, 0));
     }
 
     /// Writes entry `index` of the descriptor table at `table`.
@@ -584,7 +661,7 @@ mod tests {
         for (ring, mut config) in [("desc", desc), ("avail", avail), ("used", used)] {
             config.set_ready(1, &mem);
             assert!(!config.is_ready(), "a misaligned {ring} ring is not ready");
-            assert!(Queue::new(config, &mem).is_none());
+            assert!(Queue::new(config, &mem, 0).is_none());
         }
     }
 
@@ -640,7 +717,135 @@ mod tests {
         mem.write_u16(USED, 1).unwrap();
         let queue = ready(&mem, 8);
         assert_eq!(mem.read_u16(USED).unwrap(), 0);
-        assert!(queue.is_notification_enabled());
+        assert!(queue.is_notification_requested());
+    }
+
+    // A driver may leave a value in `avail_event`, and a flag in the used ring,
+    // from an earlier use of the memory.
+    #[test]
+    fn queue_with_event_idx_publishes_its_first_entry() {
+        let mem = ram();
+        mem.write_u16(USED, 1).unwrap();
+        mem.write_u16(AVAIL_EVENT, 7).unwrap();
+        let queue = ready_event_idx(&mem, 8);
+        assert_eq!(mem.read_u16(USED).unwrap(), 0, "the ring's flags");
+        assert_eq!(mem.read_u16(AVAIL_EVENT).unwrap(), 0);
+        assert!(queue.is_notification_requested());
+    }
+
+    // The driver notifies when it passes the entry published, so a chain taken
+    // since leaves that entry behind and the driver silent. The next request
+    // publishes the queue's next entry.
+    #[test]
+    fn entry_published_before_a_take_is_published_again() {
+        let mem = ram();
+        let mut queue = ready_event_idx(&mem, 8);
+        complete_chain(&mut queue, &mem);
+        assert!(!queue.is_notification_requested());
+
+        assert!(!queue.enable_notification(&mem));
+        assert_eq!(mem.read_u16(AVAIL_EVENT).unwrap(), 1);
+        assert!(queue.is_notification_requested());
+
+        // The value the test writes stays only if the second request writes
+        // nothing.
+        mem.write_u16(AVAIL_EVENT, 9).unwrap();
+        assert!(!queue.enable_notification(&mem));
+        assert_eq!(mem.read_u16(AVAIL_EVENT).unwrap(), 9);
+    }
+
+    // With the feature the driver reads no flag, and nothing takes back the
+    // entry published.
+    #[test]
+    fn disable_with_event_idx_writes_nothing() {
+        let mem = ram();
+        let mut queue = ready_event_idx(&mem, 8);
+        queue.disable_notification(&mem);
+        assert_eq!(mem.read_u16(USED).unwrap(), 0, "VRING_USED_F_NO_NOTIFY");
+        assert_eq!(mem.read_u16(AVAIL_EVENT).unwrap(), 0);
+        assert!(queue.is_notification_requested());
+    }
+
+    // The entry published is past the chain put back, which the driver sends no
+    // notification for.
+    #[test]
+    fn chain_put_back_after_a_request_is_found() {
+        let mem = ram();
+        let mut queue = ready_event_idx(&mem, 8);
+        write_descriptor(&mem, DESC, 0, BASE + 0x3000, 16, 0, 0);
+        make_available(&mem, 8, 0);
+        queue.pop(&mem).unwrap();
+        assert!(!queue.enable_notification(&mem));
+        assert_eq!(mem.read_u16(AVAIL_EVENT).unwrap(), 1);
+
+        queue.undo_pop();
+        assert!(!queue.is_notification_requested());
+        assert!(queue.enable_notification(&mem));
+    }
+
+    // The driver reads `avail_event` as behind and sends no notification for
+    // the chain it makes available just before the device publishes.
+    #[test]
+    fn chain_made_available_before_the_entry_is_published_is_found() {
+        let mem = ram();
+        let mut queue = ready_event_idx(&mem, 8);
+        complete_chain(&mut queue, &mem);
+        queue.enable_hook = Some(|mem| make_available(mem, 8, 0));
+
+        assert!(queue.pop_or_enable_notification(&mem).is_some());
+    }
+
+    #[test]
+    fn driver_with_event_idx_wants_the_notification_at_its_entry() {
+        let mem = ram();
+        let mut queue = ready_event_idx(&mem, 8);
+        // The driver wants one for the first chain.
+        complete_chain(&mut queue, &mem);
+        assert!(queue.needs_used_buffer_notification(&mem));
+        assert!(
+            !queue.needs_used_buffer_notification(&mem),
+            "no chain since the last"
+        );
+
+        // It then wants one for the fourth, which the second batch holds.
+        mem.write_u16(USED_EVENT, 3).unwrap();
+        complete_chain(&mut queue, &mem);
+        assert!(!queue.needs_used_buffer_notification(&mem));
+        complete_chain(&mut queue, &mem);
+        complete_chain(&mut queue, &mem);
+        assert!(queue.needs_used_buffer_notification(&mem));
+    }
+
+    // The used index wraps at 65,536 entries, and the entry the driver names is
+    // compared with it across the wrap.
+    #[test]
+    fn driver_with_event_idx_wants_the_notification_across_the_index_wrap() {
+        let mem = ram();
+        let mut queue = ready_event_idx(&mem, 8);
+        queue.inner.set_next_avail(u16::MAX);
+        queue.inner.set_next_used(u16::MAX);
+        mem.write_u16(AVAIL + 2, u16::MAX).unwrap();
+        mem.write_u16(USED + 2, u16::MAX).unwrap();
+
+        mem.write_u16(USED_EVENT, 0).unwrap();
+        complete_chain(&mut queue, &mem);
+        assert!(
+            !queue.needs_used_buffer_notification(&mem),
+            "entry 65535 is not entry 0"
+        );
+        complete_chain(&mut queue, &mem);
+        assert!(queue.needs_used_buffer_notification(&mem));
+    }
+
+    // The device does not read `VRING_AVAIL_F_NO_INTERRUPT`.
+    #[test]
+    fn driver_without_event_idx_always_wants_the_notification() {
+        let mem = ram();
+        let mut queue = ready(&mem, 8);
+        mem.write_u16(AVAIL, 1).unwrap();
+        mem.write_u16(USED_EVENT, 5).unwrap();
+        complete_chain(&mut queue, &mem);
+        assert!(queue.needs_used_buffer_notification(&mem));
     }
 
     // The device knows of the chain, so the driver has no notification to send
@@ -655,12 +860,12 @@ mod tests {
 
         assert!(queue.enable_notification(&mem));
         assert_eq!(mem.read_u16(USED).unwrap(), 1, "VRING_USED_F_NO_NOTIFY");
-        assert!(!queue.is_notification_enabled());
+        assert!(!queue.is_notification_requested());
 
         queue.pop(&mem).unwrap();
         assert!(!queue.enable_notification(&mem));
         assert_eq!(mem.read_u16(USED).unwrap(), 0);
-        assert!(queue.is_notification_enabled());
+        assert!(queue.is_notification_requested());
 
         make_available(&mem, 8, 0);
         assert!(queue.enable_notification(&mem));
@@ -1081,7 +1286,7 @@ mod ordering_tests {
         config.set_used_lo(used as u32);
         config.set_used_hi((used >> 32) as u32);
         config.set_ready(1, &mem);
-        let mut q = Queue::new(config, &mem).expect("the queue should be ready");
+        let mut q = Queue::new(config, &mem, 0).expect("the queue should be ready");
 
         // Pre-stamp every slot with a generation the guest recognises as stale.
         for s in 0..N {

@@ -639,7 +639,7 @@ impl<D: virtio::Device> Transport<D> {
         self.interrupt.enable();
         let queues = configs
             .into_iter()
-            .map(|config| Queue::new(config, &self.ram))
+            .map(|config| Queue::new(config, &self.ram, state.driver_features))
             .collect();
         let activated = self.device.lock().unwrap().activate(
             &self.ram,
@@ -849,8 +849,16 @@ pub(crate) mod testing {
     }
 
     /// Returns a queue of up to `max_size` descriptors, programmed at `rings`
-    /// and ready, as a transport hands it over at activation.
+    /// and ready, as a transport hands it over at activation to a device whose
+    /// driver accepted no feature.
     pub(crate) fn ready_queue(max_size: u16, rings: Rings, ram: &GuestRam) -> Queue {
+        Queue::new(ready_config(max_size, rings, ram), ram, 0)
+            .expect("the rings should fit in guest RAM")
+    }
+
+    /// Returns the config of a queue of up to `max_size` descriptors,
+    /// programmed at `rings` and ready.
+    pub(crate) fn ready_config(max_size: u16, rings: Rings, ram: &GuestRam) -> QueueConfig {
         let mut config = QueueConfig::new(max_size);
         config.set_num(rings.size);
         config.set_desc_lo(rings.desc_table as u32);
@@ -860,7 +868,7 @@ pub(crate) mod testing {
         config.set_used_lo(rings.used_ring as u32);
         config.set_used_hi((rings.used_ring >> 32) as u32);
         config.set_ready(1, ram);
-        Queue::new(config, ram).expect("the rings should fit in guest RAM")
+        config
     }
 
     /// Returns an enabled interrupt and its trigger.
@@ -917,6 +925,8 @@ pub(crate) mod testing {
         pub(crate) device: Arc<Mutex<D>>,
         /// The device's trigger.
         pub(crate) trigger: Arc<T>,
+        /// The features the driver does not accept.
+        declined: u64,
     }
 
     impl<D: virtio::Device> Driver<D> {
@@ -936,6 +946,7 @@ pub(crate) mod testing {
                 transport: Transport::new(&device, &interrupt, ram),
                 device,
                 trigger,
+                declined: 0,
             }
         }
 
@@ -951,8 +962,15 @@ pub(crate) mod testing {
             self.transport.write(offset, &value.to_le_bytes());
         }
 
+        /// Leaves `features` out of those the driver accepts when it
+        /// negotiates, besides any declined before.
+        pub(crate) fn decline(&mut self, features: u64) {
+            self.declined |= features;
+        }
+
         /// Sets ACKNOWLEDGE and DRIVER, accepts every feature the device offers
-        /// and sets FEATURES_OK.
+        /// that the driver did not [`decline`](Self::decline), and sets
+        /// FEATURES_OK.
         pub(crate) fn negotiate(&self) {
             self.write(STATUS, STATUS_STEPS[0]);
             self.write(STATUS, STATUS_STEPS[1]);
@@ -960,7 +978,10 @@ pub(crate) mod testing {
                 self.write(DEVICE_FEATURES_SEL, word);
                 let offered = self.read(DEVICE_FEATURES);
                 self.write(DRIVER_FEATURES_SEL, word);
-                self.write(DRIVER_FEATURES, offered);
+                self.write(
+                    DRIVER_FEATURES,
+                    offered & !((self.declined >> (32 * word)) as u32),
+                );
             }
             self.write(STATUS, STATUS_STEPS[2]);
         }
@@ -1125,6 +1146,8 @@ mod tests {
         resets: usize,
         /// The times the transport said the driver had failed.
         failures: usize,
+        /// Whether the stub offers `VIRTIO_RING_F_EVENT_IDX` too.
+        event_idx: bool,
     }
 
     impl Stub {
@@ -1139,6 +1162,7 @@ mod tests {
                 config_writes: Vec::new(),
                 resets: 0,
                 failures: 0,
+                event_idx: false,
             }
         }
     }
@@ -1149,7 +1173,11 @@ mod tests {
         }
 
         fn features(&self) -> u64 {
-            OFFERED
+            if self.event_idx {
+                OFFERED | 1 << virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX
+            } else {
+                OFFERED
+            }
         }
 
         fn queue_max_sizes(&self) -> &[u16] {
@@ -1459,6 +1487,33 @@ mod tests {
         assert!(device.state.is_active());
         let ready: Vec<bool> = device.queues.iter().map(Option::is_some).collect();
         assert_eq!(ready, [true, false]);
+    }
+
+    // A queue asks for its first notification as the driver reads it: in
+    // `avail_event`, after the used ring's 8 entries, once the driver accepted
+    // `VIRTIO_RING_F_EVENT_IDX`, and in the ring's flags otherwise. The driver
+    // left a value in each, and the flags are cleared either way.
+    #[test]
+    fn queues_ask_for_notifications_by_the_features_accepted() {
+        for event_idx in [false, true] {
+            let ram = Arc::new(GuestRam::from_ranges(&[(BASE, 0x4000)]));
+            let avail_event = RINGS.used_ring + 4 + 8 * 8;
+            ram.write_u16(RINGS.used_ring, 1).unwrap();
+            ram.write_u16(avail_event, 7).unwrap();
+            let mut stub = Stub::new();
+            stub.event_idx = event_idx;
+            let driver = Driver::new(stub, &ram);
+
+            driver.start(&[RINGS]);
+
+            let flags = ram.read_u16(RINGS.used_ring).unwrap();
+            let published = ram.read_u16(avail_event).unwrap();
+            if event_idx {
+                assert_eq!((flags, published), (0, 0));
+            } else {
+                assert_eq!((flags, published), (0, 7));
+            }
+        }
     }
 
     // A device's thread reports a failure that comes after DRIVER_OK.

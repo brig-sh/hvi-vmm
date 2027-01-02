@@ -386,9 +386,11 @@ specifies them: the feature words, the device status in the order a driver sets
 it, the queue registers, and the interrupt status and its acknowledgment. It
 offers `VIRTIO_F_VERSION_1` for every device. At DRIVER_OK it hands the device
 its queues and its interrupt, and from then on passes it each queue
-notification. On KVM a vhost-user export's notifications do not exit to hvi:
-KVM signals the queue's eventfd, which the daemon reads. The device holds its
-configuration space and serves its queues.
+notification. The queues of a device whose driver accepted
+`VIRTIO_RING_F_EVENT_IDX` ask for a notification by the avail entry they
+publish, and the others by the used ring's flag. On KVM a vhost-user export's
+notifications do not exit to hvi: KVM signals the queue's eventfd, which the
+daemon reads. The device holds its configuration space and serves its queues.
 
 ### Interrupt delivery
 
@@ -468,10 +470,10 @@ can reach it as one interrupt.
   serves its queue, one request at a time. See [The disk
   worker](#the-disk-worker).
 - **virtio-net** (`devices/virtio/net/`, id 1) has three modes. See
-  [networking.md](networking.md). It offers `VIRTIO_NET_F_MAC` and
-  `VIRTIO_NET_F_STATUS`, and no offloads. Queue 0 is RX, queue 1 is TX. A worker
-  thread of its own serves both queues and the backend. See [The NIC's
-  worker](#the-nics-worker).
+  [networking.md](networking.md). It offers `VIRTIO_NET_F_MAC`,
+  `VIRTIO_NET_F_STATUS` and `VIRTIO_RING_F_EVENT_IDX`, and no offloads. Queue 0
+  is RX, queue 1 is TX. A worker thread of its own serves both queues and the
+  backend. See [The NIC's worker](#the-nics-worker).
 - **virtio-vsock** (`devices/virtio/vsock/`, id 19) is the exec channel. Host
   CID 2, guest CID 3, port 1024. A thread of its own serves the queues, the
   agent socket and every connection. See [The vsock worker](#the-vsock-worker).
@@ -563,8 +565,12 @@ has room for them in that time. A frame the backend has no room for by then, and
 the frames behind it, are dropped. A frame the gateway took a part of is still
 finished after a reset, so the gateway's stream stays framed.
 
-The worker raises the interrupt once per pass over a queue, and a queue's
-notifications are off while it serves the queue.
+The worker raises the interrupt at most once per pass over a queue, and asks for
+no notification of a queue while it serves it. For a driver that accepted
+`VIRTIO_RING_F_EVENT_IDX` it raises the interrupt only when the pass put the
+entry the driver named on the used ring. It publishes the entry it wants the
+next notification at when it finds the queue empty, and the driver sends none
+until it passes that entry.
 
 A gateway or a tap that is gone does not end the worker. It says so once on
 stderr, adds a `vmm.net_lost` record to the ledger, and takes the device's link
