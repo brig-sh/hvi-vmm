@@ -971,7 +971,9 @@ mod tests {
     use std::time::Duration;
 
     use super::super::packet::*;
-    use super::super::worker::{Active, Delivery, RxChain, MAX_TX_PACKET, RX_QUEUE, TX_QUEUE};
+    use super::super::worker::{
+        Active, Delivery, RxChain, RxWait, MAX_TX_PACKET, RX_QUEUE, TX_QUEUE,
+    };
     use super::*;
     use crate::devices::virtio::mmio::testing::{self, Rings};
     use crate::devices::virtio::{
@@ -1007,6 +1009,7 @@ mod tests {
                     interrupt: testing::enabled_interrupt().0,
                     activation: 1,
                     malformed_rx: false,
+                    rx_wait: RxWait::default(),
                 },
             }
         }

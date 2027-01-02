@@ -114,6 +114,28 @@ pub(super) struct Active {
     pub(super) activation: u64,
     /// Whether the guest posted a malformed receive buffer.
     pub(super) malformed_rx: bool,
+    /// What the turn's takers of receive buffers wait for.
+    pub(super) rx_wait: RxWait,
+}
+
+/// What the takers of receive buffers wait for as a turn of the worker ends,
+/// which decides the receive queue's notifications for the worker's wait.
+///
+/// A packet for the guest and each host socket with bytes take buffers from the
+/// one queue, in turn. One that gets no buffer is tried again at every turn.
+#[derive(Default)]
+pub(super) enum RxWait {
+    /// No taker waits for a buffer.
+    #[default]
+    Nothing,
+    /// A taker found the queue empty, or a pass ended at its bound of malformed
+    /// chains.
+    Buffer,
+    /// Host bytes found no payload room in the buffer at the head of the queue.
+    PayloadRoom {
+        /// Whether a buffer went on the used ring after they found none.
+        used: bool,
+    },
 }
 
 impl Active {
@@ -131,9 +153,12 @@ impl Active {
     /// Returns `None` when the queue has no chain. Otherwise it returns the
     /// chain's packet, as [`read_tx`](Self::read_tx) gives it, and whether the
     /// used ring took the chain.
+    ///
+    /// The queue's notifications are off once a chain is taken, and on once
+    /// none is found.
     pub(super) fn take_transmitted(&mut self, ram: &GuestRam) -> Option<(Option<Vec<u8>>, bool)> {
         let tx = self.queues[usize::from(TX_QUEUE)].as_mut()?;
-        let chain = tx.pop(ram)?;
+        let chain = tx.pop_or_enable_notification(ram)?;
         let head = chain.head_index();
         let packet = Self::read_tx(ram, chain);
         Some((packet, tx.add_used(ram, head, 0)))
@@ -171,7 +196,35 @@ impl Active {
                 self.malformed_rx = true;
             }
         }
+        self.rx_wait = RxWait::Buffer;
         (None, used)
+    }
+
+    /// Returns whether the worker is to look at the receive queue again before
+    /// it waits, after setting the queue's notifications in `ram` for the wait.
+    ///
+    /// With a taker that waits for a buffer, the driver is asked to notify, and
+    /// the worker looks again when a buffer came meanwhile. Otherwise the
+    /// driver is asked not to notify: no taker waits, or host bytes wait for
+    /// the buffer at the head of the queue to leave it, which no notification
+    /// tells. The worker then looks again when a buffer went on the used ring
+    /// after the host bytes found no payload room.
+    fn set_rx_notification(&mut self, ram: &GuestRam) -> bool {
+        let wait = std::mem::take(&mut self.rx_wait);
+        let Some(rx) = self.queues[usize::from(RX_QUEUE)].as_mut() else {
+            return false;
+        };
+        match wait {
+            RxWait::Buffer => rx.enable_notification(ram),
+            RxWait::PayloadRoom { used } => {
+                rx.disable_notification(ram);
+                used
+            }
+            RxWait::Nothing => {
+                rx.disable_notification(ram);
+                false
+            }
+        }
     }
 
     /// Writes `header` and then `payload` into `chain` in `ram` and puts the
@@ -207,6 +260,9 @@ impl Active {
         );
         if let Some(rx) = self.queues[usize::from(RX_QUEUE)].as_mut() {
             rx.add_used(ram, chain.head, written);
+        }
+        if let RxWait::PayloadRoom { used } = &mut self.rx_wait {
+            *used = true;
         }
     }
 
@@ -248,6 +304,12 @@ impl Active {
         };
         if first.payload_room() == 0 {
             self.undo_pop(1);
+            // A taker that found the queue empty takes precedence, whichever
+            // came first in the turn: the look after its request finds any
+            // buffer, this one included.
+            if matches!(self.rx_wait, RxWait::Nothing) {
+                self.rx_wait = RxWait::PayloadRoom { used: false };
+            }
             return used;
         }
         chains.push(first);
@@ -330,8 +392,9 @@ enum HostRead {
     /// reports the next bytes.
     Done,
     /// The socket is not to be read now, as [`Muxer::read_mode`] decides, or
-    /// the guest has no receive buffer. The guest's next packet or receive
-    /// buffer wakes the worker.
+    /// the guest has no receive buffer with room. The worker reads again at the
+    /// guest's next packet, at a buffer posted to an empty queue, and after
+    /// another taker's buffer left the queue.
     Blocked,
     /// The burst is done and the socket may have more.
     More,
@@ -620,7 +683,8 @@ impl Worker {
     /// writes to the host sockets. That ends a last pass. It then writes what
     /// the host sockets have room for, accepts, and reads the host sockets into
     /// the guest's receive buffers. Control packets go to the guest before and
-    /// after the reads.
+    /// after the reads. It ends by setting the receive queue's notifications
+    /// for the wait.
     pub(super) fn serve(&mut self) -> bool {
         // The pending last pass is read before the activation. A pass asked for
         // after this point is for an activation the turn may not follow yet,
@@ -651,22 +715,23 @@ impl Worker {
         let (read_used, more_to_read) = self.read_hosts();
         used |= read_used;
         used |= self.fill_rx();
-        // A malformed buffer always goes on the used ring, so its flag is read
-        // only when the interrupt is raised, under the same lock.
-        let malformed = used
-            && self
-                .with_active(|active, _| {
+        // A malformed buffer always goes on the used ring, so its flag counts
+        // only when the interrupt is raised.
+        let (malformed, more_to_receive) = self
+            .with_active(|active, ram| {
+                if used {
                     active.interrupt.signal_used_buffer();
-                    active.malformed_rx
-                })
-                .unwrap_or(false);
+                }
+                (used && active.malformed_rx, active.set_rx_notification(ram))
+            })
+            .unwrap_or((false, false));
         if malformed && !std::mem::replace(&mut self.malformed_reported, true) {
             stderrln!(
                 "{LOG_PREFIX} virtio-vsock: a receive buffer is malformed or lies outside guest \
                  RAM; it goes back to the guest empty, and later ones are not reported"
             );
         }
-        more_to_send || more_to_accept || more_to_read
+        more_to_send || more_to_accept || more_to_read || more_to_receive
     }
 
     /// Updates the connections and the listener to the device's activation.
@@ -724,7 +789,7 @@ impl Worker {
     /// hands each to the muxer.
     ///
     /// Returns whether a chain went on the used ring, and whether the queue has
-    /// chains left.
+    /// chains left. A queue with none left has its notifications on.
     ///
     /// Each packet is copied out of guest RAM under the lock. The muxer gets it
     /// with no lock held, since it writes to the host sockets.
@@ -733,12 +798,12 @@ impl Worker {
         let mut left = None;
         loop {
             let taken = self.with_active(|active, ram| {
-                let size = active.queues[usize::from(TX_QUEUE)]
-                    .as_ref()
-                    .map(Queue::size)?;
-                let left = left.get_or_insert(size);
+                let tx = active.queues[usize::from(TX_QUEUE)].as_mut()?;
+                let left = left.get_or_insert(tx.size());
                 if *left == 0 {
-                    return Some(Err(active.has_packets(ram)));
+                    // The pass took its last chain with the notifications off,
+                    // so they go on unless the queue has more.
+                    return Some(Err(tx.enable_notification(ram)));
                 }
                 *left -= 1;
                 active.take_transmitted(ram).map(Ok)
@@ -1197,6 +1262,12 @@ mod tests {
             ]
         }
 
+        /// Returns whether the device asked the driver not to notify the queue
+        /// whose used ring is at `used`.
+        fn has_no_notify(&self, used: u64) -> bool {
+            self.ram.read_u16(self.base + used).unwrap() & 1 != 0
+        }
+
         /// Returns the number of transmit chains the device took.
         fn tx_used(&self) -> u16 {
             self.ram.read_u16(self.base + Self::TX_USED + 2).unwrap()
@@ -1411,6 +1482,7 @@ mod tests {
                 interrupt: testing::enabled_interrupt().0,
                 activation: self.activations,
                 malformed_rx: false,
+                rx_wait: RxWait::default(),
             }));
         }
 
@@ -1423,10 +1495,60 @@ mod tests {
                 self.shared.wake(EVENT_QUEUE).signal();
                 assert!(self.worker.wait(&mut self.events, false));
                 if !self.worker.serve() {
+                    self.assert_may_wait();
                     return;
                 }
             }
             panic!("the worker never ran out of work");
+        }
+
+        /// Panics if the worker, with no work left, would wait for something no
+        /// notification brings.
+        ///
+        /// A packet the driver sends next needs the transmit queue's
+        /// notifications to be on. A packet for the guest, or a host socket
+        /// with bytes and credit, that waits for a receive buffer needs the
+        /// queue to be empty with its notifications on. Host bytes may also
+        /// wait behind a buffer at the head of the queue that has no room for
+        /// them.
+        fn assert_may_wait(&mut self) {
+            let mut state = self.shared.lock();
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            if active.queues[usize::from(TX_QUEUE)].is_some() {
+                assert!(
+                    !self.guest.has_no_notify(Guest::TX_USED),
+                    "the worker waits for a packet with the notifications off"
+                );
+            }
+            let worker = &self.worker;
+            let packet = worker.muxer.has_packet();
+            let bytes = worker
+                .readable_ports
+                .iter()
+                .any(|&port| matches!(worker.muxer.read_mode(port), ReadMode::Deliver(_)));
+            if !packet && !bytes {
+                return;
+            }
+            // The room of the chain at the head of the receive queue, `None`
+            // for a malformed chain, and nothing for an empty queue.
+            let head = active.queues[usize::from(RX_QUEUE)]
+                .as_mut()
+                .and_then(|rx| {
+                    let chain = rx.pop(&self.ram)?;
+                    let room = RxChain::new(&self.ram, chain).map(|chain| chain.payload_room());
+                    rx.undo_pop();
+                    Some(room)
+                });
+            match head {
+                None => assert!(
+                    !self.guest.has_no_notify(Guest::RX_USED),
+                    "the worker waits for a receive buffer with the notifications off"
+                ),
+                Some(Some(0)) if !packet => {}
+                Some(room) => panic!("the worker waits with a receive buffer at hand: {room:?}"),
+            }
         }
 
         /// Connects a client to the agent socket.
@@ -1918,6 +2040,10 @@ mod tests {
             }
         }
         assert!(!fixture.worker.serve(), "the worker spins without a buffer");
+        assert!(
+            !fixture.guest.has_no_notify(Guest::RX_USED),
+            "the guest's next buffer does not notify"
+        );
         let mut taken = host_bytes(&fixture.guest.take_received());
         assert!(
             taken.len() <= 8 * RX_BUFFER_PAYLOAD,
@@ -2385,6 +2511,160 @@ mod tests {
         assert_eq!(read_ready(&mut client), (Vec::new(), false));
     }
 
+    // The receive queue keeps buffers after the REQUEST took one, and nothing
+    // waits for another, so the guest need not notify of the next.
+    #[test]
+    fn receive_queue_with_buffers_needs_no_notification() {
+        let mut fixture = Fixture::new("receive-notifications");
+        let _client = fixture.accept_client(GUEST_BUF_ALLOC);
+        assert!(fixture.guest.has_no_notify(Guest::RX_USED));
+    }
+
+    // A read finds no room in a header-only buffer at the head of the queue and
+    // leaves it there. The other connection's end then takes that buffer for
+    // its SHUTDOWN, after the reads of the turn, and the guest is not asked to
+    // notify of a queue that has buffers.
+    #[test]
+    fn read_resumes_when_a_control_packet_takes_the_header_only_buffer() {
+        let mut fixture = Fixture::new("header-only-head");
+        let (mut reader, _) = fixture.accept_client(GUEST_BUF_ALLOC);
+        let (closer, _) = fixture.accept_client(GUEST_BUF_ALLOC);
+        fixture.guest.take_received();
+        let head = u64::from(fixture.guest.rx_seen % RING);
+        let id = fixture
+            .ram
+            .read_u16(BASE + Guest::RX_AVAIL + 4 + head * 2)
+            .unwrap();
+        let descriptor = BASE + Guest::RX_DESC + u64::from(id) * 16;
+        fixture
+            .ram
+            .write_u32(descriptor + 8, HDR_LEN as u32)
+            .unwrap();
+
+        reader.write_all(b"waits for room").unwrap();
+        close(closer);
+        fixture.step();
+
+        let taken = fixture.guest.take_received();
+        assert_eq!(host_bytes(&taken), b"waits for room");
+    }
+
+    // A taker that found the receive queue empty takes precedence over host
+    // bytes that found no payload room, whichever came first. Here a packet
+    // for the guest finds the queue empty, and a read then finds the
+    // header-only buffer the guest posted since, which the packet fits.
+    #[test]
+    fn packet_that_found_no_buffer_is_tried_again_once_a_header_only_one_came() {
+        let mut fixture = Fixture::new("header-only-later");
+        let ram = Arc::clone(&fixture.ram);
+        let mut state = fixture.shared.lock();
+        let active = state.active.as_mut().unwrap();
+        while let (Some(chain), _) = active.pop_rx(&ram) {
+            active.fill(&ram, &chain, &[0; HDR_LEN], &[]);
+        }
+        assert!(!active.set_rx_notification(&ram), "no buffer came");
+        assert!(active.pop_rx(&ram).0.is_none());
+        drop(state);
+
+        assert_eq!(fixture.guest.take_received().len(), usize::from(RING));
+        let head = u64::from(fixture.guest.rx_seen % RING);
+        let id = ram.read_u16(BASE + Guest::RX_AVAIL + 4 + head * 2).unwrap();
+        let descriptor = BASE + Guest::RX_DESC + u64::from(id) * 16;
+        ram.write_u32(descriptor + 8, HDR_LEN as u32).unwrap();
+        let mut state = fixture.shared.lock();
+        let active = state.active.as_mut().unwrap();
+        let mut chains = Vec::new();
+        active.pop_read_chains(&ram, 1, &mut chains);
+        assert!(chains.is_empty(), "the read took a header-only buffer");
+
+        assert!(
+            active.set_rx_notification(&ram),
+            "the packet is not tried again"
+        );
+    }
+
+    // One taker finds the receive queue empty. The guest then posts buffers,
+    // and a later taker of the same turn takes one and leaves the other. The
+    // first taker gave up before the buffers came, so the worker looks again
+    // and asks for no notification of a queue that has a buffer.
+    #[test]
+    fn taker_that_found_no_buffer_is_tried_again_once_buffers_came() {
+        let mut fixture = Fixture::new("later-taker");
+        let ram = Arc::clone(&fixture.ram);
+        let mut state = fixture.shared.lock();
+        let active = state.active.as_mut().unwrap();
+        while let (Some(chain), _) = active.pop_rx(&ram) {
+            active.fill(&ram, &chain, &[0; HDR_LEN], &[]);
+        }
+        assert!(!active.set_rx_notification(&ram), "no buffer came");
+        drop(state);
+        assert!(!fixture.guest.has_no_notify(Guest::RX_USED));
+
+        let mut state = fixture.shared.lock();
+        let active = state.active.as_mut().unwrap();
+        assert!(active.pop_rx(&ram).0.is_none());
+        drop(state);
+        // The guest takes the used buffers and posts them again.
+        assert_eq!(fixture.guest.take_received().len(), usize::from(RING));
+        let mut state = fixture.shared.lock();
+        let active = state.active.as_mut().unwrap();
+        let chain = active.pop_rx(&ram).0.expect("a buffer the guest posted");
+        active.fill(&ram, &chain, &[0; HDR_LEN], &[]);
+
+        assert!(
+            active.set_rx_notification(&ram),
+            "the first taker is not tried again"
+        );
+        drop(state);
+        assert!(fixture.guest.has_no_notify(Guest::RX_USED));
+    }
+
+    // The device knows of the queue's packets while it takes one, and needs a
+    // notification of the next once it finds no other.
+    #[test]
+    fn transmit_notifications_are_on_only_for_an_empty_queue() {
+        let mut fixture = Fixture::new("notifications");
+        let (_client, port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        fixture.guest.send(&guest_packet(
+            OP_CREDIT_UPDATE,
+            port,
+            0,
+            (GUEST_BUF_ALLOC, 0),
+            &[],
+        ));
+        let mut state = fixture.shared.lock();
+        let active = state.active.as_mut().unwrap();
+
+        assert!(active.take_transmitted(&fixture.ram).is_some());
+        assert!(fixture.guest.has_no_notify(Guest::TX_USED));
+
+        assert!(active.take_transmitted(&fixture.ram).is_none());
+        assert!(!fixture.guest.has_no_notify(Guest::TX_USED));
+    }
+
+    // A transmit pass ends at a queue's worth of packets. The last one it took
+    // may have been the queue's last.
+    #[test]
+    fn transmit_pass_that_ends_at_its_bound_asks_for_a_notification() {
+        let mut fixture = Fixture::new("transmit-bound");
+        let (_client, port) = fixture.accept_client(GUEST_BUF_ALLOC);
+        for _ in 0..RING {
+            fixture.guest.send(&guest_packet(
+                OP_CREDIT_UPDATE,
+                port,
+                0,
+                (GUEST_BUF_ALLOC, 0),
+                &[],
+            ));
+        }
+        fixture.shared.wake(TX_QUEUE).signal();
+        fixture.step();
+        assert!(
+            !fixture.guest.has_no_notify(Guest::TX_USED),
+            "the guest's next packet does not notify"
+        );
+    }
+
     // With every receive buffer outside guest RAM, each buffer goes back empty
     // once and the worker waits. The host's bytes arrive whole once the guest
     // posts buffers inside guest RAM.
@@ -2404,6 +2684,10 @@ mod tests {
         client.set_nonblocking(true).unwrap();
         let mut written = client.write(&data).unwrap();
         fixture.step();
+        assert!(
+            !fixture.guest.has_no_notify(Guest::RX_USED),
+            "the guest's next buffer does not notify"
+        );
         assert!(!fixture.worker.serve(), "the worker spins on the buffers");
         assert!(fixture.guest.take_received().is_empty());
         assert_eq!(fixture.guest.returned_empty, usize::from(RING));
@@ -2442,6 +2726,7 @@ mod tests {
             interrupt: testing::enabled_interrupt().0,
             activation: 1,
             malformed_rx: false,
+            rx_wait: RxWait::default(),
         };
         let heads = |chains: &[RxChain]| chains.iter().map(|chain| chain.head).collect::<Vec<_>>();
         let mut chains = Vec::new();
